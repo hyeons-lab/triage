@@ -2,6 +2,7 @@ import 'dart:math' show max, min;
 
 import 'package:flutter/foundation.dart';
 import 'package:triage_client/terminal/terminal_cell_buffer.dart';
+import 'package:triage_client/terminal/terminal_cell_protocol.dart';
 import 'package:triage_client/terminal/terminal_selection.dart';
 
 const int _kMaxWrappedRowSpan = 32;
@@ -75,10 +76,28 @@ class TerminalLink {
   String toString() => 'TerminalLink($url, segments: $segments)';
 }
 
-final RegExp _urlPattern = RegExp(
-  r'''https?://[^\s\x00-\x1f\x7f<>"'`\\^{}|\u2500-\u259f]+''',
-  caseSensitive: false,
-);
+final RegExp _schemePattern = RegExp(r'https?://', caseSensitive: false);
+
+bool _isExcludedUrlCodeUnit(int cu) {
+  if (cu <= 0x20 || cu == 0x7F) return true;
+  if (cu >= 0x2500 && cu <= 0x259F) return true;
+  switch (cu) {
+    case 0x22: // "
+    case 0x27: // '
+    case 0x3C: // <
+    case 0x3E: // >
+    case 0x5C: // \
+    case 0x5E: // ^
+    case 0x60: // `
+    case 0x7B: // {
+    case 0x7C: // |
+    case 0x7D: // }
+      return true;
+    default:
+      // Catch non-ASCII whitespace such as NBSP or Unicode line/space separators.
+      return cu > 0x7F && String.fromCharCode(cu).trim().isEmpty;
+  }
+}
 
 /// Detects all clickable `http://` and `https://` URLs whose logical lines
 /// intersect `[firstRow, lastRowExclusive)` in [buffer].
@@ -102,6 +121,7 @@ List<TerminalLink> detectLinksInRowRange(
 
   final links = <TerminalLink>[];
   var row = start;
+  int? prevLogicalEnd;
   while (row < end) {
     if (buffer.lineAtVirtualRow(row) == null) {
       row += 1;
@@ -117,9 +137,11 @@ List<TerminalLink> detectLinksInRowRange(
       logicalStart -= 1;
     }
 
+    final forwardAnchor = max(row, end - 1);
     var logicalEnd = row;
     while (logicalEnd + 1 < total &&
-        (logicalEnd - logicalStart) < _kMaxWrappedRowSpan) {
+        (logicalEnd < forwardAnchor ||
+            (logicalEnd - forwardAnchor) < _kMaxWrappedRowSpan)) {
       final cur = buffer.lineAtVirtualRow(logicalEnd);
       if (cur == null || !cur.wrapsNext) {
         break;
@@ -130,7 +152,14 @@ List<TerminalLink> detectLinksInRowRange(
       logicalEnd += 1;
     }
 
-    _extractLinksFromLogicalLine(buffer, logicalStart, logicalEnd, links);
+    _extractLinksFromLogicalLine(
+      buffer,
+      logicalStart,
+      logicalEnd,
+      links,
+      minLastSegmentRow: prevLogicalEnd == null ? null : prevLogicalEnd + 1,
+    );
+    prevLogicalEnd = logicalEnd;
     row = logicalEnd + 1;
   }
 
@@ -159,16 +188,18 @@ void _extractLinksFromLogicalLine(
   TerminalCellBuffer buffer,
   int logicalStart,
   int logicalEnd,
-  List<TerminalLink> out,
-) {
+  List<TerminalLink> out, {
+  int? minLastSegmentRow,
+}) {
   // Fast pre-check: avoid allocating buffers when no row contains `:`.
   var mightHaveUrl = false;
   for (var r = logicalStart; r <= logicalEnd; r++) {
     final line = buffer.lineAtVirtualRow(r);
     if (line == null) continue;
-    final maxCols = min(line.storedCols, buffer.viewWidth);
+    final maxCols = line.storedCols;
     for (var c = 0; c < maxCols; c++) {
-      if (line.getCodePoint(c) == 0x3A /* ':' */ ) {
+      if ((line.getAttrs(c) & kAttrInvisible) == 0 &&
+          line.getCodePoint(c) == 0x3A /* ':' */ ) {
         mightHaveUrl = true;
         break;
       }
@@ -196,11 +227,12 @@ void _extractLinksFromLogicalLine(
   for (var r = logicalStart; r <= logicalEnd; r++) {
     final line = buffer.lineAtVirtualRow(r);
     if (line == null) break;
-    final maxCols = min(line.storedCols, buffer.viewWidth);
+    final maxCols = line.storedCols;
 
     var lastGlyph = -1;
     for (var c = 0; c < maxCols; c++) {
-      if (line.getCodePoint(c) != 0) {
+      if ((line.getAttrs(c) & kAttrInvisible) == 0 &&
+          line.getCodePoint(c) != 0) {
         lastGlyph = c;
       }
     }
@@ -208,7 +240,8 @@ void _extractLinksFromLogicalLine(
 
     for (var c = 0; c <= lastGlyph; c++) {
       final cp = line.getCodePoint(c);
-      if (cp != 0) {
+      final invisible = (line.getAttrs(c) & kAttrInvisible) != 0;
+      if (cp != 0 && !invisible) {
         final width = line.getWidth(c) == 2 ? 2 : 1;
         emitCodePoint(cp, r, c, width);
         final extra = line.getCombining(c);
@@ -230,9 +263,32 @@ void _extractLinksFromLogicalLine(
   final text = textBuf.toString();
   if (text.isEmpty) return;
 
-  for (final match in _urlPattern.allMatches(text)) {
-    final start = match.start;
-    var end = _trimTrailingPunctuation(text, start, match.end);
+  var searchFrom = 0;
+  while (searchFrom < text.length) {
+    final schemeMatch = _schemePattern.firstMatch(text.substring(searchFrom));
+    if (schemeMatch == null) break;
+    final start = searchFrom + schemeMatch.start;
+    var rawEnd = start + (schemeMatch.end - schemeMatch.start);
+    var parenDepth = 0;
+    var bracketDepth = 0;
+    while (rawEnd < text.length) {
+      final cu = text.codeUnitAt(rawEnd);
+      if (_isExcludedUrlCodeUnit(cu)) break;
+      if (cu == 0x28 /* ( */ ) {
+        parenDepth += 1;
+      } else if (cu == 0x29 /* ) */ ) {
+        if (parenDepth == 0) break;
+        parenDepth -= 1;
+      } else if (cu == 0x5B /* [ */ ) {
+        bracketDepth += 1;
+      } else if (cu == 0x5D /* ] */ ) {
+        if (bracketDepth == 0) break;
+        bracketDepth -= 1;
+      }
+      rawEnd += 1;
+    }
+    searchFrom = rawEnd > start ? rawEnd : start + 1;
+    final end = _trimTrailingPunctuation(text, start, rawEnd);
     if (end <= start) continue;
 
     final candidate = text.substring(start, end);
@@ -251,6 +307,10 @@ void _extractLinksFromLogicalLine(
       end: end,
     );
     if (segments.isEmpty) continue;
+    if (minLastSegmentRow != null &&
+        segments.last.virtualRow < minLastSegmentRow) {
+      continue;
+    }
 
     out.add(TerminalLink(url: candidate, uri: uri, segments: segments));
   }

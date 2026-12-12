@@ -76,6 +76,7 @@ Future<void> _pumpTestPane(
   required TerminalCellBuffer terminal,
   required TerminalController controller,
   required List<Uri> openedUrls,
+  bool isExited = false,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -88,6 +89,7 @@ Future<void> _pumpTestPane(
             terminal: terminal,
             controller: controller,
             fallbackRows: const [],
+            isExited: isExited,
             onOpenUrl: openedUrls.add,
           ),
         ),
@@ -386,6 +388,108 @@ void main() {
       } finally {
         TerminalPane.debugForceNativeTerminalView = false;
         TerminalPane.destroySession('url-mobile-tap');
+        debugDefaultTargetPlatformOverride = null;
+        terminal.dispose();
+      }
+    });
+
+    testWidgets(
+      'exited session opens URL on plain click/tap even with mouseMode > 0',
+      (WidgetTester tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+        TerminalPane.debugForceNativeTerminalView = true;
+        final controller = TerminalController();
+        final terminal = TerminalCellBuffer(cols: 60, rows: 10);
+        final openedUrls = <Uri>[];
+        try {
+          _applyLines(terminal, <String>[
+            'see https://example.com/exited ok',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+          ], mouseMode: 1000);
+
+          await _pumpTestPane(
+            tester,
+            id: 'url-exited-mouse-mode',
+            terminal: terminal,
+            controller: controller,
+            openedUrls: openedUrls,
+            isExited: true,
+          );
+
+          await tester.tapAt(_cellCenterGlobal(tester, 10, 0));
+          await tester.pumpAndSettle();
+          expect(openedUrls, <Uri>[Uri.parse('https://example.com/exited')]);
+        } finally {
+          TerminalPane.debugForceNativeTerminalView = false;
+          TerminalPane.destroySession('url-exited-mouse-mode');
+          debugDefaultTargetPlatformOverride = null;
+          terminal.dispose();
+        }
+      },
+    );
+
+    testWidgets('does not open link if buffer scrolls away mid-tap', (
+      WidgetTester tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      TerminalPane.debugForceNativeTerminalView = true;
+      final controller = TerminalController();
+      final terminal = TerminalCellBuffer(cols: 60, rows: 10);
+      final openedUrls = <Uri>[];
+      try {
+        _applyLines(terminal, <String>[
+          'see https://example.com/scrolled ok',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+        ]);
+
+        await _pumpTestPane(
+          tester,
+          id: 'url-scroll-mid-tap',
+          terminal: terminal,
+          controller: controller,
+          openedUrls: openedUrls,
+        );
+
+        final gesture = await tester.startGesture(
+          _cellCenterGlobal(tester, 10, 0),
+          kind: PointerDeviceKind.mouse,
+        );
+        await tester.pump();
+        _applyLines(terminal, <String>[
+          'plain text replaced this row completely',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+        ]);
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(openedUrls, isEmpty);
+      } finally {
+        TerminalPane.debugForceNativeTerminalView = false;
+        TerminalPane.destroySession('url-scroll-mid-tap');
         debugDefaultTargetPlatformOverride = null;
         terminal.dispose();
       }

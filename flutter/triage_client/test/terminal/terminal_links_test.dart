@@ -202,5 +202,56 @@ void main() {
       ]);
       expect(detectLinkAtCell(buffer, const CellOffset(0, 1)), isNull);
     });
+
+    test('detects both URLs in Markdown links without greedy bridge match', () {
+      final buffer = _bufferWithLines(const <String>[
+        '[https://example.com/docs](https://example.com/target) and [a](https://a.example/1_(x)),[b](https://b.example/2)',
+      ], cols: 120);
+
+      final links = detectLinksInRowRange(buffer, 0, 1);
+      expect(links.map((l) => l.url).toList(), <String>[
+        'https://example.com/docs',
+        'https://example.com/target',
+        'https://a.example/1_(x)',
+        'https://b.example/2',
+      ]);
+    });
+
+    test('resolves wrapped URLs past 32 wrapped rows without duplicates', () {
+      final rows = List<String>.generate(40, (i) => 'row$i-padding-text');
+      rows[35] = 'prefix https://example.com/long/';
+      rows[36] = 'wrapped/path/end suffix';
+      final wrapped = {for (var i = 0; i < 39; i++) i};
+      final buffer = _bufferWithLines(
+        rows,
+        cols: 32,
+        wrappedRowIndices: wrapped,
+      );
+
+      final links = detectLinksInRowRange(buffer, 33, 40);
+      expect(links.length, 1);
+      expect(links.single.url, 'https://example.com/long/wrapped/path/end');
+      expect(
+        detectLinkAtCell(buffer, const CellOffset(10, 35))?.url,
+        'https://example.com/long/wrapped/path/end',
+      );
+    });
+
+    test('does not truncate wider storedCols when viewWidth shrinks', () {
+      final part1 = 'x https://example.com/${'a' * 50}';
+      final part2 = '${'b' * 30}/end done';
+      final buffer = _bufferWithLines(
+        <String>[part1, part2],
+        cols: 80,
+        wrappedRowIndices: const <int>{0},
+      );
+      buffer.resize(40, 2);
+
+      final expected = 'https://example.com/${'a' * 50}${'b' * 30}/end';
+      final links = detectLinksInRowRange(buffer, 0, 2);
+      expect(links.length, 1);
+      expect(links.single.url, expected);
+      expect(detectLinkAtCell(buffer, const CellOffset(5, 0))?.url, expected);
+    });
   });
 }

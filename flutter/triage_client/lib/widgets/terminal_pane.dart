@@ -1603,15 +1603,18 @@ class _TerminalPaneState extends State<TerminalPane>
     return kb.isControlPressed || kb.isMetaPressed;
   }
 
+  bool get _isMouseReportingActive =>
+      !widget.isExited && _terminal.mouseMode > 0;
+
   bool get _linksInteractiveNow =>
       !widget.isObscured &&
       !widget.isLoading &&
       widget.interactionEnabled &&
-      (_terminal.mouseMode == 0 || _isLinkModifierPressed);
+      (!_isMouseReportingActive || _isLinkModifierPressed);
 
   MouseCursor get _terminalMouseCursor {
     if (_hoveredLink != null) return SystemMouseCursors.click;
-    if (_terminal.mouseMode > 0 && !_isLinkModifierPressed) {
+    if (_isMouseReportingActive) {
       return SystemMouseCursors.basic;
     }
     return SystemMouseCursors.text;
@@ -1768,8 +1771,7 @@ class _TerminalPaneState extends State<TerminalPane>
       }
       if (_activePointers.length == 1 &&
           (event.buttons & kPrimaryButton) != 0 &&
-          !widget.isExited &&
-          _terminal.mouseMode > 0) {
+          _isMouseReportingActive) {
         _mobileTapPointer = event.pointer;
         _mobileTapDownPosition = event.position;
         _mobileTapDownCell = _viewportCellAtGlobal(event.position);
@@ -1780,7 +1782,7 @@ class _TerminalPaneState extends State<TerminalPane>
       }
       if (_activePointers.length == 1 &&
           (event.buttons & kPrimaryButton) != 0 &&
-          _terminal.mouseMode == 0 &&
+          !_isMouseReportingActive &&
           !hadNonCollapsedSelection) {
         final link = _linkAtGlobal(event.position);
         if (link != null) {
@@ -1800,8 +1802,7 @@ class _TerminalPaneState extends State<TerminalPane>
     final mouseButton = _mouseButtonFromFlags(event.buttons);
     final kb = HardwareKeyboard.instance;
     final bypassMouseModeLink =
-        !widget.isExited &&
-            _terminal.mouseMode > 0 &&
+        _isMouseReportingActive &&
             _isLinkModifierPressed &&
             !kb.isShiftPressed &&
             !kb.isAltPressed &&
@@ -1810,8 +1811,7 @@ class _TerminalPaneState extends State<TerminalPane>
         ? _linkAtGlobal(event.position)
         : null;
     if (!kb.isShiftPressed &&
-        !widget.isExited &&
-        _terminal.mouseMode > 0 &&
+        _isMouseReportingActive &&
         mouseButton != null &&
         bypassMouseModeLink == null) {
       _clearLinkTap();
@@ -1834,7 +1834,7 @@ class _TerminalPaneState extends State<TerminalPane>
           bypassMouseModeLink ??
           ((!hadNonCollapsedSelection &&
                   !kb.isAltPressed &&
-                  _terminal.mouseMode == 0)
+                  !_isMouseReportingActive)
               ? _linkAtGlobal(event.position)
               : null);
       if (link != null) {
@@ -2084,8 +2084,9 @@ class _TerminalPaneState extends State<TerminalPane>
           downPos != null &&
           candidate != null &&
           (event.position - downPos).distance <= slop) {
-        final currentLink = _linkAtGlobal(event.position);
-        if (currentLink == null || currentLink.url == candidate.url) {
+        final currentLink =
+            _linkAtGlobal(event.position) ?? _linkAtGlobal(downPos);
+        if (currentLink != null && currentLink.url == candidate.url) {
           _launchTerminalLink(candidate);
         }
       }
@@ -2165,6 +2166,7 @@ class _TerminalPaneState extends State<TerminalPane>
     }
     _panZoomActive = true;
     _altScrollDeltaAccum = 0.0;
+    _clearLinkTap();
   }
 
   void _handlePointerPanZoomUpdate(PointerPanZoomUpdateEvent event) {
@@ -2205,6 +2207,7 @@ class _TerminalPaneState extends State<TerminalPane>
     _mobileTapPointer = null;
     _mobileTapDownPosition = null;
     _mobileTapDownCell = null;
+    _clearLinkTap();
 
     final cell =
         _viewportCellAtGlobal(globalPosition) ?? const CellOffset(0, 0);

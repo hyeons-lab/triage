@@ -418,6 +418,8 @@ class RenderTerminalGrid extends RenderBox {
     }
     _knownTotalLines = -1;
     _lastMaxScrollExtent = 0.0;
+    _cachedLinksBuffer = null;
+    _cachedLinks = const <TerminalLink>[];
     _resetMetricsNotification();
     _pendingMissingFirst = -1;
     _pendingMissingLast = -1;
@@ -568,6 +570,8 @@ class RenderTerminalGrid extends RenderBox {
       tp.dispose();
     }
     _glyphCache.clear();
+    _cachedLinksBuffer = null;
+    _cachedLinks = const <TerminalLink>[];
     super.dispose();
   }
 
