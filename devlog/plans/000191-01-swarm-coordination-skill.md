@@ -6,5 +6,5 @@ The repository's `skills/triage-coordination/SKILL.md` and the installed `~/.gem
 
 1. Rewrite `skills/triage-coordination/SKILL.md` in `worktrees/swarm-coordination-skill` using the coordinator structure inspired by AGY's `swarm` skill while documenting only the real, implemented `triage-mcp` tool suite (`list_sessions`, `list_templates`, `list_hosts`, `start_session`, `shutdown_session`, `send_session_message`, `receive_session_messages`, `wait_for_session_message`, `wait_for_sessions`, `ack_session_messages`, `snapshot_session`, `styled_rows`).
 2. Keep existing worker contracts, security/trust boundaries, and limits intact, and avoid em dashes or unimplemented abstractions.
-3. Sync the updated `SKILL.md` to `/Users/dberrios/.gemini/config/skills/triage-coordination/SKILL.md`, update devlog `000191`, and commit on `feat/swarm-coordination-skill`.
+3. Sync the updated `SKILL.md` to `~/.gemini/config/skills/triage-coordination/SKILL.md`, update devlog `000191`, and commit on `feat/swarm-coordination-skill`.
 4. Push all 7 unpushed stacked branches with explicit refspecs (`HEAD:refs/heads/<branch>`), create PRs with chained `--base` branches, and link them as a GitHub stack via `gh stack link`.

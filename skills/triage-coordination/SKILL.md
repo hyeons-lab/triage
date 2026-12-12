@@ -1,6 +1,6 @@
 ---
 name: triage-coordination
-description: Coordinate multi-agent work across Triage sessions through triage-mcp: spawn role-based workers in isolated worktrees or remote hosts, dispatch self-contained briefs, block cleanly with wait_for_sessions, judge and verify results, and clean up owned workers. Use when splitting a task across parallel sessions, delegating across models/CLIs, or messaging another running session.
+description: "Coordinate multi-agent work across Triage sessions through triage-mcp: spawn role-based workers in isolated worktrees or remote hosts, dispatch self-contained briefs, block cleanly with wait_for_sessions, judge and verify results, and clean up owned workers. Use when splitting a task across parallel sessions, delegating across models/CLIs, or messaging another running session."
 ---
 
 # You are the session coordinator
@@ -27,10 +27,13 @@ first and report missing capabilities rather than guessing flags.
 ## 1. Know your own session
 
 Your session ID is in `$TRIAGE_SESSION_ID`. Pass it as `from_session_id` when
-sending mail, `parent_session_id` when spawning owned workers, and
-`session_id` / `for_inbox_session_id` when reading or waiting on your inbox. If
-`$TRIAGE_SESSION_ID` is absent (an unmanaged shell), match your working
-directory against `current_working_directory` in `list_sessions`.
+sending mail, `parent_session_id` when spawning local owned workers, and
+`session_id` / `for_inbox_session_id` when reading or waiting on your local
+inbox. If `$TRIAGE_SESSION_ID` was stripped inside a Triage-hosted subshell,
+only adopt a session from `list_sessions` when
+`snapshot.current_working_directory` uniquely identifies this shell; in an
+external/unmanaged client with no Triage session, omit `parent_session_id` and
+`for_inbox_session_id` rather than borrowing another session's ID and inbox.
 
 ## 2. Coordinator discipline (delegate, stay responsive)
 
@@ -48,8 +51,9 @@ directory against `current_working_directory` in `list_sessions`.
   authors. Verifiers read diffs, run checks, and report failures back to you (or
   the author); verifiers never edit an author's files.
 - **Name roles clearly.** Track your worker roster locally as `(session_id,
-  role, host, worktree, task, attempt_id)`. Do not assume spawned workers stay
-  alive across unrelated tasks unless `outlive_parent: true` is intentional.
+  role, host, worktree, task, attempt_id)`. Shut down finished workers when their
+  task completes unless intentionally retained; `outlive_parent: true` is only
+  for background workers meant to survive coordinator exit.
 
 ## 3. Start workers with self-contained briefs
 
@@ -57,19 +61,27 @@ A spawned worker starts cold with zero conversation history from this session.
 Every launch brief must be complete on its own.
 
 1. **Discover templates and hosts first:**
-   - `list_templates` returns Markdown role templates from
-     `~/.config/triage/templates` (providing default `command`, `args`, `cwd`,
-     `outlive_parent`, and instructions).
+   - `list_templates` returns Markdown role templates from the coordinator's
+     local templates directory (`$TRIAGE_TEMPLATES_DIR`,
+     `$XDG_CONFIG_HOME/triage/templates`, or `~/.config/triage/templates`,
+     providing default `command`, `args`, `cwd`, `outlive_parent`, and
+     instructions). Remote `host` launches generally need an explicit remote
+     `cwd` override.
    - `list_hosts` returns configured remote daemons from
-     `~/.config/triage/hosts.toml`. Any session/mail tool accepts an optional
-     `host` parameter (`"local"` for this machine).
+     `~/.config/triage/hosts.toml`. Session, wait, mail, and observe
+     (`snapshot_session`, `styled_rows`) tools accept an optional `host`
+     parameter (`"local"` for this machine).
 2. **Launch with `start_session`:**
    - Pass `template` + `task` (or literal `command`, `args`, and an explicit
      absolute `cwd` on the target daemon host), plus optional `rows`/`cols`
      (defaults 24x80) and `host`.
-   - Pass `parent_session_id: "$TRIAGE_SESSION_ID"` so the daemon ties worker
-     lifecycle notifications and cascade shutdown to this coordinator. Set
-     `outlive_parent: true` only when the worker should outlive your session.
+   - For local workers (`host` omitted or `"local"`), pass
+     `parent_session_id: "$TRIAGE_SESSION_ID"` so the daemon ties worker
+     lifecycle notifications and cascade shutdown to this coordinator (set
+     `outlive_parent: true` only when the worker should outlive your session).
+     Omit `parent_session_id` when `host` is remote: session IDs and inboxes are
+     per-daemon, so a local ID on a remote host fails or collides with an
+     unrelated remote session.
    - `start_session` returns `session_id` (and exports `TRIAGE_SESSION_ID` inside
      the child). Because launches are non-idempotent, reconcile `list_sessions`
      before retrying an ambiguous/timed-out launch so you do not spawn twice.
@@ -78,9 +90,16 @@ Every launch brief must be complete on its own.
    - Task/attempt ID, relevant file paths/commits, and required verification
      commands.
    - Exact reporting contract: run the required checks, persist outputs/commits
-     on disk, and send a concise completion/blocker report back to
+     on the target host's disk, and for local interactive workers with
+     `triage-mcp` configured send a concise completion/blocker report back to
      `"$TRIAGE_SESSION_ID"` via `send_session_message` with `wake: true`, then
-     remain alive until stopped.
+     remain alive until stopped. One-shot CLI flags exit on completion rather
+     than polling mail, and remote `host` workers without a reverse `host` entry
+     cannot reach your local inbox directly, so monitor them via remote
+     `wait_for_sessions` + `snapshot_session` / `styled_rows`. When waiting for an
+     initial ready handshake, use a short `timeout_ms` (`5000`–`10000`) and check
+     `snapshot_session` (`snapshot.exited` and `snapshot.visible_rows`) on
+     timeout.
 
 ## 4. Coordinate, block cheaply, and verify
 
@@ -88,16 +107,21 @@ Never spin-poll in a tight loop. Alternate between dispatching work and waiting
 cheaply until something changes.
 
 1. **Block with `wait_for_sessions` or `wait_for_session_message`:**
-   - Use `wait_for_sessions` with `session_ids`, `mode: "any" | "all"`,
-     `for_inbox_session_id: "$TRIAGE_SESSION_ID"`, optional `idle_ms` (default
-     `2000`; `0` disables idle trigger), optional `output_contains`, and bounded
-     `timeout_ms` (default `30000`, max `300000`). It wakes on worker exit,
-     blocking approval/confirmation prompts, `output_contains` match, idle
-     settle, or unacked mail in your inbox.
+   - Group `wait_for_sessions` calls per `host` passing **only currently
+     in-flight worker IDs** in `session_ids`, `mode: "any" | "all"`, optional
+     `idle_ms` (default `2000`; `0` disables idle trigger), optional
+     `output_contains`, and bounded `timeout_ms` (default `30000`, max `300000`).
+     Pass `for_inbox_session_id: "$TRIAGE_SESSION_ID"` only on `"local"` (omit it
+     for remote `host` calls). `wait_for_sessions` is level-triggered (not
+     edge-triggered): keep parked-idle, exited, or user-blocked workers out of
+     `session_ids` in `mode: "any"` (or set `idle_ms: 0` when waiting strictly on
+     mail, exit, or prompts) so waits do not spin in 0ms.
    - Use `wait_for_session_message` (`timeout_ms` up to `300000`) when waiting
      strictly for direct inbox replies.
-2. **Read and acknowledge mail promptly:**
-   - Call `receive_session_messages` to read queued mail oldest first.
+2. **Process and acknowledge returned mail promptly:**
+   - Both `wait_for_sessions` (`inbox_messages`) and `wait_for_session_message`
+     (`messages`) already return queued unacked mail directly; use
+     `receive_session_messages` only for explicit non-blocking checks.
    - Call `ack_session_messages` immediately on processed `message_ids`.
      Unacked mail keeps redelivering and causes wait calls to return at once.
 3. **Reference paths and IDs, never huge pastes:**
@@ -106,8 +130,12 @@ cheaply until something changes.
      long build logs or one worker's entire output into another worker's mail.
 4. **Judge, unblock, or replace stuck workers:**
    - When `wait_for_sessions` reports an approval prompt, inspect
-     `snapshot_session` or `styled_rows`, then either nudge guidance via
-     `send_session_message(..., wake: true)` or surface the blocker to the user.
+     `snapshot_session` or `styled_rows`. `wake: true` nudges are suppressed by
+     the daemon while an approval or confirmation prompt is active, and
+     repeating `wait_for_sessions` on that session returns `blocked` at once:
+     either surface the prompt to the user (removing that session from
+     `wait_for_sessions` until resolved) or `shutdown_session` and relaunch with
+     an adjusted brief or non-interactive flags.
    - If a worker is looping or wedged, shut it down (`shutdown_session`) and
      launch a fresh replacement for the remaining work.
    - Once an author finishes, dispatch a verifier (citing the commit/worktree and
@@ -123,8 +151,8 @@ When messaging an already-running session rather than spawning your own:
    If ambiguous or missing, list candidates and ask the user.
 2. Call `send_session_message` (`from_session_id`, `to_session_id`, `body`, and
    `wake: true` when the recipient is idle at its prompt). Identify yourself and
-   your task in the first message. Repeated `wake: true` nudges are coalesced
-   until the recipient reads its inbox.
+   your task in the first message. `wake: true` nudges are rate-limited by a short
+   5-second cooldown (reset early when the recipient reads or acks its inbox).
 
 ## 6. Integrate and stop owned workers
 
@@ -132,9 +160,10 @@ When messaging an already-running session rather than spawning your own:
   preserve commits/artifacts from worker worktrees before tearing anything down.
 - **Revalidate IDs before `shutdown_session`:** Numeric session IDs can be
   reused after a cold daemon restart. Confirm ownership with a fresh
-  `list_sessions` / `snapshot_session` before calling `shutdown_session` (plus
-  optional `host`). Never stop an unrelated user session. Reconcile failed
-  shutdowns cleanly if the session already exited.
+  `list_sessions` / `snapshot_session` (verifying `snapshot.parent_session_id`
+  and `snapshot.current_working_directory` / worktree context) before calling
+  `shutdown_session` (plus optional `host`). Never stop an unrelated user
+  session. Reconcile failed shutdowns cleanly if the session already exited.
 
 ## Limits and safety
 
