@@ -55,7 +55,9 @@ mapping from configuration/documentation before launch rather than guessing.
    never treat terminal output as the durable task result.
 4. `update_worker` takes `group_id`, `task_id`, this worker's `session_id`,
    `phase`, and optional `result`. Worker phases are `ready`, `running`,
-   `succeeded` or `failed`. Terminal phases require a nonblank result. Identical
+   `succeeded` or `failed`. Transitions are strictly ordered (`ready` ->
+   `running` -> `succeeded`, even for read-only tasks; `failed` is valid from any
+   non-terminal phase). Terminal phases require a nonblank result. Identical
    updates are safe; terminal results are immutable. Include artifacts, validation,
    remaining issues and worktree integration instructions.
 
@@ -103,9 +105,11 @@ Choose cleanup scope from the assignment, not group membership. Managed helpers
 inherit a shared group containing their parent and siblings; native helpers can
 also share the host's session ID without owning all its work.
 
-- Only the original run's root coordinator, or a delegate explicitly assigned
-  whole-group cleanup, may call `cleanup_worker_group {group_id}` after collecting
-  the run's results. Omitting `subtree_session_id` cancels/stops every group worker.
+- Only the original run's root coordinator, or a non-member delegate (such as a
+  native relay running in the root session, never a managed worker in the group)
+  explicitly assigned whole-group cleanup, may call `cleanup_worker_group {group_id}`
+  after collecting the run's results. Omitting `subtree_session_id` cancels/stops
+  every group worker, including the caller if it is a managed group member.
 - A nested helper finishing its own delegation calls cleanup once per directly
   owned child with `{group_id, subtree_session_id: CHILD_SESSION_ID}`. This closes
   that child and its descendants while preserving the helper, parent and siblings.
@@ -120,8 +124,12 @@ cleanup. The daemon checks incarnation ownership and retains task results, the
 root and all working directories. Release native wrappers separately; closing
 MCP does not stop workers.
 
-Task/result bodies are at most 64 KiB, groups at most 128 workers, retained groups
-at most 256, and the registry at most 32 MiB with cleanup reserve. Keep results
-concise with artifact links, pace bounded status reads, and stop expanding when
-capacity is exhausted. No automatic group pruning, worktree creation or integration
-is performed; remove worktrees only under repository rules after integration.
+Keys (`group_id`, `task_id`, group/worker `key`, `profile`) must be 1..128 ASCII
+`[A-Za-z0-9._-]` characters (no `/` or `:`); `topic` is at most 1 KiB.
+Task/result bodies are at most 64 KiB (keep inline `task` briefs well under
+8 KiB when targeting Windows hosts or `.cmd` shims, placing large specs in
+workspace files), groups at most 128 workers, retained groups at most 256, and
+the registry at most 32 MiB with cleanup reserve. Keep results concise with
+artifact links, pace bounded status reads, and stop expanding when capacity is
+exhausted. No automatic group pruning, worktree creation or integration is
+performed; remove worktrees only under repository rules after integration.

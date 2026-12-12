@@ -56,16 +56,23 @@ dest_for() { # dest_for <target> [skill]
     claude) printf '%s/.claude/skills/%s\n' "${FAKE}" "${2:-${SKILL}}" ;;
     codex) printf '%s/.codex/skills/%s\n' "${FAKE}" "${2:-${SKILL}}" ;;
     antigravity) printf '%s/.gemini/config/skills/%s\n' "${FAKE}" "${2:-${SKILL}}" ;;
+    gemini) printf '%s/.gemini/skills/%s\n' "${FAKE}" "${2:-${SKILL}}" ;;
   esac
 }
 skill_intact() { # skill_intact <dest> [skill]
-  local dest="$1" skill="${2:-${SKILL}}" file files
+  local dest="$1" skill="${2:-${SKILL}}" file files desc_line
   case "$skill" in
     triage-coordination) files="SKILL.md agents/openai.yaml" ;;
     agent-teamwork) files="SKILL.md agents/openai.yaml references/native-workers.md references/triage-workers.md" ;;
     *) return 1 ;;
   esac
   [ -f "$dest/SKILL.md" ] && grep -qxF "name: ${skill}" "$dest/SKILL.md" || return 1
+  desc_line="$(awk 'NR == 1 && /^---$/ { in_fm = 1; next } in_fm && /^---$/ { exit } in_fm && /^description:/ { print; exit }' "$dest/SKILL.md")"
+  case "${desc_line}" in
+    ""|"description:"|"description: >-"|"description: >"|"description: |-"|"description: |")
+      return 1
+      ;;
+  esac
   for file in $files; do
     cmp -s "${BUNDLE}/skills/${skill}/$file" "$dest/$file" || return 1
   done
@@ -73,7 +80,7 @@ skill_intact() { # skill_intact <dest> [skill]
 
 # 1. Plain install reaches every target with intact files.
 run_install "${LOG_DIR}/install.log"
-for target in agents muse claude codex antigravity; do
+for target in agents muse claude codex antigravity gemini; do
   for skill in $SKILLS; do
     check "plain install populates ${target}/${skill}" skill_intact "$(dest_for "${target}" "$skill")" "$skill"
   done
@@ -82,7 +89,7 @@ done
 # 2. Re-running is idempotent.
 run_install "${LOG_DIR}/idempotent.log"
 check "second run reports unchanged" grep -q "unchanged:" "${LOG_DIR}/idempotent.log"
-check "all 30 bundled files unchanged" test "$(grep -c 'unchanged:' "${LOG_DIR}/idempotent.log")" -eq 30
+check "all 36 bundled files unchanged" test "$(grep -c 'unchanged:' "${LOG_DIR}/idempotent.log")" -eq 36
 rm "$(dest_for agents agent-teamwork)/references/triage-workers.md"
 run_install "${LOG_DIR}/repair-reference.log" --agents
 check "reinstall restores a missing worker reference" skill_intact "$(dest_for agents agent-teamwork)" agent-teamwork
@@ -93,12 +100,21 @@ mkdir -p "${FAKE}"
 run_install "${LOG_DIR}/link.log" --link
 for skill in $SKILLS; do
   check "link mode installs canonical copy: $skill" skill_intact "$(dest_for agents "$skill")" "$skill"
-  for target in muse claude codex antigravity; do
+  for target in muse claude codex antigravity gemini; do
     dest="$(dest_for "${target}" "$skill")"
     check "link mode symlinks ${target}/${skill}" test "${dest}" -ef "$(dest_for agents "$skill")"
     check "linked bundle intact: ${target}/${skill}" skill_intact "$dest" "$skill"
   done
 done
+
+# 3b. --gemini targets Gemini CLI standalone skills dir (~/.gemini/skills).
+rm -rf "${FAKE}"
+mkdir -p "${FAKE}"
+run_install "${LOG_DIR}/gemini-only.log" --gemini
+for skill in $SKILLS; do
+  check "--gemini populates ~/.gemini/skills/${skill}" skill_intact "$(dest_for gemini "$skill")" "$skill"
+done
+check "--gemini skips antigravity dir" is_missing "$(dest_for antigravity)"
 
 # 4. Upgrade refreshes installed copies and skips missing targets.
 rm -rf "${FAKE}"
@@ -111,6 +127,15 @@ check "upgrade refreshes a stale copy" skill_intact "$(dest_for agents)"
 check "upgrade skips uninstalled targets" is_missing "$(dest_for codex)"
 check "upgrade does not add new skills to canonical store" is_missing "$(dest_for agents agent-teamwork)"
 check "upgrade does not add new skills to existing runtime" is_missing "$(dest_for muse agent-teamwork)"
+
+# 4b. Upgrade refreshes stale agent-teamwork reference files when installed.
+rm -rf "${FAKE}"
+mkdir -p "${FAKE}"
+run_install "${LOG_DIR}/pre-upgrade-teamwork.log" --agents --link --codex
+printf 'stale\n' >> "$(dest_for agents agent-teamwork)/references/triage-workers.md"
+run_install "${LOG_DIR}/upgrade-teamwork.log" --upgrade
+check "upgrade refreshes agent-teamwork references" skill_intact "$(dest_for agents agent-teamwork)" agent-teamwork
+check "linked codex agent-teamwork sees refreshed reference" skill_intact "$(dest_for codex agent-teamwork)" agent-teamwork
 
 # 5. Dry run changes nothing, neither paths nor bytes.
 # cksum (POSIX) rather than md5sum: stock macOS ships no md5sum, and a
@@ -204,6 +229,7 @@ reference_exit=0
 "${BUNDLE}/install.sh" --agents >"${LOG_DIR}/reference-refusal.log" 2>&1 || reference_exit=$?
 check "teamwork reference symlink refuses install" test "$reference_exit" -ne 0
 check "reference refusal writes nothing outside" test -z "$(ls -A "${TEST_DIR}/reference-victim")"
+check "reference refusal creates no sibling subdirs" test ! -e "$(dest_for agents agent-teamwork)/agents"
 
 echo "---"
 echo "passed: ${pass}, failed: ${fail}"

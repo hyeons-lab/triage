@@ -68,8 +68,10 @@ another skill repository is not required.
    when available, preserving its effort, independence and evidence requirements.
 7. **Close owned work.** Collect results and artifact paths, stop owned helpers
    through their own backend, and inspect cleanup failures. Only the run's root
-   coordinator or a delegate explicitly assigned whole-group cleanup may close
-   the entire Triage group. A nested helper cleans each directly owned child's
+   coordinator or a non-member delegate outside `group.workers` (such as a
+   native relay running in the root session, never a managed worker in the
+   group) explicitly assigned whole-group cleanup may close the entire Triage
+   group. A nested helper cleans each directly owned child's
    subtree, keeps its own session alive for reporting, and leaves its closure to
    its parent. Inherited group membership or a shared host session ID grants no
    group-wide cleanup authority. Triage cleanup retains the root, results and

@@ -24,6 +24,7 @@ Any supported agent runtime can coordinate workers in any other supported runtim
 - 2026-11-13T22:04-0800 Added agent-teamwork with portable coordinator/worker contracts, exact runtime/model routing, nested ownership, results, recovery and cleanup. Packaged native/Triage references include AGY board relay supervision and explicit owned parent context for outside coordinators.
 - 2026-11-13T22:04-0800 Triage installer now ships both skills and their backend references to every supported runtime; fake-home checks cover copied/linked bundles, upgrades, repair and reference-directory symlink refusal. CI runs the bundle checks.
 - 2026-11-13T22:04-0800 Updated discovery metadata and README/MCP guidance. Fixed the inherited unquoted colon in triage-coordination frontmatter after the skill validator rejected it.
+- 2026-12-11T20:22-0800 Addressed PR #218 review findings: clarified whole-group cleanup delegation excludes managed `group.workers` in `agent-teamwork/SKILL.md`, `triage-workers.md`, and `triage-coordination/SKILL.md`; added distinct `--gemini` install target (`~/.gemini/skills`); documented `[A-Za-z0-9._-]{1,128}` keys, `1 KiB` topics, strict `ready -> running -> succeeded` phase transitions, and Windows ~8 KiB `.cmd` `argv` brief ceiling in `triage-workers.md`; split `install_skill_copy` symlink validation from directory creation and unlinked file symlinks before `copy_atomic` in `install_file`; added `shellcheck` to `.github/workflows/ci.yml`; pinned LF line endings in `.gitattributes`; and expanded `tests/verify-install.sh` to 59 passing checks covering single-line frontmatter `description:`, `--gemini`, `agent-teamwork` `--upgrade`, and zero partial subdirs on refusal.
 
 ## Research & Discoveries
 
@@ -39,6 +40,7 @@ Any supported agent runtime can coordinate workers in any other supported runtim
 
 ## Commits
 
-HEAD — feat(skills): add portable agent teamwork
+- `010091f`: feat(skills): add portable agent teamwork
+- `HEAD`: fix(skills): address PR #218 review findings
 
 - 2026-11-19T10:53-0800 Rebased onto the stacked `feat/managed-worker-groups` branch (`#212`-`#227` + `#216` + `fix/pretooluse-hook` + `#217`), resolved `skills/triage-coordination/SKILL.md` keeping the single-line quoted YAML `description` (addressing the PR #218 frontmatter review finding) alongside `#225`'s coordinator workflow and `#218`'s root-vs-subtree cleanup rule, and renumbered devlog/plan from `000186` to `000196` to avoid colliding with `#220`.

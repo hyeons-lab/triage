@@ -15,8 +15,8 @@
 #   --muse            install to the Muse skills dir
 #   --claude          install to ~/.claude/skills
 #   --codex           install to ~/.codex/skills
-#   --antigravity     install to the Antigravity/Gemini skills dir
-#   --gemini          alias for --antigravity
+#   --antigravity     install to the Antigravity skills dir (~/.gemini/config/skills)
+#   --gemini          install to the Gemini CLI skills dir (~/.gemini/skills)
 #   --link            symlink agent dirs to the canonical copy instead of
 #                     copying files (falls back to copying when linking fails)
 #   --upgrade         refresh already-installed skills to the checked-out
@@ -37,6 +37,7 @@ MUSE_BASE="${XDG_CONFIG_HOME:-${HOME}/.config}/muse/skills"
 CLAUDE_BASE="${HOME}/.claude/skills"
 CODEX_BASE="${HOME}/.codex/skills"
 ANTIGRAVITY_BASE="${HOME}/.gemini/config/skills"
+GEMINI_BASE="${HOME}/.gemini/skills"
 
 skill_files() {
   # skill_files <skill>: print the bundled files that make up one skill.
@@ -55,6 +56,7 @@ dest_for_target() {
     claude)      printf '%s/%s\n' "${CLAUDE_BASE}" "$1" ;;
     codex)       printf '%s/%s\n' "${CODEX_BASE}" "$1" ;;
     antigravity) printf '%s/%s\n' "${ANTIGRAVITY_BASE}" "$1" ;;
+    gemini)      printf '%s/%s\n' "${GEMINI_BASE}" "$1" ;;
     *) printf 'ERROR: unknown target: %s\n' "$2" >&2; return 1 ;;
   esac
 }
@@ -108,6 +110,10 @@ install_file() {
       printf '[dry-run] replace symlink with file: %s\n' "${dest}"
     else
       log "  replace symlink with file: ${dest}"
+      rm -f "${dest}" || {
+        printf '  FAILED to remove symlink: %s\n' "${dest}"
+        return 1
+      }
       if copy_atomic "${src}" "${dest}"; then
         printf '  updated: %s\n' "${dest}"
       else
@@ -172,6 +178,10 @@ install_skill_copy() {
       fi
       check="$(dirname "${check}")"
     done
+  done
+  # shellcheck disable=SC2086
+  for file in ${files}; do
+    parent="${dest}/$(dirname "${file}")"
     if [ ! -d "${parent}" ]; then
       if [ "${DRY_RUN}" -eq 1 ]; then
         printf '[dry-run] mkdir -p %s\n' "${parent}"
@@ -264,12 +274,13 @@ upgrade_skill() {
 # Parse flags.
 while [ $# -gt 0 ]; do
   case "$1" in
-    --all)          TARGETS="agents muse claude codex antigravity" ;;
+    --all)          TARGETS="agents muse claude codex antigravity gemini" ;;
     --agents)       TARGETS="${TARGETS} agents" ;;
     --muse)         TARGETS="${TARGETS} muse" ;;
     --claude)       TARGETS="${TARGETS} claude" ;;
     --codex)        TARGETS="${TARGETS} codex" ;;
-    --antigravity|--gemini) TARGETS="${TARGETS} antigravity" ;;
+    --antigravity)  TARGETS="${TARGETS} antigravity" ;;
+    --gemini)       TARGETS="${TARGETS} gemini" ;;
     --link)         LINK_MODE=1 ;;
     --upgrade) UPGRADE_MODE=1 ;;
     --dry-run)      DRY_RUN=1 ;;
@@ -295,7 +306,7 @@ fi
 # links are created against it, and linked installs refresh through it (a
 # missing canonical copy is still skipped, never newly installed).
 if [ -z "${TARGETS}" ]; then
-  TARGETS="agents muse claude codex antigravity"
+  TARGETS="agents muse claude codex antigravity gemini"
 elif [ "${LINK_MODE}" -eq 1 ] || [ "${UPGRADE_MODE}" -eq 1 ]; then
   TARGETS="agents ${TARGETS}"
 fi

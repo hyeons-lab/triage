@@ -59,6 +59,7 @@ jobs:
         run: |
           bash -n install.sh
           bash -n tests/verify-install.sh
+          shellcheck install.sh tests/verify-install.sh
           tests/verify-install.sh
 
       - name: Check formatting

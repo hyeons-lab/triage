@@ -1,10 +1,6 @@
 ---
 name: triage-coordination
-<<<<<<< HEAD
-description: "Coordinate multi-agent work across Triage sessions through triage-mcp: spawn role-based workers in isolated worktrees or remote hosts, dispatch self-contained briefs, block cleanly with wait_for_sessions, judge and verify results, and clean up owned workers. Use when splitting a task across parallel sessions, delegating across models/CLIs, or messaging another running session."
-=======
 description: "Coordinate multi-agent work across Triage sessions through triage-mcp: spawn role-based workers or managed worker groups in isolated worktrees or remote hosts, dispatch self-contained briefs, block cleanly with wait_for_sessions, judge and verify results, and clean up owned workers. Use when splitting a task across parallel sessions, delegating across models/CLIs, or messaging another running session."
->>>>>>> f04d03f (feat(workers): add managed session groups)
 ---
 
 # You are the session coordinator
@@ -183,7 +179,8 @@ When messaging an already-running session rather than spawning your own:
 - **Managed group cleanup:** When using managed worker groups, call
   `cleanup_worker_group` (with `subtree_session_id` to close one helper and its
   descendants while leaving sibling subtrees intact). Only the run's root
-  coordinator (or an outside/relay coordinator not in `group.workers`) may omit
+  coordinator (or a non-member outside/relay coordinator not in
+  `group.workers`, never a managed worker in the group) may omit
   `subtree_session_id` for whole-group cleanup; nested managed helpers must
   only close their own child subtrees and stay alive to report their result.
   Closed groups remain discoverable for recovery; delete worker worktrees only
