@@ -40,9 +40,48 @@ struct HostsFile {
     hosts: BTreeMap<String, RemoteHostConfig>,
 }
 
+#[derive(Debug, Clone)]
+struct SharedHttpClient {
+    runtime: Arc<tokio::runtime::Runtime>,
+    client: reqwest::Client,
+}
+
+/// Reusable Tokio runtime and HTTP client pool shared across remote host calls.
+#[derive(Debug, Clone, Default)]
+pub struct HttpRpcPool {
+    inner: Arc<std::sync::Mutex<Option<SharedHttpClient>>>,
+}
+
+impl HttpRpcPool {
+    fn shared(&self) -> Result<SharedHttpClient> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(shared) = guard.as_ref() {
+            return Ok(shared.clone());
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .context("creating async HTTP runtime for remote Triage RPC")?;
+        let client = reqwest::Client::builder()
+            .build()
+            .context("initializing HTTP client for remote Triage RPC")?;
+        let shared = SharedHttpClient {
+            runtime: Arc::new(runtime),
+            client,
+        };
+        *guard = Some(shared.clone());
+        Ok(shared)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HostRegistry {
     hosts: BTreeMap<String, RemoteHostConfig>,
+    http_pool: HttpRpcPool,
 }
 
 pub fn default_hosts_path() -> Option<PathBuf> {
@@ -95,7 +134,10 @@ impl HostRegistry {
                 bail!("host {name} url must start with http:// or https://");
             }
         }
-        Ok(Self { hosts: file.hosts })
+        Ok(Self {
+            hosts: file.hosts,
+            http_pool: HttpRpcPool::default(),
+        })
     }
 
     pub fn summaries(&self) -> Vec<RemoteHostSummary> {
@@ -115,11 +157,16 @@ impl HostRegistry {
         self.hosts.get(name)
     }
 
+    pub fn with_http_pool(mut self, pool: HttpRpcPool) -> Self {
+        self.http_pool = pool;
+        self
+    }
+
     pub fn connect(&self, name: &str) -> Result<WireRpcClient<HttpRpcTransport>> {
         let config = self
             .get(name)
             .ok_or_else(|| anyhow!("unknown Triage host {name:?}"))?;
-        let transport = HttpRpcTransport::new(config)?;
+        let transport = HttpRpcTransport::with_pool(config, &self.http_pool)?;
         Ok(WireRpcClient::new(transport))
     }
 }
@@ -165,24 +212,18 @@ pub struct HttpRpcTransport {
 }
 
 impl HttpRpcTransport {
-    pub fn new(config: &RemoteHostConfig) -> Result<Self> {
+    pub fn with_pool(config: &RemoteHostConfig, pool: &HttpRpcPool) -> Result<Self> {
         let base = config.url.trim().trim_end_matches('/');
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             bail!("remote host URL must use http:// or https://");
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("creating async HTTP runtime for remote Triage RPC")?;
-        let client = reqwest::Client::builder()
-            .build()
-            .context("initializing HTTP client for remote Triage RPC")?;
+        let shared = pool.shared()?;
         Ok(Self {
             rpc_url: format!("{base}{REMOTE_RPC_PATH}"),
             client_id: resolved_client_id(config),
             token: resolve_token(config),
-            runtime: Arc::new(runtime),
-            client,
+            runtime: shared.runtime,
+            client: shared.client,
         })
     }
 }
@@ -231,5 +272,30 @@ impl WireRpcTransport for HttpRpcTransport {
             }
             Ok(bytes.to_vec())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_registry_and_shared_pool_reuse_runtime_and_http_client() {
+        let toml = r#"
+            [hosts.gpu]
+            url = "http://127.0.0.1:9999/"
+        "#;
+        let registry = HostRegistry::parse(toml).unwrap();
+        let cfg = registry.get("gpu").unwrap();
+
+        let first = HttpRpcTransport::with_pool(cfg, &registry.http_pool).unwrap();
+        let second = HttpRpcTransport::with_pool(cfg, &registry.http_pool).unwrap();
+        assert!(Arc::ptr_eq(&first.runtime, &second.runtime));
+
+        let shared_pool = HttpRpcPool::default();
+        let reloaded = HostRegistry::parse(toml).unwrap();
+        let a = HttpRpcTransport::with_pool(reloaded.get("gpu").unwrap(), &shared_pool).unwrap();
+        let b = HttpRpcTransport::with_pool(registry.get("gpu").unwrap(), &shared_pool).unwrap();
+        assert!(Arc::ptr_eq(&a.runtime, &b.runtime));
     }
 }

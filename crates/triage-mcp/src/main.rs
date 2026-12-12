@@ -141,12 +141,14 @@ trait HostBackend {
 
 struct RegistryHostBackend {
     hosts_path: Option<PathBuf>,
+    http_pool: hosts::HttpRpcPool,
 }
 
 impl RegistryHostBackend {
     fn from_env() -> Self {
         Self {
             hosts_path: hosts::default_hosts_path(),
+            http_pool: hosts::HttpRpcPool::default(),
         }
     }
 
@@ -166,7 +168,9 @@ impl HostBackend for RegistryHostBackend {
     }
 
     fn connect(&self, host: &str) -> Result<Self::RemoteApi> {
-        self.load_registry()?.connect(host)
+        self.load_registry()?
+            .with_http_pool(self.http_pool.clone())
+            .connect(host)
     }
 }
 
@@ -2749,7 +2753,10 @@ mod tests {
         let server = McpServer::with_resources(
             local,
             Some(dir.clone()),
-            RegistryHostBackend { hosts_path: None },
+            RegistryHostBackend {
+                hosts_path: None,
+                http_pool: hosts::HttpRpcPool::default(),
+            },
         );
 
         let listed = server
