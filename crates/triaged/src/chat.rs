@@ -740,9 +740,79 @@ impl ChatHub {
         sender_info: Option<&SessionChatInfo>,
         sessions: &HashMap<SessionId, SessionChatInfo>,
     ) -> Result<(ChatMessage, ChatDispatch)> {
-        let mut state = self.lock_state()?;
+        let state = self.lock_state()?;
+        let sender_id = request.sender.canonical_actor_id();
+        let (mut state, disk_msgs) = self.prefetch_send_disk_log(
+            state,
+            &request.channel_id,
+            request.thread_root_id,
+            &sender_id,
+        )?;
         let staged = state.stage_catalog();
-        self.send_message_staged(&mut state, staged, request, sender_info, sessions)
+        self.send_message_staged(
+            &mut state,
+            staged,
+            request,
+            sender_info,
+            sessions,
+            disk_msgs.as_deref(),
+        )
+    }
+
+    fn prefetch_send_disk_log<'a>(
+        &'a self,
+        state: std::sync::MutexGuard<'a, ChatState>,
+        channel_id: &ChannelId,
+        thread_root_id: Option<u64>,
+        sender_id: &str,
+    ) -> Result<(
+        std::sync::MutexGuard<'a, ChatState>,
+        Option<Vec<ChatMessage>>,
+    )> {
+        let need_disk = if let Some(ch) = state.channels.get(channel_id) {
+            let in_mem = state.messages.get(channel_id);
+            let need_root = if let Some(root_id) = thread_root_id {
+                let in_mem_root = in_mem.is_some_and(|msgs| {
+                    msgs.iter()
+                        .any(|m| m.id == root_id && m.thread_root_id.is_none())
+                });
+                !in_mem_root
+                    && may_need_disk_for_message_id(&state, channel_id, ch.last_message_id, root_id)
+            } else {
+                false
+            };
+            let need_unseen = if thread_root_id.is_none() {
+                let prev_cursor = state
+                    .cursors
+                    .get(sender_id)
+                    .and_then(|m| m.get(channel_id))
+                    .copied()
+                    .unwrap_or(0);
+                if ch.last_message_id <= prev_cursor {
+                    false
+                } else {
+                    let at_capacity =
+                        in_mem.is_some_and(|d| d.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL);
+                    let oldest_mem_id = in_mem.and_then(|d| d.front()).map(|m| m.id);
+                    in_mem.is_none()
+                        || (at_capacity
+                            && oldest_mem_id
+                                .is_some_and(|oldest_id| prev_cursor.saturating_add(1) < oldest_id))
+                }
+            } else {
+                false
+            };
+            need_root || need_unseen
+        } else {
+            false
+        };
+        if !need_disk {
+            return Ok((state, None));
+        }
+        drop(state);
+        let disk_msgs = load_single_channel_log(&self.chat_dir, channel_id)?;
+        let state = self.lock_state()?;
+        Ok((state, disk_msgs))
     }
 
     fn send_message_staged(
@@ -752,6 +822,7 @@ impl ChatHub {
         request: ChatSendMessageRequest,
         sender_info: Option<&SessionChatInfo>,
         sessions: &HashMap<SessionId, SessionChatInfo>,
+        disk_msgs: Option<&[ChatMessage]>,
     ) -> Result<(ChatMessage, ChatDispatch)> {
         let trimmed = request.body.trim();
         ensure!(!trimmed.is_empty(), "chat message body must not be empty");
@@ -793,11 +864,11 @@ impl ChatHub {
                 ch_exists.last_message_id,
                 root_id,
             ) {
-                evicted_root = load_single_channel_log(&self.chat_dir, &request.channel_id)?
-                    .and_then(|msgs| {
-                        msgs.into_iter()
-                            .find(|m| m.id == root_id && m.thread_root_id.is_none())
-                    });
+                evicted_root = disk_msgs.and_then(|msgs| {
+                    msgs.iter()
+                        .find(|m| m.id == root_id && m.thread_root_id.is_none())
+                        .cloned()
+                });
                 evicted_root.is_some()
             } else {
                 false
@@ -945,8 +1016,7 @@ impl ChatHub {
                                     prev_cursor.saturating_add(1) < oldest_id
                                 }));
                         if may_need_disk {
-                            load_single_channel_log(&self.chat_dir, &request.channel_id)?
-                                .is_some_and(|disk_msgs| disk_msgs.iter().any(is_unseen_from_other))
+                            disk_msgs.is_some_and(|msgs| msgs.iter().any(is_unseen_from_other))
                         } else {
                             false
                         }
@@ -1120,7 +1190,28 @@ impl ChatHub {
         let to_spec = ChatActorSpec::for_session(to.clone());
         let to_id = to_spec.canonical_actor_id();
 
-        let mut state = self.lock_state()?;
+        let dm_channel_id = {
+            let state = self.lock_state()?;
+            let mut staged = state.stage_catalog();
+            ensure_actor_profile(&mut staged, &from_spec, from_info, now);
+            ensure_actor_profile(&mut staged, &to_spec, to_info, now);
+            let (dm_channel_id, _) = self.open_dm_into(
+                &mut staged,
+                ChatOpenDmRequest {
+                    requester: from_spec.clone(),
+                    targets: vec![to_id.clone()],
+                },
+                from_info,
+                sessions,
+                false,
+            )?;
+            dm_channel_id
+        };
+
+        let from_id = from_spec.canonical_actor_id();
+        let state = self.lock_state()?;
+        let (mut state, disk_msgs) =
+            self.prefetch_send_disk_log(state, &dm_channel_id, None, &from_id)?;
         let mut staged = state.stage_catalog();
         ensure_actor_profile(&mut staged, &from_spec, from_info, now);
         ensure_actor_profile(&mut staged, &to_spec, to_info, now);
@@ -1149,6 +1240,7 @@ impl ChatHub {
             },
             from_info,
             sessions,
+            disk_msgs.as_deref(),
         )?;
         // Also ensure caller does not trigger redundant terminal nudge for legacy mirror.
         dispatch.wake_targets.clear();
@@ -1167,12 +1259,71 @@ impl ChatHub {
             .unwrap_or(CHAT_DEFAULT_READ_LIMIT)
             .clamp(1, CHAT_MAX_READ_LIMIT);
         let mut state = self.lock_state()?;
+        let viewer_id = request.viewer.canonical_actor_id();
+        let initial_cursor = state
+            .cursors
+            .get(&viewer_id)
+            .and_then(|m| m.get(&request.channel_id))
+            .copied()
+            .unwrap_or(0);
+        let initial_after = if request.unread_only {
+            Some(
+                request
+                    .after_id
+                    .map_or(initial_cursor, |a| a.max(initial_cursor)),
+            )
+        } else {
+            request.after_id
+        };
+        let may_need_disk = {
+            let ch = state
+                .channels
+                .get(&request.channel_id)
+                .with_context(|| format!("channel '{}' not found", request.channel_id))?;
+            ensure_channel_access(ch, &viewer_id)?;
+            let in_mem = state.messages.get(&request.channel_id);
+            let at_capacity = in_mem.is_some_and(|d| d.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL);
+            let oldest_mem_id = in_mem.and_then(|d| d.front()).map(|m| m.id);
+            let mem_match_count = in_mem.map_or(0, |msgs| {
+                msgs.iter()
+                    .filter(|m| {
+                        let scope_ok = if let Some(root_id) = request.thread_root_id {
+                            m.id == root_id || m.thread_root_id == Some(root_id)
+                        } else {
+                            m.thread_root_id.is_none() || m.also_broadcast_to_channel
+                        };
+                        scope_ok
+                            && initial_after.is_none_or(|a| m.id > a)
+                            && request.before_id.is_none_or(|b| m.id < b)
+                            && (!request.unread_only || m.author_id != viewer_id)
+                    })
+                    .count()
+            });
+            at_capacity
+                && oldest_mem_id.is_some_and(|oldest_id| {
+                    request.thread_root_id.is_some()
+                        || initial_after.is_some_and(|a| a < oldest_id)
+                        || request.before_id.is_some_and(|b| b <= oldest_id)
+                        || mem_match_count <= limit
+                        || (request.mark_read
+                            && request.before_id.is_none()
+                            && initial_cursor.saturating_add(1) < oldest_id)
+                })
+        };
+        let disk_msgs = if may_need_disk {
+            drop(state);
+            let loaded = load_single_channel_log(&self.chat_dir, &request.channel_id)?;
+            state = self.lock_state()?;
+            loaded
+        } else {
+            None
+        };
+
         let mut staged = state.stage_catalog();
         let mut profile_dirty = ensure_defaults(&mut staged);
         if request.viewer.session_id.is_some() || request.viewer.client_id.is_some() {
             profile_dirty |= ensure_actor_profile(&mut staged, &request.viewer, viewer_info, now);
         }
-        let viewer_id = request.viewer.canonical_actor_id();
         {
             let ch = staged
                 .channels
@@ -1199,8 +1350,14 @@ impl ChatHub {
         };
 
         let in_mem = state.messages.get(&request.channel_id);
-        let at_capacity = in_mem.is_some_and(|d| d.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL);
-        let oldest_mem_id = in_mem.and_then(|d| d.front()).map(|m| m.id);
+        let merged_storage;
+        let source_msgs: Vec<&ChatMessage> = if let Some(ref disk) = disk_msgs {
+            merged_storage = merge_channel_history(Some(disk), in_mem);
+            merged_storage.iter().collect()
+        } else {
+            in_mem.into_iter().flat_map(|msgs| msgs.iter()).collect()
+        };
+
         let matches_query = |m: &&ChatMessage| -> bool {
             let scope_ok = if let Some(root_id) = request.thread_root_id {
                 m.id == root_id || m.thread_root_id == Some(root_id)
@@ -1212,27 +1369,12 @@ impl ChatHub {
                 && request.before_id.is_none_or(|b| m.id < b)
                 && (!request.unread_only || m.author_id != viewer_id)
         };
-        let mut filtered: Vec<ChatMessage> = in_mem
-            .into_iter()
-            .flat_map(|msgs| msgs.iter())
-            .filter(matches_query)
+        let mut filtered: Vec<ChatMessage> = source_msgs
+            .iter()
+            .copied()
+            .filter(|m| matches_query(m))
             .cloned()
             .collect();
-
-        // In-memory ring buffer caps at MAX_IN_MEMORY_MESSAGES_PER_CHANNEL; fall back to the
-        // persisted JSONL log whenever the query or `has_more` page could depend on evicted history.
-        let may_need_disk = at_capacity
-            && oldest_mem_id.is_some_and(|oldest_id| {
-                request.thread_root_id.is_some()
-                    || effective_after.is_some_and(|a| a < oldest_id)
-                    || request.before_id.is_some_and(|b| b <= oldest_id)
-                    || filtered.len() <= limit
-            });
-        if may_need_disk
-            && let Some(disk_msgs) = load_single_channel_log(&self.chat_dir, &request.channel_id)?
-        {
-            filtered = disk_msgs.iter().filter(matches_query).cloned().collect();
-        }
 
         let has_more = filtered.len() > limit;
         if has_more {
@@ -1248,23 +1390,49 @@ impl ChatHub {
 
         let mut new_cursor = current_cursor;
         let mut cursor_changed = false;
-        // Only advance the main channel cursor on forward channel reads, never on empty,
-        // historical (`before_id`), or thread-scoped reads.
+        // Advance the read cursor on forward reads; for thread-scoped reads, advance up to just
+        // before any unread main-stream message so reading a thread never skips unread stream msgs
+        // while still clearing mentions inside thread-only replies after the latest stream msg.
         if request.mark_read
-            && request.thread_root_id.is_none()
             && request.before_id.is_none()
             && let Some(max_seen) = filtered.iter().map(|m| m.id).max()
             && max_seen > new_cursor
         {
-            staged
-                .cursors
-                .entry(viewer_id.clone())
-                .or_default()
-                .insert(request.channel_id.clone(), max_seen);
-            self.save_metadata(&staged)?;
-            state.commit_catalog(staged);
-            new_cursor = max_seen;
-            cursor_changed = true;
+            let target_cursor = if request.thread_root_id.is_none() {
+                max_seen
+            } else {
+                let has_unread_stream = source_msgs.iter().copied().any(|m| {
+                    (m.thread_root_id.is_none() || m.also_broadcast_to_channel)
+                        && m.id > new_cursor
+                        && m.id <= max_seen
+                        && m.author_id != viewer_id
+                });
+                let oldest_mem_id = in_mem.and_then(|d| d.front()).map(|m| m.id);
+                let history_incomplete = disk_msgs.is_none()
+                    && oldest_mem_id.is_some_and(|oldest_id| {
+                        in_mem.is_some_and(|d| d.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL)
+                            && new_cursor.saturating_add(1) < oldest_id
+                    });
+                if has_unread_stream || history_incomplete {
+                    new_cursor
+                } else {
+                    max_seen
+                }
+            };
+            if target_cursor > new_cursor {
+                staged
+                    .cursors
+                    .entry(viewer_id.clone())
+                    .or_default()
+                    .insert(request.channel_id.clone(), target_cursor);
+                self.save_metadata(&staged)?;
+                state.commit_catalog(staged);
+                new_cursor = target_cursor;
+                cursor_changed = true;
+            } else if profile_dirty {
+                self.save_metadata(&staged)?;
+                state.commit_catalog(staged);
+            }
         } else if profile_dirty {
             self.save_metadata(&staged)?;
             state.commit_catalog(staged);
@@ -1493,23 +1661,51 @@ impl ChatHub {
         )?;
         let now = now_unix_millis();
         let mut state = self.lock_state()?;
+        let actor_id = request.actor.canonical_actor_id();
+        let prefetched_disk_msg = {
+            let ch = state
+                .channels
+                .get(&request.channel_id)
+                .with_context(|| format!("channel '{}' not found", request.channel_id))?;
+            ensure_channel_access(ch, &actor_id)?;
+            let in_memory_present = state
+                .messages
+                .get(&request.channel_id)
+                .is_some_and(|msgs| msgs.iter().any(|m| m.id == request.message_id));
+            if !in_memory_present
+                && may_need_disk_for_message_id(
+                    &state,
+                    &request.channel_id,
+                    ch.last_message_id,
+                    request.message_id,
+                )
+            {
+                drop(state);
+                let disk_msg = load_single_channel_log(&self.chat_dir, &request.channel_id)?
+                    .and_then(|msgs| msgs.into_iter().find(|m| m.id == request.message_id));
+                state = self.lock_state()?;
+                disk_msg
+            } else {
+                None
+            }
+        };
+
         let mut staged = state.stage_catalog();
         let profile_dirty = ensure_defaults(&mut staged)
             | ensure_actor_profile(&mut staged, &request.actor, actor_info, now);
-        let actor_id = request.actor.canonical_actor_id();
         let actor_handle = staged
             .profiles
             .get(&actor_id)
             .map(|p| p.handle.clone())
             .unwrap_or_else(|| actor_id.clone());
 
-        let (is_human_visible, ch_last_message_id) = {
+        let is_human_visible = {
             let ch = staged
                 .channels
                 .get(&request.channel_id)
                 .with_context(|| format!("channel '{}' not found", request.channel_id))?;
             ensure_channel_access(ch, &actor_id)?;
-            (is_human_visible_channel(ch), ch.last_message_id)
+            is_human_visible_channel(ch)
         };
 
         let in_memory_msg = state
@@ -1517,28 +1713,12 @@ impl ChatHub {
             .get(&request.channel_id)
             .and_then(|msgs| msgs.iter().find(|m| m.id == request.message_id))
             .cloned();
-        let mut target_msg = match in_memory_msg {
-            Some(msg) => msg,
-            None => {
-                let disk_msg = if may_need_disk_for_message_id(
-                    &state,
-                    &request.channel_id,
-                    ch_last_message_id,
-                    request.message_id,
-                ) {
-                    load_single_channel_log(&self.chat_dir, &request.channel_id)?
-                        .and_then(|msgs| msgs.into_iter().find(|m| m.id == request.message_id))
-                } else {
-                    None
-                };
-                disk_msg.with_context(|| {
-                    format!(
-                        "message #{} not found in channel '{}'",
-                        request.message_id, request.channel_id
-                    )
-                })?
-            }
-        };
+        let mut target_msg = in_memory_msg.or(prefetched_disk_msg).with_context(|| {
+            format!(
+                "message #{} not found in channel '{}'",
+                request.message_id, request.channel_id
+            )
+        })?;
 
         let mut applied = true;
         let mut existing_claim_holder = None;
@@ -3209,6 +3389,21 @@ fn now_unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn merge_channel_history(
+    disk_msgs: Option<&[ChatMessage]>,
+    in_mem: Option<&VecDeque<ChatMessage>>,
+) -> Vec<ChatMessage> {
+    let mut merged = match disk_msgs {
+        Some(disk) => disk.to_vec(),
+        None => Vec::new(),
+    };
+    if let Some(mem) = in_mem {
+        let last_disk_id = merged.last().map_or(0, |m| m.id);
+        merged.extend(mem.iter().filter(|m| m.id > last_disk_id).cloned());
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -4955,7 +5150,7 @@ mod tests {
         let chs_after = hub
             .list_channels(
                 ChatListChannelsRequest {
-                    viewer: ChatActorSpec::for_session(sid2),
+                    viewer: ChatActorSpec::for_session(sid2.clone()),
                     include_archived: false,
                 },
                 Some(&info2),
@@ -6605,7 +6800,7 @@ mod tests {
         let beta_channels = hub
             .list_channels(
                 ChatListChannelsRequest {
-                    viewer: ChatActorSpec::for_session(sid2),
+                    viewer: ChatActorSpec::for_session(sid2.clone()),
                     include_archived: false,
                 },
                 Some(&info2),
@@ -6617,5 +6812,43 @@ mod tests {
             .unwrap();
         assert_eq!(general.unread_count, 0);
         assert_eq!(general.unread_mention_count, 1);
+
+        // Reading only the main stream does not clear thread-only mention unreads.
+        let (main_read, _) = hub
+            .read_messages(
+                ChatReadMessagesRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    viewer: ChatActorSpec::for_session(sid2.clone()),
+                    after_id: None,
+                    before_id: None,
+                    unread_only: false,
+                    limit: None,
+                    mark_read: true,
+                },
+                Some(&info2),
+            )
+            .unwrap();
+        assert_eq!(main_read.channel.unread_mention_count, 1);
+
+        // Reading the thread with mark_read advances past the thread-only reply when no
+        // unread main-stream messages sit before it, clearing unread_mention_count.
+        let (thread_read, _) = hub
+            .read_messages(
+                ChatReadMessagesRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: Some(root.id),
+                    viewer: ChatActorSpec::for_session(sid2),
+                    after_id: None,
+                    before_id: None,
+                    unread_only: false,
+                    limit: None,
+                    mark_read: true,
+                },
+                Some(&info2),
+            )
+            .unwrap();
+        assert_eq!(thread_read.channel.unread_count, 0);
+        assert_eq!(thread_read.channel.unread_mention_count, 0);
     }
 }

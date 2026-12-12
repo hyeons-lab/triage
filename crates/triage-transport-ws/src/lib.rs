@@ -754,6 +754,7 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                     self.terminal_sync_subs.clear();
                     self.session_to_sync_sub.clear();
                     self.pending_events.clear();
+                    self.global_rx = None;
                 }
 
                 let update = self.api.server_update_info();
@@ -6285,5 +6286,58 @@ mod tests {
             parsed_m,
             ServerMessage::Error { error, .. } if error.code == "invalid_request"
         ));
+    }
+
+    #[test]
+    fn failed_reauth_hello_clears_global_receiver_and_drops_stale_pushes() {
+        let auth = FakeAuthenticator {
+            require_pairing: true,
+            pairing_code: "123456".to_string(),
+            paired_token: "secret-token".to_string(),
+            client_id: ClientId::new("c1").unwrap(),
+        };
+        let mut conn =
+            WebSocketSessionConnection::with_authenticator(FakeSessionApi::default(), auth);
+        let (tx1, rx1) = mpsc::channel();
+        conn.set_global_receiver(rx1);
+        assert!(conn.has_global_receiver());
+
+        let hello_ok = conn.handle_message(ClientMessage {
+            id: Some(json!("h-ok")),
+            request: ClientRequest::Hello {
+                client_id: Some(ClientId::new("c1").unwrap()),
+                token: Some("secret-token".to_string()),
+            },
+        });
+        assert!(matches!(hello_ok, ServerMessage::Response { .. }));
+        assert!(conn.has_global_receiver());
+
+        // Failed re-auth must detach the global receiver so stale pushes cannot queue.
+        let hello_bad = conn.handle_message(ClientMessage {
+            id: Some(json!("h-bad")),
+            request: ClientRequest::Hello {
+                client_id: Some(ClientId::new("c1").unwrap()),
+                token: Some("wrong-token".to_string()),
+            },
+        });
+        assert!(matches!(hello_bad, ServerMessage::Response { .. }));
+        assert!(!conn.has_global_receiver());
+
+        let _ = tx1.send(ServerMessage::Error {
+            id: None,
+            error: ProtocolError::new("stale", "should not be delivered"),
+        });
+
+        // Fresh auth with a fresh receiver observes zero stale messages from tx1.
+        let (_tx2, rx2) = mpsc::channel();
+        conn.handle_message(ClientMessage {
+            id: Some(json!("h-reauth")),
+            request: ClientRequest::Hello {
+                client_id: Some(ClientId::new("c1").unwrap()),
+                token: Some("secret-token".to_string()),
+            },
+        });
+        conn.set_global_receiver(rx2);
+        assert!(conn.drain_events().is_empty());
     }
 }

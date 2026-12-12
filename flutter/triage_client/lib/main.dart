@@ -4046,9 +4046,20 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           if (updated.id.isNotEmpty) {
             if (markRead) {
               final rawLastRead = (resp['last_read_id'] as num?)?.toInt() ?? 0;
-              final readUpTo = rawLastRead > updated.lastMessageId
+              final maxThreadSeen = applyThread && threadMsgs.isNotEmpty
+                  ? threadMsgs.map((m) => m.id).reduce((a, b) => a > b ? a : b)
+                  : 0;
+              if (maxThreadSeen > rawLastRead && _isClientConnected) {
+                unawaited(
+                  _client.chatMarkRead(
+                    channelId: updated.id,
+                    lastReadId: maxThreadSeen,
+                  ),
+                );
+              }
+              final readUpTo = rawLastRead > maxThreadSeen
                   ? rawLastRead
-                  : updated.lastMessageId;
+                  : maxThreadSeen;
               final prev = _chatMarkedReadIds[updated.id] ?? 0;
               if (readUpTo > prev) {
                 _chatMarkedReadIds[updated.id] = readUpTo;

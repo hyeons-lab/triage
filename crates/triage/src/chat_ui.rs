@@ -393,6 +393,7 @@ impl ChatUiState {
                         &mut self.selected_thread_idx,
                         resp.messages,
                     );
+                    self.upsert_channel(resp.channel);
                     self.clear_thread_error_note();
                 }
                 Err(err) => {
