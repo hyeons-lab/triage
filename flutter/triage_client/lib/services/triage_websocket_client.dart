@@ -715,6 +715,10 @@ class TriageWebSocketClient {
       } else if (type == 'session_terminated') {
         // Connection-wide push: a session was shut down or deleted.
         _eventController.add(message);
+      } else if (type == 'chat_message_posted' ||
+          type == 'chat_message_updated' ||
+          type == 'chat_channel_updated') {
+        _eventController.add(message);
       }
       // No branch for `update_available`: this client has never forwarded that
       // push, on JSON any more than on FlatBuffers, and nothing subscribes to
@@ -917,40 +921,40 @@ class TriageWebSocketClient {
     return result;
   }
 
-  Future<SessionJudgePolicyRecord?> getSessionJudgePolicy(
-    String sessionId,
+  SessionJudgePolicyRecord _parseSessionJudgePolicy(Map<String, dynamic> map) {
+    final hasPinned = map['has_pinned'] as bool? ?? false;
+    final pinned = map['pinned'] as bool? ?? false;
+    final effective = map['effective'] as bool? ?? false;
+    return (explicit: hasPinned ? pinned : null, effective: effective);
+  }
+
+  Future<SessionJudgePolicyRecord?> _requestSessionJudgePolicy(
+    String type,
+    Map<String, dynamic> extra,
   ) async {
     try {
-      final response = await _send('get_session_judge_policy', {
-        'session_id': sessionId,
-      });
-      final hasPinned = response['has_pinned'] as bool? ?? false;
-      final pinned = response['pinned'] as bool? ?? false;
-      final effective = response['effective'] as bool? ?? false;
-      return (explicit: hasPinned ? pinned : null, effective: effective);
+      final response = await _send(type, extra);
+      return _parseSessionJudgePolicy(response);
+    } on TriageAuthException {
+      rethrow;
     } catch (_) {
       return null;
     }
   }
 
+  Future<SessionJudgePolicyRecord?> getSessionJudgePolicy(String sessionId) =>
+      _requestSessionJudgePolicy('get_session_judge_policy', {
+        'session_id': sessionId,
+      });
+
   Future<SessionJudgePolicyRecord?> setSessionJudgePolicy(
     String sessionId,
     bool? enabled,
-  ) async {
-    try {
-      final response = await _send('set_session_judge_policy', {
-        'session_id': sessionId,
-        'has_enabled': enabled != null,
-        'enabled': enabled ?? false,
-      });
-      final hasPinned = response['has_pinned'] as bool? ?? false;
-      final pinned = response['pinned'] as bool? ?? false;
-      final effective = response['effective'] as bool? ?? false;
-      return (explicit: hasPinned ? pinned : null, effective: effective);
-    } catch (_) {
-      return null;
-    }
-  }
+  ) => _requestSessionJudgePolicy('set_session_judge_policy', {
+    'session_id': sessionId,
+    'has_enabled': enabled != null,
+    'enabled': enabled ?? false,
+  });
 
   Future<Map<String, SessionJudgePolicyRecord>>
   listSessionJudgePolicies() async {
@@ -962,13 +966,7 @@ class TriageWebSocketClient {
         final map = entry as Map<String, dynamic>;
         final sessionId = map['session_id'] as String?;
         if (sessionId != null) {
-          final hasPinned = map['has_pinned'] as bool? ?? false;
-          final pinned = map['pinned'] as bool? ?? false;
-          final effective = map['effective'] as bool? ?? false;
-          result[sessionId] = (
-            explicit: hasPinned ? pinned : null,
-            effective: effective,
-          );
+          result[sessionId] = _parseSessionJudgePolicy(map);
         }
       }
       return result;
@@ -1644,6 +1642,193 @@ class TriageWebSocketClient {
     }
   }
 
+  Map<String, dynamic> _humanChatActorPayload() => {
+    if (_authClientId != null && _authClientId!.isNotEmpty)
+      'client_id': _authClientId,
+  };
+
+  Future<Map<String, dynamic>> chatRegisterProfile({
+    String? handle,
+    String? role,
+  }) async {
+    final res = await _send('chat_register_profile', {
+      'request': {
+        'actor': _humanChatActorPayload(),
+        if (handle != null) 'handle': handle,
+        if (role != null) 'role': role,
+      },
+    });
+    return (res['profile'] as Map<String, dynamic>?) ?? const {};
+  }
+
+  Future<List<Map<String, dynamic>>> chatListMembers() async {
+    final res = await _send('chat_list_members');
+    final list = res['members'] as List<dynamic>? ?? const [];
+    return list.whereType<Map<String, dynamic>>().toList();
+  }
+
+  Future<List<Map<String, dynamic>>> chatListChannels({
+    bool includeArchived = false,
+  }) async {
+    final res = await _send('chat_list_channels', {
+      'request': {
+        'viewer': _humanChatActorPayload(),
+        'include_archived': includeArchived,
+      },
+    });
+    final list = res['channels'] as List<dynamic>? ?? const [];
+    return list.whereType<Map<String, dynamic>>().toList();
+  }
+
+  Future<Map<String, dynamic>> chatCreateChannel({
+    required String name,
+    String? kind,
+    String? topic,
+    List<String> memberTargets = const [],
+  }) async {
+    final res = await _send('chat_create_channel', {
+      'request': {
+        'name': name,
+        if (kind != null) 'kind': kind,
+        if (topic != null && topic.trim().isNotEmpty) 'topic': topic,
+        'creator': _humanChatActorPayload(),
+        'member_targets': memberTargets,
+      },
+    });
+    return (res['channel'] as Map<String, dynamic>?) ?? const {};
+  }
+
+  Future<Map<String, dynamic>> chatOpenDm({
+    required List<String> targets,
+  }) async {
+    final res = await _send('chat_open_dm', {
+      'request': {'requester': _humanChatActorPayload(), 'targets': targets},
+    });
+    return (res['channel'] as Map<String, dynamic>?) ?? const {};
+  }
+
+  Future<Map<String, dynamic>> chatJoinLeaveChannel({
+    required String channelId,
+    required bool join,
+  }) async {
+    final res = await _send('chat_join_leave_channel', {
+      'request': {
+        'channel_id': channelId,
+        'actor': _humanChatActorPayload(),
+        'join': join,
+      },
+    });
+    return (res['channel'] as Map<String, dynamic>?) ?? const {};
+  }
+
+  Future<Map<String, dynamic>> chatSendMessage({
+    required String channelId,
+    int? threadRootId,
+    bool alsoBroadcastToChannel = false,
+    required String body,
+    List<String> mentions = const [],
+    bool? wake,
+  }) async {
+    final res = await _send('chat_send_message', {
+      'request': {
+        'channel_id': channelId,
+        if (threadRootId != null) 'thread_root_id': threadRootId,
+        'also_broadcast_to_channel': alsoBroadcastToChannel,
+        'sender': _humanChatActorPayload(),
+        'body': body,
+        'mentions': mentions,
+        if (wake != null) 'wake': wake,
+      },
+    });
+    return (res['response'] as Map<String, dynamic>?) ?? const {};
+  }
+
+  Future<Map<String, dynamic>> chatReadMessages({
+    required String channelId,
+    int? threadRootId,
+    int? afterId,
+    int? beforeId,
+    bool unreadOnly = false,
+    int? limit,
+    bool markRead = false,
+  }) async {
+    final res = await _send('chat_read_messages', {
+      'request': {
+        'channel_id': channelId,
+        if (threadRootId != null) 'thread_root_id': threadRootId,
+        'viewer': _humanChatActorPayload(),
+        if (afterId != null) 'after_id': afterId,
+        if (beforeId != null) 'before_id': beforeId,
+        'unread_only': unreadOnly,
+        if (limit != null) 'limit': limit,
+        'mark_read': markRead,
+      },
+    });
+    return (res['response'] as Map<String, dynamic>?) ?? const {};
+  }
+
+  Future<Map<String, dynamic>> chatSignal({
+    required String channelId,
+    required int messageId,
+    required String signal,
+    String? note,
+    bool remove = false,
+    bool exclusiveClaim = false,
+  }) async {
+    final res = await _send('chat_signal', {
+      'request': {
+        'channel_id': channelId,
+        'message_id': messageId,
+        'actor': _humanChatActorPayload(),
+        'signal': signal,
+        if (note != null && note.trim().isNotEmpty) 'note': note,
+        'remove': remove,
+        'exclusive_claim': exclusiveClaim,
+      },
+    });
+    return (res['response'] as Map<String, dynamic>?) ?? const {};
+  }
+
+  Future<Map<String, dynamic>> chatMarkRead({
+    required String channelId,
+    int? lastReadId,
+  }) async {
+    final res = await _send('chat_mark_read', {
+      'request': {
+        'channel_id': channelId,
+        'viewer': _humanChatActorPayload(),
+        if (lastReadId != null) 'last_read_id': lastReadId,
+      },
+    });
+    return (res['channel'] as Map<String, dynamic>?) ?? const {};
+  }
+
+  Future<List<Map<String, dynamic>>> chatSearch({
+    String? query,
+    String? channelId,
+    String? author,
+    String? mention,
+    String? signal,
+    int? sinceMs,
+    int? limit,
+  }) async {
+    final res = await _send('chat_search', {
+      'request': {
+        'viewer': _humanChatActorPayload(),
+        if (query != null && query.trim().isNotEmpty) 'query': query,
+        if (channelId != null && channelId.trim().isNotEmpty)
+          'channel_id': channelId,
+        if (author != null && author.trim().isNotEmpty) 'author': author,
+        if (mention != null && mention.trim().isNotEmpty) 'mention': mention,
+        if (signal != null && signal.trim().isNotEmpty) 'signal': signal,
+        if (sinceMs != null) 'since_ms': sinceMs,
+        if (limit != null) 'limit': limit,
+      },
+    });
+    final list = res['messages'] as List<dynamic>? ?? const [];
+    return list.whereType<Map<String, dynamic>>().toList();
+  }
+
   void _cleanupPendingRequests() {
     for (final timer in _requestTimers.values) {
       timer.cancel();
@@ -1791,6 +1976,27 @@ class TriageWebSocketClient {
         fbs.ServerMessagePayloadTypeId.SessionTerminatedPayload) {
       final terminated = payload as fbs.SessionTerminatedPayload;
       return {'type': 'session_terminated', 'session_id': terminated.sessionId};
+    } else if (payloadType ==
+        fbs.ServerMessagePayloadTypeId.ChatMessagePostedPayload) {
+      final posted = payload as fbs.ChatMessagePostedPayload;
+      return {
+        'type': 'chat_message_posted',
+        'message': _parseChatMessage(posted.message),
+      };
+    } else if (payloadType ==
+        fbs.ServerMessagePayloadTypeId.ChatMessageUpdatedPayload) {
+      final updated = payload as fbs.ChatMessageUpdatedPayload;
+      return {
+        'type': 'chat_message_updated',
+        'message': _parseChatMessage(updated.message),
+      };
+    } else if (payloadType ==
+        fbs.ServerMessagePayloadTypeId.ChatChannelUpdatedPayload) {
+      final updated = payload as fbs.ChatChannelUpdatedPayload;
+      return {
+        'type': 'chat_channel_updated',
+        'channel': _parseChatChannel(updated.channel),
+      };
     }
     // Reached for `NONE`, or for a union member the bindings know but the
     // branches above have not been taught — which is exactly how the missing
@@ -2062,6 +2268,69 @@ class TriageWebSocketClient {
                       : Uint8List.fromList(rawPayload)),
           },
         };
+      case 24: // ChatMemberProfileResult
+        final prof = result as fbs.ChatMemberProfileResult;
+        return {
+          'result': 'chat_member_profile',
+          'profile': _parseChatMemberProfile(prof.profile),
+        };
+      case 25: // ChatMembersResult
+        final members = result as fbs.ChatMembersResult;
+        return {
+          'result': 'chat_members',
+          'members': (members.members ?? [])
+              .map(_parseChatMemberProfile)
+              .toList(),
+        };
+      case 26: // ChatChannelsResult
+        final channels = result as fbs.ChatChannelsResult;
+        return {
+          'result': 'chat_channels',
+          'channels': (channels.channels ?? []).map(_parseChatChannel).toList(),
+        };
+      case 27: // ChatChannelResult
+        final ch = result as fbs.ChatChannelResult;
+        return {
+          'result': 'chat_channel',
+          'channel': _parseChatChannel(ch.channel),
+        };
+      case 28: // ChatSendMessageResult
+        final sent = result as fbs.ChatSendMessageResult;
+        return {
+          'result': 'chat_send_message',
+          'response': {
+            'message': _parseChatMessage(sent.message),
+            'woke_session_ids': sent.wokeSessionIds ?? [],
+          },
+        };
+      case 29: // ChatReadMessagesResult
+        final read = result as fbs.ChatReadMessagesResult;
+        return {
+          'result': 'chat_read_messages',
+          'response': {
+            'channel': _parseChatChannel(read.channel),
+            'messages': (read.messages ?? []).map(_parseChatMessage).toList(),
+            'last_read_id': read.lastReadId,
+            'has_more': read.hasMore,
+          },
+        };
+      case 30: // ChatSignalResult
+        final sig = result as fbs.ChatSignalResult;
+        return {
+          'result': 'chat_signal',
+          'response': {
+            'applied': sig.applied,
+            'message': _parseChatMessage(sig.message),
+            if (sig.existingClaimHolder != null)
+              'existing_claim_holder': sig.existingClaimHolder,
+          },
+        };
+      case 31: // ChatMessagesResult
+        final msgs = result as fbs.ChatMessagesResult;
+        return {
+          'result': 'chat_messages',
+          'messages': (msgs.messages ?? []).map(_parseChatMessage).toList(),
+        };
       default:
         return _unhandled('server result', type.value);
     }
@@ -2160,21 +2429,7 @@ class TriageWebSocketClient {
     // the kind, never the whole attachment (a throw here would drop the
     // snapshot and strand the request's completer). The badge falls back
     // to 'agent' on a null kind, so a future agent stays recognizable.
-    String? kindName;
-    try {
-      // Explicit strings, not `kind.name.toLowerCase()`: the first
-      // multi-word kind would otherwise report a different string than
-      // the JSON transport's serde `snake_case`.
-      kindName = switch (agent.kind) {
-        fbs.AgentKind.Claude => 'claude',
-        fbs.AgentKind.Codex => 'codex',
-        fbs.AgentKind.Antigravity => 'antigravity',
-        fbs.AgentKind.Muse => 'muse',
-        fbs.AgentKind.Grok => 'grok',
-      };
-    } on StateError {
-      kindName = null;
-    }
+    final kindName = _agentKindNameOrNull(true, () => agent.kind);
     return {
       'kind': kindName,
       'conversation_id': agent.conversationId,
@@ -2697,6 +2952,175 @@ class TriageWebSocketClient {
         );
         break;
 
+      case 'chat_register_profile':
+        payloadType =
+            fbs.ClientRequestPayloadTypeId.ChatRegisterProfileRequestTable;
+        final req = extra?['request'] as Map<String, dynamic>?;
+        final role = req?['role'] as String?;
+        payload = fbs.ChatRegisterProfileRequestTableObjectBuilder(
+          actor: _buildChatActorSpec(req?['actor'] as Map<String, dynamic>?),
+          handle: req?['handle'] as String?,
+          role: role,
+          hasRole: role != null,
+        );
+        break;
+
+      case 'chat_list_members':
+        payloadType =
+            fbs.ClientRequestPayloadTypeId.ChatListMembersRequestTable;
+        payload = fbs.ChatListMembersRequestTableObjectBuilder();
+        break;
+
+      case 'chat_list_channels':
+        payloadType =
+            fbs.ClientRequestPayloadTypeId.ChatListChannelsRequestTable;
+        final req = extra?['request'] as Map<String, dynamic>?;
+        payload = fbs.ChatListChannelsRequestTableObjectBuilder(
+          viewer: _buildChatActorSpec(req?['viewer'] as Map<String, dynamic>?),
+          includeArchived: req?['include_archived'] as bool? ?? false,
+        );
+        break;
+
+      case 'chat_create_channel':
+        payloadType =
+            fbs.ClientRequestPayloadTypeId.ChatCreateChannelRequestTable;
+        final req = extra?['request'] as Map<String, dynamic>?;
+        final kindStr = req?['kind'] as String?;
+        payload = fbs.ChatCreateChannelRequestTableObjectBuilder(
+          name: req?['name'] as String?,
+          hasKind: kindStr != null,
+          kind: _chatChannelKindToFb(kindStr),
+          topic: req?['topic'] as String?,
+          creator: _buildChatActorSpec(
+            req?['creator'] as Map<String, dynamic>?,
+          ),
+          memberTargets: (req?['member_targets'] as List?)
+              ?.map((e) => e.toString())
+              .toList(),
+        );
+        break;
+
+      case 'chat_open_dm':
+        payloadType = fbs.ClientRequestPayloadTypeId.ChatOpenDmRequestTable;
+        final req = extra?['request'] as Map<String, dynamic>?;
+        payload = fbs.ChatOpenDmRequestTableObjectBuilder(
+          requester: _buildChatActorSpec(
+            req?['requester'] as Map<String, dynamic>?,
+          ),
+          targets: (req?['targets'] as List?)
+              ?.map((e) => e.toString())
+              .toList(),
+        );
+        break;
+
+      case 'chat_join_leave_channel':
+        payloadType =
+            fbs.ClientRequestPayloadTypeId.ChatJoinLeaveChannelRequestTable;
+        final req = extra?['request'] as Map<String, dynamic>?;
+        payload = fbs.ChatJoinLeaveChannelRequestTableObjectBuilder(
+          channelId: req?['channel_id'] as String?,
+          actor: _buildChatActorSpec(req?['actor'] as Map<String, dynamic>?),
+          join: req?['join'] as bool? ?? true,
+        );
+        break;
+
+      case 'chat_send_message':
+        payloadType =
+            fbs.ClientRequestPayloadTypeId.ChatSendMessageRequestTable;
+        final req = extra?['request'] as Map<String, dynamic>?;
+        final rootId = (req?['thread_root_id'] as num?)?.toInt();
+        final wake = req?['wake'] as bool?;
+        payload = fbs.ChatSendMessageRequestTableObjectBuilder(
+          channelId: req?['channel_id'] as String?,
+          hasThreadRootId: rootId != null,
+          threadRootId: rootId ?? 0,
+          alsoBroadcastToChannel:
+              req?['also_broadcast_to_channel'] as bool? ?? false,
+          sender: _buildChatActorSpec(req?['sender'] as Map<String, dynamic>?),
+          body: req?['body'] as String?,
+          mentions: (req?['mentions'] as List?)
+              ?.map((e) => e.toString())
+              .toList(),
+          hasWake: wake != null,
+          wake: wake ?? false,
+        );
+        break;
+
+      case 'chat_read_messages':
+        payloadType =
+            fbs.ClientRequestPayloadTypeId.ChatReadMessagesRequestTable;
+        final req = extra?['request'] as Map<String, dynamic>?;
+        final rootId = (req?['thread_root_id'] as num?)?.toInt();
+        final afterId = (req?['after_id'] as num?)?.toInt();
+        final beforeId = (req?['before_id'] as num?)?.toInt();
+        final readLimit = (req?['limit'] as num?)?.toInt();
+        if (readLimit != null) {
+          _requireUint32(readLimit, 'limit');
+        }
+        payload = fbs.ChatReadMessagesRequestTableObjectBuilder(
+          channelId: req?['channel_id'] as String?,
+          hasThreadRootId: rootId != null,
+          threadRootId: rootId ?? 0,
+          viewer: _buildChatActorSpec(req?['viewer'] as Map<String, dynamic>?),
+          hasAfterId: afterId != null,
+          afterId: afterId ?? 0,
+          hasBeforeId: beforeId != null,
+          beforeId: beforeId ?? 0,
+          unreadOnly: req?['unread_only'] as bool? ?? false,
+          hasLimit: readLimit != null,
+          limit: readLimit ?? 0,
+          markRead: req?['mark_read'] as bool? ?? false,
+        );
+        break;
+
+      case 'chat_signal':
+        payloadType = fbs.ClientRequestPayloadTypeId.ChatSignalRequestTable;
+        final req = extra?['request'] as Map<String, dynamic>?;
+        payload = fbs.ChatSignalRequestTableObjectBuilder(
+          channelId: req?['channel_id'] as String?,
+          messageId: (req?['message_id'] as num?)?.toInt() ?? 0,
+          actor: _buildChatActorSpec(req?['actor'] as Map<String, dynamic>?),
+          signal: req?['signal'] as String?,
+          note: req?['note'] as String?,
+          remove: req?['remove'] as bool? ?? false,
+          exclusiveClaim: req?['exclusive_claim'] as bool? ?? false,
+        );
+        break;
+
+      case 'chat_mark_read':
+        payloadType = fbs.ClientRequestPayloadTypeId.ChatMarkReadRequestTable;
+        final req = extra?['request'] as Map<String, dynamic>?;
+        final lastReadId = (req?['last_read_id'] as num?)?.toInt();
+        payload = fbs.ChatMarkReadRequestTableObjectBuilder(
+          channelId: req?['channel_id'] as String?,
+          viewer: _buildChatActorSpec(req?['viewer'] as Map<String, dynamic>?),
+          hasLastReadId: lastReadId != null,
+          lastReadId: lastReadId ?? 0,
+        );
+        break;
+
+      case 'chat_search':
+        payloadType = fbs.ClientRequestPayloadTypeId.ChatSearchRequestTable;
+        final req = extra?['request'] as Map<String, dynamic>?;
+        final sinceMs = (req?['since_ms'] as num?)?.toInt();
+        final searchLimit = (req?['limit'] as num?)?.toInt();
+        if (searchLimit != null) {
+          _requireUint32(searchLimit, 'limit');
+        }
+        payload = fbs.ChatSearchRequestTableObjectBuilder(
+          query: req?['query'] as String?,
+          channelId: req?['channel_id'] as String?,
+          author: req?['author'] as String?,
+          mention: req?['mention'] as String?,
+          signal: req?['signal'] as String?,
+          hasSinceMs: sinceMs != null,
+          sinceMs: sinceMs ?? 0,
+          hasLimit: searchLimit != null,
+          limit: searchLimit ?? 0,
+          viewer: _buildChatActorSpec(req?['viewer'] as Map<String, dynamic>?),
+        );
+        break;
+
       default:
         throw UnimplementedError(
           'FlatBuffers serialization not implemented for request type: $type',
@@ -2709,5 +3133,167 @@ class TriageWebSocketClient {
       payload: payload,
     );
     return msg.toBytes();
+  }
+
+  void _requireUint32(int value, String field) {
+    if (value < 0 || value > 0xFFFFFFFF) {
+      throw RangeError.range(value, 0, 0xFFFFFFFF, field);
+    }
+  }
+
+  fbs.ChatActorSpecTableObjectBuilder _buildChatActorSpec(
+    Map<String, dynamic>? map,
+  ) {
+    return fbs.ChatActorSpecTableObjectBuilder(
+      sessionId: map?['session_id'] as String?,
+      clientId: map?['client_id'] as String?,
+    );
+  }
+
+  fbs.ChatChannelKind _chatChannelKindToFb(String? kind) {
+    return switch (kind) {
+      null => fbs.ChatChannelKind.Public,
+      'public' => fbs.ChatChannelKind.Public,
+      'repo' => fbs.ChatChannelKind.Repo,
+      'direct' => fbs.ChatChannelKind.Direct,
+      _ => throw ArgumentError.value(kind, 'kind', 'Unknown chat channel kind'),
+    };
+  }
+
+  String _chatChannelKindName(fbs.ChatChannelKind Function() read) {
+    try {
+      return switch (read()) {
+        fbs.ChatChannelKind.Public => 'public',
+        fbs.ChatChannelKind.Repo => 'repo',
+        fbs.ChatChannelKind.Direct => 'direct',
+      };
+    } catch (_) {
+      return 'public';
+    }
+  }
+
+  String _chatAuthorKindName(fbs.ChatAuthorKind Function() read) {
+    try {
+      return switch (read()) {
+        fbs.ChatAuthorKind.Human => 'human',
+        fbs.ChatAuthorKind.Agent => 'agent',
+        fbs.ChatAuthorKind.Shell => 'shell',
+        fbs.ChatAuthorKind.System => 'system',
+      };
+    } catch (_) {
+      return 'human';
+    }
+  }
+
+  String _chatPresenceName(fbs.ChatPresence Function() read) {
+    try {
+      return switch (read()) {
+        fbs.ChatPresence.Waiting => 'waiting',
+        fbs.ChatPresence.Active => 'active',
+        fbs.ChatPresence.IdleReady => 'idle_ready',
+        fbs.ChatPresence.Offline => 'offline',
+      };
+    } catch (_) {
+      return 'offline';
+    }
+  }
+
+  String? _agentKindNameOrNull(
+    bool hasAgentKind,
+    fbs.AgentKind Function() read,
+  ) {
+    if (!hasAgentKind) return null;
+    try {
+      // Explicit strings, not `kind.name.toLowerCase()`: the first
+      // multi-word kind would otherwise report a different string than
+      // the JSON transport's serde `snake_case`.
+      return switch (read()) {
+        fbs.AgentKind.Claude => 'claude',
+        fbs.AgentKind.Codex => 'codex',
+        fbs.AgentKind.Antigravity => 'antigravity',
+        fbs.AgentKind.Muse => 'muse',
+        fbs.AgentKind.Grok => 'grok',
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic> _parseChatMemberProfile(
+    fbs.ChatMemberProfileTable? profile,
+  ) {
+    if (profile == null) return {};
+    return {
+      'actor_id': profile.actorId ?? '',
+      'kind': _chatAuthorKindName(() => profile.kind),
+      if (profile.sessionId != null) 'session_id': profile.sessionId,
+      'agent_kind': _agentKindNameOrNull(
+        profile.hasAgentKind,
+        () => profile.agentKind,
+      ),
+      'handle': profile.handle ?? '',
+      if (profile.role != null) 'role': profile.role,
+      'presence': _chatPresenceName(() => profile.presence),
+      'joined_channels': profile.joinedChannels ?? const <String>[],
+      'updated_at_ms': profile.updatedAtMs,
+    };
+  }
+
+  Map<String, dynamic> _parseChatChannel(fbs.ChatChannelTable? channel) {
+    if (channel == null) return {};
+    return {
+      'id': channel.id ?? '',
+      'name': channel.name ?? '',
+      'kind': _chatChannelKindName(() => channel.kind),
+      if (channel.topic != null) 'topic': channel.topic,
+      if (channel.repoRoot != null) 'repo_root': channel.repoRoot,
+      'member_ids': channel.memberIds ?? const <String>[],
+      'last_message_id': channel.lastMessageId,
+      'last_activity_ms': channel.lastActivityMs,
+      'unread_count': channel.unreadCount,
+      'unread_mention_count': channel.unreadMentionCount,
+      'archived': channel.archived,
+    };
+  }
+
+  Map<String, dynamic> _parseChatMessage(fbs.ChatMessageTable? msg) {
+    if (msg == null) return {};
+    return {
+      'id': msg.id,
+      'channel_id': msg.channelId ?? '',
+      if (msg.hasThreadRootId) 'thread_root_id': msg.threadRootId,
+      'also_broadcast_to_channel': msg.alsoBroadcastToChannel,
+      'author_id': msg.authorId ?? '',
+      'author_handle': msg.authorHandle ?? '',
+      'author_kind': _chatAuthorKindName(() => msg.authorKind),
+      if (msg.authorSessionId != null) 'author_session_id': msg.authorSessionId,
+      'body': msg.body ?? '',
+      'mentions': (msg.mentions ?? const [])
+          .map(
+            (m) => {
+              'token': m.token ?? '',
+              if (m.actorId != null) 'actor_id': m.actorId,
+            },
+          )
+          .toList(),
+      'signals': (msg.signals ?? const [])
+          .map(
+            (s) => {
+              'kind': _decodeWireSignalKind(s.kind ?? 'ack'),
+              'actor_id': s.actorId ?? '',
+              'actor_handle': s.actorHandle ?? '',
+              if (s.note != null) 'note': s.note,
+              'updated_at_ms': s.updatedAtMs,
+            },
+          )
+          .toList(),
+      'reply_count': msg.replyCount,
+      if (msg.hasLatestReplyAtMs) 'latest_reply_at_ms': msg.latestReplyAtMs,
+      'created_at_ms': msg.createdAtMs,
+    };
+  }
+
+  String _decodeWireSignalKind(String raw) {
+    return raw.toLowerCase();
   }
 }

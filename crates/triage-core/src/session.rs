@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::AgentAttachment;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct SessionId(String);
 
 impl SessionId {
@@ -15,12 +16,11 @@ impl SessionId {
         let id = id.into();
         ensure!(!id.trim().is_empty(), "session id must be set");
         ensure!(
-            !id.contains('/')
-                && !id.contains('\\')
-                && !id.contains('\0')
-                && id != "."
-                && id != ".."
-                && !id.contains(".."),
+            !id.chars().any(char::is_control),
+            "session id must not contain control characters"
+        );
+        ensure!(
+            !id.contains('/') && !id.contains('\\') && id != "." && !id.contains(".."),
             "session id must not contain path separators or traversal segments"
         );
         Ok(Self(id))
@@ -28,6 +28,14 @@ impl SessionId {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for SessionId {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
     }
 }
 
@@ -44,17 +52,30 @@ impl fmt::Display for SessionId {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct ClientId(String);
 
 impl ClientId {
     pub fn new(id: impl Into<String>) -> Result<Self> {
         let id = id.into();
         ensure!(!id.trim().is_empty(), "client id must be set");
+        ensure!(
+            !id.chars().any(|c| c.is_control()),
+            "client id must not contain control characters"
+        );
         Ok(Self(id))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for ClientId {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
     }
 }
 
@@ -1315,6 +1336,87 @@ pub trait SessionApi {
     ) -> Result<FetchTerminalRowsResponse> {
         anyhow::bail!("terminal row fetching is not supported by this session API")
     }
+    /// Register or update a session or human chat profile (handle, role).
+    fn chat_register_profile(
+        &self,
+        _request: crate::chat::ChatRegisterProfileRequest,
+    ) -> Result<crate::chat::ChatMemberProfile> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
+    /// List chat members and live presence.
+    fn chat_list_members(&self) -> Result<Vec<crate::chat::ChatMemberProfile>> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
+    /// List channels and DMs visible to the caller, with unread and mention counts.
+    fn chat_list_channels(
+        &self,
+        _request: crate::chat::ChatListChannelsRequest,
+    ) -> Result<Vec<crate::chat::ChatChannel>> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
+    /// Create a named public or repo channel (idempotent if slug already exists).
+    fn chat_create_channel(
+        &self,
+        _request: crate::chat::ChatCreateChannelRequest,
+    ) -> Result<crate::chat::ChatChannel> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
+    /// Open or return the canonical direct-message channel between participants.
+    fn chat_open_dm(
+        &self,
+        _request: crate::chat::ChatOpenDmRequest,
+    ) -> Result<crate::chat::ChatChannel> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
+    /// Join or leave a chat channel.
+    fn chat_join_leave_channel(
+        &self,
+        _request: crate::chat::ChatJoinLeaveChannelRequest,
+    ) -> Result<crate::chat::ChatChannel> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
+    /// Post a message to a channel, DM, or thread, resolving `@mentions` and wake nudges.
+    fn chat_send_message(
+        &self,
+        _request: crate::chat::ChatSendMessageRequest,
+    ) -> Result<crate::chat::ChatSendMessageResponse> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
+    /// Read bounded channel or thread history and optionally advance the viewer's read cursor.
+    fn chat_read_messages(
+        &self,
+        _request: crate::chat::ChatReadMessagesRequest,
+    ) -> Result<crate::chat::ChatReadMessagesResponse> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
+    /// Block up to `request.timeout_ms` waiting for matching chat messages.
+    fn chat_wait(
+        &self,
+        _request: crate::chat::ChatWaitRequest,
+    ) -> Result<crate::chat::ChatWaitResponse> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
+    /// Add, remove, update, or exclusively claim a structured workflow signal on a message.
+    fn chat_signal(
+        &self,
+        _request: crate::chat::ChatSignalRequest,
+    ) -> Result<crate::chat::ChatSignalResponse> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
+    /// Advance the viewer's read cursor in a channel without returning message bodies.
+    fn chat_mark_read(
+        &self,
+        _request: crate::chat::ChatMarkReadRequest,
+    ) -> Result<crate::chat::ChatChannel> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
+    /// Search retained chat history across channels.
+    fn chat_search(
+        &self,
+        _request: crate::chat::ChatSearchRequest,
+    ) -> Result<Vec<crate::chat::ChatMessage>> {
+        anyhow::bail!("agent chat is not supported by this session API")
+    }
 }
 
 impl<T: SessionApi + ?Sized> SessionApi for std::sync::Arc<T> {
@@ -1486,6 +1588,75 @@ impl<T: SessionApi + ?Sized> SessionApi for std::sync::Arc<T> {
         request: FetchTerminalRowsRequest,
     ) -> Result<FetchTerminalRowsResponse> {
         (**self).fetch_terminal_rows(request)
+    }
+    fn chat_register_profile(
+        &self,
+        request: crate::chat::ChatRegisterProfileRequest,
+    ) -> Result<crate::chat::ChatMemberProfile> {
+        (**self).chat_register_profile(request)
+    }
+    fn chat_list_members(&self) -> Result<Vec<crate::chat::ChatMemberProfile>> {
+        (**self).chat_list_members()
+    }
+    fn chat_list_channels(
+        &self,
+        request: crate::chat::ChatListChannelsRequest,
+    ) -> Result<Vec<crate::chat::ChatChannel>> {
+        (**self).chat_list_channels(request)
+    }
+    fn chat_create_channel(
+        &self,
+        request: crate::chat::ChatCreateChannelRequest,
+    ) -> Result<crate::chat::ChatChannel> {
+        (**self).chat_create_channel(request)
+    }
+    fn chat_open_dm(
+        &self,
+        request: crate::chat::ChatOpenDmRequest,
+    ) -> Result<crate::chat::ChatChannel> {
+        (**self).chat_open_dm(request)
+    }
+    fn chat_join_leave_channel(
+        &self,
+        request: crate::chat::ChatJoinLeaveChannelRequest,
+    ) -> Result<crate::chat::ChatChannel> {
+        (**self).chat_join_leave_channel(request)
+    }
+    fn chat_send_message(
+        &self,
+        request: crate::chat::ChatSendMessageRequest,
+    ) -> Result<crate::chat::ChatSendMessageResponse> {
+        (**self).chat_send_message(request)
+    }
+    fn chat_read_messages(
+        &self,
+        request: crate::chat::ChatReadMessagesRequest,
+    ) -> Result<crate::chat::ChatReadMessagesResponse> {
+        (**self).chat_read_messages(request)
+    }
+    fn chat_wait(
+        &self,
+        request: crate::chat::ChatWaitRequest,
+    ) -> Result<crate::chat::ChatWaitResponse> {
+        (**self).chat_wait(request)
+    }
+    fn chat_signal(
+        &self,
+        request: crate::chat::ChatSignalRequest,
+    ) -> Result<crate::chat::ChatSignalResponse> {
+        (**self).chat_signal(request)
+    }
+    fn chat_mark_read(
+        &self,
+        request: crate::chat::ChatMarkReadRequest,
+    ) -> Result<crate::chat::ChatChannel> {
+        (**self).chat_mark_read(request)
+    }
+    fn chat_search(
+        &self,
+        request: crate::chat::ChatSearchRequest,
+    ) -> Result<Vec<crate::chat::ChatMessage>> {
+        (**self).chat_search(request)
     }
 }
 
@@ -1872,23 +2043,66 @@ mod tests {
 
     #[test]
     fn session_id_rejects_path_separators_and_traversal_components() {
-        for invalid in [
-            "",
-            "   ",
-            ".",
-            "..",
-            "../etc/passwd",
-            "session/1",
-            "session\\1",
-            "session\0id",
+        for (invalid, expected_err) in [
+            ("", "session id must be set"),
+            ("   ", "session id must be set"),
+            (".", "path separators or traversal segments"),
+            ("..", "path separators or traversal segments"),
+            ("../etc/passwd", "path separators or traversal segments"),
+            ("session/1", "path separators or traversal segments"),
+            ("session\\1", "path separators or traversal segments"),
+            ("session\0id", "control characters"),
+            ("session\nid", "control characters"),
+            ("session\x1b[31mid", "control characters"),
         ] {
+            let err = SessionId::new(invalid).expect_err("expected SessionId::new to fail");
             assert!(
-                SessionId::new(invalid).is_err(),
-                "expected SessionId::new({invalid:?}) to fail"
+                err.to_string().contains(expected_err),
+                "expected SessionId::new({invalid:?}) error to contain {expected_err:?}, got: {err}"
+            );
+            let json = serde_json::to_string(invalid).unwrap();
+            let de_err = serde_json::from_str::<SessionId>(&json)
+                .expect_err("expected serde Deserialize SessionId to fail");
+            assert!(
+                de_err.to_string().contains(expected_err),
+                "expected serde Deserialize SessionId({invalid:?}) error to contain {expected_err:?}, got: {de_err}"
             );
         }
         assert!(SessionId::new("session-1").is_ok());
         assert!(SessionId::new("session.v1").is_ok());
+        assert_eq!(
+            serde_json::from_str::<SessionId>("\"session-1\"")
+                .unwrap()
+                .as_str(),
+            "session-1"
+        );
+
+        for (invalid, expected_err) in [
+            ("", "client id must be set"),
+            ("   ", "client id must be set"),
+            ("client\0id", "control characters"),
+            ("client\nid", "control characters"),
+            ("client\x1b[31m", "control characters"),
+        ] {
+            let err = ClientId::new(invalid).expect_err("expected ClientId::new to fail");
+            assert!(
+                err.to_string().contains(expected_err),
+                "expected ClientId::new({invalid:?}) error to contain {expected_err:?}, got: {err}"
+            );
+            let json = serde_json::to_string(invalid).unwrap();
+            let de_err = serde_json::from_str::<ClientId>(&json)
+                .expect_err("expected serde Deserialize ClientId to fail");
+            assert!(
+                de_err.to_string().contains(expected_err),
+                "expected serde Deserialize ClientId({invalid:?}) error to contain {expected_err:?}, got: {de_err}"
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<ClientId>("\"client-1\"")
+                .unwrap()
+                .as_str(),
+            "client-1"
+        );
     }
 
     #[test]

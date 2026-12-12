@@ -2,9 +2,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use triage_core::chat::{
+    ChannelId, ChatActorSpec, ChatChannel, ChatCreateChannelRequest, ChatJoinLeaveChannelRequest,
+    ChatListChannelsRequest, ChatMemberProfile, ChatMessage, ChatOpenDmRequest,
+    ChatReadMessagesRequest, ChatReadMessagesResponse, ChatSearchRequest, ChatSendMessageRequest,
+    ChatSendMessageResponse, ChatSignalRequest, ChatSignalResponse,
+};
 use triage_core::judge::SessionJudgePolicy;
 use triage_core::session::{
     AttachMode, AttachSessionRequest, ClientId, CompletedSession, InputLeaseState,
@@ -22,6 +29,18 @@ const MAX_EVENTS_PER_SESSION_TICK: usize = 256;
 /// The query is a blocking IPC round-trip, so it runs off the UI thread.
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const RAIL_METADATA_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const ACTIVE_CHAT_POLL_INTERVAL: Duration = Duration::from_millis(800);
+const BACKGROUND_CHAT_POLL_INTERVAL: Duration = Duration::from_secs(3);
+#[cfg(any(unix, windows))]
+const MAX_CHAT_POLL_BACKOFF: Duration = Duration::from_secs(15);
+
+fn chat_poll_interval(open: bool) -> Duration {
+    if open {
+        ACTIVE_CHAT_POLL_INTERVAL
+    } else {
+        BACKGROUND_CHAT_POLL_INTERVAL
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct RailMetadataUpdate {
@@ -31,6 +50,163 @@ struct RailMetadataUpdate {
 
 enum PollerControl {
     Refresh,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPollSnapshot {
+    pub generation: u64,
+    pub channel_id: ChannelId,
+    pub thread_root_id: Option<u64>,
+    pub channels: Option<Vec<ChatChannel>>,
+    pub members: Option<Vec<ChatMemberProfile>>,
+    pub messages: Option<Vec<ChatMessage>>,
+    pub thread_messages: Option<Vec<ChatMessage>>,
+    pub error: Option<String>,
+    pub thread_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChatPollTarget {
+    generation: u64,
+    open: bool,
+    channel_id: ChannelId,
+    thread_root_id: Option<u64>,
+    closed: bool,
+    stopped: bool,
+    next_poll_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone)]
+struct ChatPollControl {
+    shared: Arc<(Mutex<ChatPollTarget>, Condvar)>,
+}
+
+impl ChatPollControl {
+    fn new(channel_id: ChannelId) -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(ChatPollTarget {
+                    generation: 0,
+                    open: false,
+                    channel_id,
+                    thread_root_id: None,
+                    closed: false,
+                    stopped: false,
+                    next_poll_at: None,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn update(&self, open: bool, channel_id: &ChannelId, thread_root_id: Option<u64>) {
+        if let Ok(mut guard) = self.shared.0.lock()
+            && (guard.open != open
+                || &guard.channel_id != channel_id
+                || guard.thread_root_id != thread_root_id)
+        {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.open = open;
+            guard.channel_id = channel_id.clone();
+            guard.thread_root_id = thread_root_id;
+            guard.next_poll_at = Some(Instant::now() + chat_poll_interval(open));
+            self.shared.1.notify_all();
+        }
+    }
+
+    fn invalidate(&self) {
+        if let Ok(mut guard) = self.shared.0.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            // Defer the next background poll instead of waking immediately so
+            // synchronous refresh_active(mark_read: true) completes first.
+            guard.next_poll_at = Some(Instant::now() + chat_poll_interval(guard.open));
+        }
+    }
+
+    fn current_generation(&self) -> Option<u64> {
+        self.shared.0.lock().ok().map(|g| g.generation)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn next_target(&self) -> Option<ChatPollTarget> {
+        let mut guard = self.shared.0.lock().ok()?;
+        loop {
+            if guard.closed {
+                return None;
+            }
+            if let Some(deadline) = guard.next_poll_at {
+                let now = Instant::now();
+                if deadline > now {
+                    let wait = deadline.saturating_duration_since(now);
+                    let (next_guard, _) = self.shared.1.wait_timeout(guard, wait).ok()?;
+                    guard = next_guard;
+                    continue;
+                }
+                guard.next_poll_at = None;
+            }
+            return Some(guard.clone());
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.shared.0.lock() {
+            guard.closed = true;
+            self.shared.1.notify_all();
+        }
+    }
+
+    fn mark_stopped(&self) {
+        if let Ok(mut guard) = self.shared.0.lock() {
+            guard.stopped = true;
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.shared.0.lock().map(|g| g.stopped).unwrap_or(true)
+    }
+}
+
+#[derive(Debug)]
+struct ChatPollGuard(ChatPollControl);
+
+impl Drop for ChatPollGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+pub trait ChatBackend {
+    fn human_chat_actor(&self) -> ChatActorSpec;
+    fn select_session_by_id(&mut self, session_id: &SessionId) -> bool;
+    fn chat_list_channels(&self) -> Result<Vec<ChatChannel>>;
+    fn chat_list_members(&self) -> Result<Vec<ChatMemberProfile>>;
+    fn chat_read_messages(
+        &self,
+        request: ChatReadMessagesRequest,
+    ) -> Result<ChatReadMessagesResponse>;
+    fn chat_send_message(&self, request: ChatSendMessageRequest)
+    -> Result<ChatSendMessageResponse>;
+    fn chat_signal(&self, request: ChatSignalRequest) -> Result<ChatSignalResponse>;
+    fn chat_create_channel(&self, request: ChatCreateChannelRequest) -> Result<ChatChannel>;
+    fn chat_open_dm(&self, request: ChatOpenDmRequest) -> Result<ChatChannel>;
+    fn chat_join_leave_channel(&self, request: ChatJoinLeaveChannelRequest) -> Result<ChatChannel>;
+    fn chat_search(&self, request: ChatSearchRequest) -> Result<Vec<ChatMessage>>;
+
+    fn has_background_chat_poller(&self) -> bool {
+        false
+    }
+
+    fn sync_chat_poll_target(
+        &self,
+        _open: bool,
+        _channel_id: &ChannelId,
+        _thread_root_id: Option<u64>,
+    ) {
+    }
+
+    fn drain_chat_poll(&self) -> Option<ChatPollSnapshot> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,11 +237,11 @@ pub struct LocalSessionApp {
     /// drains this channel without ever blocking. `None` in embedded mode, where
     /// status never changes.
     update_rx: Option<Receiver<ServerUpdateInfo>>,
-    /// Fresh rail metadata (labels, idle snippets, approvals, judge policy)
-    /// pushed by the background poller (IPC mode only).
     rail_metadata_rx: Option<Receiver<RailMetadataUpdate>>,
     rail_poller_tx: Option<Sender<PollerControl>>,
     update_poller_stop_tx: Option<Sender<()>>,
+    chat_poll_control: Option<ChatPollGuard>,
+    chat_poll_rx: Option<Receiver<ChatPollSnapshot>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,21 +265,37 @@ impl LocalSessionApp {
     #[cfg(any(unix, windows))]
     pub fn connect(socket_path: impl Into<PathBuf>, size: SessionSize) -> Result<Self> {
         let manager = IpcClient::new(socket_path);
-        // The poller owns its own stateless client (each round-trip reconnects),
+        // Each poller owns its own stateless client (each round-trip reconnects),
         // so it can block on IPC without touching the UI thread's manager.
         let (update_rx, update_poller_stop_tx) = spawn_update_poller(manager.clone());
         let (rail_metadata_rx, rail_poller_tx) = spawn_rail_metadata_poller(manager.clone());
-        let mut app = Self::start_with_manager(Box::new(manager), size, false)?;
+        let mut app = Self::start_with_manager(Box::new(manager.clone()), size, false)?;
+        let chat_control = ChatPollControl::new(ChannelId::default());
         app.update_rx = Some(update_rx);
         app.update_poller_stop_tx = Some(update_poller_stop_tx);
         app.rail_metadata_rx = Some(rail_metadata_rx);
         app.rail_poller_tx = Some(rail_poller_tx);
+        if let Some(chat_rx) =
+            spawn_chat_poller(manager, app.human_chat_actor(), chat_control.clone())
+        {
+            app.chat_poll_control = Some(ChatPollGuard(chat_control));
+            app.chat_poll_rx = Some(chat_rx);
+        }
         Ok(app)
     }
 
     fn start_with_log_dir(size: SessionSize, log_dir: PathBuf) -> Result<Self> {
         let manager = SessionManager::new(SessionManagerConfig::new(log_dir));
         Self::start_with_manager(Box::new(manager), size, true)
+    }
+
+    /// Starts an app backed by a caller-supplied [`SessionApi`] implementation.
+    pub fn start_with_api(
+        manager: Box<dyn SessionApi>,
+        size: SessionSize,
+        owns_sessions: bool,
+    ) -> Result<Self> {
+        Self::start_with_manager(manager, size, owns_sessions)
     }
 
     fn start_with_manager(
@@ -141,6 +333,8 @@ impl LocalSessionApp {
             rail_metadata_rx: None,
             rail_poller_tx: None,
             update_poller_stop_tx: None,
+            chat_poll_control: None,
+            chat_poll_rx: None,
         };
         app.activate_selected_session();
         Ok(app)
@@ -306,6 +500,95 @@ impl LocalSessionApp {
 
         self.selected = (self.selected + self.sessions.len() - 1) % self.sessions.len();
         self.activate_selected_session();
+    }
+
+    pub fn select_session_by_id(&mut self, session_id: &SessionId) -> bool {
+        let Some(idx) = self
+            .sessions
+            .iter()
+            .position(|s| &s.view.session_id == session_id)
+        else {
+            return false;
+        };
+        self.selected = idx;
+        self.activate_selected_session();
+        true
+    }
+
+    pub fn human_chat_actor(&self) -> ChatActorSpec {
+        ChatActorSpec::for_human(Some(self.client_id.clone()))
+    }
+
+    pub fn chat_list_channels(&self) -> Result<Vec<ChatChannel>> {
+        self.manager.chat_list_channels(ChatListChannelsRequest {
+            viewer: self.human_chat_actor(),
+            include_archived: false,
+        })
+    }
+
+    pub fn chat_list_members(&self) -> Result<Vec<ChatMemberProfile>> {
+        self.manager.chat_list_members()
+    }
+
+    pub fn chat_read_messages(
+        &self,
+        request: ChatReadMessagesRequest,
+    ) -> Result<ChatReadMessagesResponse> {
+        let mark_read = request.mark_read;
+        let resp = self.manager.chat_read_messages(request)?;
+        if mark_read {
+            self.invalidate_chat_poll();
+        }
+        Ok(resp)
+    }
+
+    pub fn chat_send_message(
+        &self,
+        request: ChatSendMessageRequest,
+    ) -> Result<ChatSendMessageResponse> {
+        let resp = self.manager.chat_send_message(request)?;
+        self.invalidate_chat_poll();
+        Ok(resp)
+    }
+
+    pub fn chat_signal(&self, request: ChatSignalRequest) -> Result<ChatSignalResponse> {
+        let resp = self.manager.chat_signal(request)?;
+        self.invalidate_chat_poll();
+        Ok(resp)
+    }
+
+    pub fn chat_create_channel(&self, request: ChatCreateChannelRequest) -> Result<ChatChannel> {
+        let ch = self.manager.chat_create_channel(request)?;
+        self.invalidate_chat_poll();
+        Ok(ch)
+    }
+
+    pub fn chat_open_dm(&self, request: ChatOpenDmRequest) -> Result<ChatChannel> {
+        let ch = self.manager.chat_open_dm(request)?;
+        self.invalidate_chat_poll();
+        Ok(ch)
+    }
+
+    pub fn chat_join_leave_channel(
+        &self,
+        request: ChatJoinLeaveChannelRequest,
+    ) -> Result<ChatChannel> {
+        let ch = self.manager.chat_join_leave_channel(request)?;
+        self.invalidate_chat_poll();
+        Ok(ch)
+    }
+
+    pub fn chat_search(&self, request: ChatSearchRequest) -> Result<Vec<ChatMessage>> {
+        self.manager.chat_search(request)
+    }
+
+    fn invalidate_chat_poll(&self) {
+        if let Some(ctrl) = &self.chat_poll_control {
+            ctrl.0.invalidate();
+        }
+        if let Some(rx) = &self.chat_poll_rx {
+            while rx.try_recv().is_ok() {}
+        }
     }
 
     pub fn sessions(&self) -> impl ExactSizeIterator<Item = &SessionView> {
@@ -740,6 +1023,306 @@ fn normalized_custom_label(raw: Option<&String>) -> Option<String> {
     raw.map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+impl ChatBackend for LocalSessionApp {
+    fn human_chat_actor(&self) -> ChatActorSpec {
+        Self::human_chat_actor(self)
+    }
+
+    fn select_session_by_id(&mut self, session_id: &SessionId) -> bool {
+        Self::select_session_by_id(self, session_id)
+    }
+
+    fn chat_list_channels(&self) -> Result<Vec<ChatChannel>> {
+        Self::chat_list_channels(self)
+    }
+
+    fn chat_list_members(&self) -> Result<Vec<ChatMemberProfile>> {
+        Self::chat_list_members(self)
+    }
+
+    fn chat_read_messages(
+        &self,
+        request: ChatReadMessagesRequest,
+    ) -> Result<ChatReadMessagesResponse> {
+        Self::chat_read_messages(self, request)
+    }
+
+    fn chat_send_message(
+        &self,
+        request: ChatSendMessageRequest,
+    ) -> Result<ChatSendMessageResponse> {
+        Self::chat_send_message(self, request)
+    }
+
+    fn chat_signal(&self, request: ChatSignalRequest) -> Result<ChatSignalResponse> {
+        Self::chat_signal(self, request)
+    }
+
+    fn chat_create_channel(&self, request: ChatCreateChannelRequest) -> Result<ChatChannel> {
+        Self::chat_create_channel(self, request)
+    }
+
+    fn chat_open_dm(&self, request: ChatOpenDmRequest) -> Result<ChatChannel> {
+        Self::chat_open_dm(self, request)
+    }
+
+    fn chat_join_leave_channel(&self, request: ChatJoinLeaveChannelRequest) -> Result<ChatChannel> {
+        Self::chat_join_leave_channel(self, request)
+    }
+
+    fn chat_search(&self, request: ChatSearchRequest) -> Result<Vec<ChatMessage>> {
+        Self::chat_search(self, request)
+    }
+
+    fn has_background_chat_poller(&self) -> bool {
+        self.chat_poll_rx.is_some()
+            && self
+                .chat_poll_control
+                .as_ref()
+                .is_some_and(|ctrl| !ctrl.0.is_stopped())
+    }
+
+    fn sync_chat_poll_target(
+        &self,
+        open: bool,
+        channel_id: &ChannelId,
+        thread_root_id: Option<u64>,
+    ) {
+        if let Some(ctrl) = &self.chat_poll_control {
+            ctrl.0.update(open, channel_id, thread_root_id);
+        }
+    }
+
+    fn drain_chat_poll(&self) -> Option<ChatPollSnapshot> {
+        let rx = self.chat_poll_rx.as_ref()?;
+        let expected_gen = self
+            .chat_poll_control
+            .as_ref()
+            .and_then(|ctrl| ctrl.0.current_generation());
+        let mut latest = None;
+        while let Ok(snapshot) = rx.try_recv() {
+            if expected_gen.is_none_or(|g| snapshot.generation == g) {
+                latest = Some(snapshot);
+            }
+        }
+        latest
+    }
+}
+
+/// One iteration of the background chat poller, separated for deterministic unit testing.
+fn poll_chat_snapshot_once(
+    actor: &ChatActorSpec,
+    target: &ChatPollTarget,
+    consecutive_failures: &mut u32,
+    list_channels: impl FnOnce(ChatListChannelsRequest) -> Result<Vec<ChatChannel>>,
+    list_members: impl FnOnce() -> Result<Vec<ChatMemberProfile>>,
+    read_messages: impl FnMut(ChatReadMessagesRequest) -> Result<ChatReadMessagesResponse>,
+) -> ChatPollSnapshot {
+    let mut read_messages = read_messages;
+    let channels_res = list_channels(ChatListChannelsRequest {
+        viewer: actor.clone(),
+        include_archived: false,
+    });
+
+    match channels_res {
+        Ok(mut channels) => {
+            let effective_channel = if channels.iter().any(|c| c.id == target.channel_id) {
+                target.channel_id.clone()
+            } else if let Some(first) = channels.first() {
+                first.id.clone()
+            } else {
+                target.channel_id.clone()
+            };
+            let effective_thread_root_id = (effective_channel == target.channel_id)
+                .then_some(target.thread_root_id)
+                .flatten();
+
+            if target.open {
+                let mut members_failed = false;
+                let members = match list_members() {
+                    Ok(members) => Some(members),
+                    Err(err) => {
+                        tracing::warn!("chat list_members poll failed: {err:#}");
+                        members_failed = true;
+                        None
+                    }
+                };
+                let (messages, error) = match read_messages(ChatReadMessagesRequest {
+                    channel_id: effective_channel.clone(),
+                    thread_root_id: None,
+                    viewer: actor.clone(),
+                    after_id: None,
+                    before_id: None,
+                    unread_only: false,
+                    limit: Some(100),
+                    mark_read: true,
+                }) {
+                    Ok(resp) => {
+                        if let Some(ch) = channels.iter_mut().find(|c| c.id == resp.channel.id) {
+                            *ch = resp.channel;
+                        }
+                        (Some(resp.messages), None)
+                    }
+                    Err(err) => (None, Some(format!("chat error: {err:#}"))),
+                };
+                let (thread_messages, thread_error) = if error.is_none()
+                    && let Some(root_id) = effective_thread_root_id
+                {
+                    match read_messages(ChatReadMessagesRequest {
+                        channel_id: effective_channel.clone(),
+                        thread_root_id: Some(root_id),
+                        viewer: actor.clone(),
+                        after_id: None,
+                        before_id: None,
+                        unread_only: false,
+                        limit: Some(100),
+                        mark_read: false,
+                    }) {
+                        Ok(resp) => (Some(resp.messages), None),
+                        Err(err) => (None, Some(format!("thread error: {err:#}"))),
+                    }
+                } else {
+                    (None, None)
+                };
+                if error.is_none() && thread_error.is_none() && !members_failed {
+                    *consecutive_failures = 0;
+                } else {
+                    *consecutive_failures = consecutive_failures.saturating_add(1);
+                }
+                ChatPollSnapshot {
+                    generation: target.generation,
+                    channel_id: effective_channel,
+                    thread_root_id: effective_thread_root_id,
+                    channels: Some(channels),
+                    members,
+                    messages,
+                    thread_messages,
+                    error,
+                    thread_error,
+                }
+            } else {
+                *consecutive_failures = 0;
+                ChatPollSnapshot {
+                    generation: target.generation,
+                    channel_id: effective_channel,
+                    thread_root_id: None,
+                    channels: Some(channels),
+                    members: None,
+                    messages: None,
+                    thread_messages: None,
+                    error: None,
+                    thread_error: None,
+                }
+            }
+        }
+        Err(err) => {
+            *consecutive_failures = consecutive_failures.saturating_add(1);
+            ChatPollSnapshot {
+                generation: target.generation,
+                channel_id: target.channel_id.clone(),
+                thread_root_id: target.thread_root_id,
+                channels: None,
+                members: None,
+                messages: None,
+                thread_messages: None,
+                error: Some(format!("chat error: {err:#}")),
+                thread_error: None,
+            }
+        }
+    }
+}
+
+/// Poll chat channels/members/messages off the UI event loop in daemon mode.
+/// `IpcClient::round_trip` is synchronous blocking I/O, so running it on a
+/// worker thread keeps keystrokes and PTY redraws responsive when the daemon is
+/// busy or restarting.
+#[cfg(any(unix, windows))]
+fn spawn_chat_poller(
+    client: IpcClient,
+    actor: ChatActorSpec,
+    control: ChatPollControl,
+) -> Option<Receiver<ChatPollSnapshot>> {
+    struct StopOnExit(ChatPollControl);
+    impl Drop for StopOnExit {
+        fn drop(&mut self) {
+            self.0.mark_stopped();
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread_control = control.clone();
+    let spawned = std::thread::Builder::new()
+        .name("triage-chat-poller".to_string())
+        .spawn(move || {
+            let _stop_guard = StopOnExit(thread_control.clone());
+            let mut consecutive_failures: u32 = 0;
+            while let Some(target) = thread_control.next_target() {
+                let snapshot = poll_chat_snapshot_once(
+                    &actor,
+                    &target,
+                    &mut consecutive_failures,
+                    |req| client.chat_list_channels(req),
+                    || client.chat_list_members(),
+                    |req| client.chat_read_messages(req),
+                );
+
+                // Discard snapshots whose target changed or was invalidated mid-RPC.
+                let still_current = match thread_control.shared.0.lock() {
+                    Ok(guard) => {
+                        if guard.closed {
+                            break;
+                        }
+                        guard.generation == target.generation
+                    }
+                    Err(_) => break,
+                };
+                if !still_current {
+                    continue;
+                }
+
+                if tx.send(snapshot).is_err() {
+                    break;
+                }
+
+                let base = chat_poll_interval(target.open);
+                let wait = if consecutive_failures == 0 {
+                    base
+                } else {
+                    let shift = consecutive_failures.min(4);
+                    base.saturating_mul(1u32 << shift)
+                        .min(MAX_CHAT_POLL_BACKOFF)
+                };
+
+                let Ok(guard) = thread_control.shared.0.lock() else {
+                    break;
+                };
+                if guard.closed {
+                    break;
+                }
+                if guard.generation != target.generation {
+                    continue;
+                }
+                let res = thread_control.shared.1.wait_timeout(guard, wait);
+                match res {
+                    Ok((guard, _)) => {
+                        if guard.closed {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => Some(rx),
+        Err(error) => {
+            control.mark_stopped();
+            eprintln!("triage: could not start chat poller: {error}");
+            None
+        }
+    }
 }
 
 fn attach_existing_sessions(
@@ -1452,6 +2035,8 @@ mod tests {
             rail_metadata_rx: None,
             rail_poller_tx: None,
             update_poller_stop_tx: None,
+            chat_poll_control: None,
+            chat_poll_rx: None,
         };
 
         assert!(app.ensure_selected_styled_rows(2));
@@ -1504,6 +2089,8 @@ mod tests {
             rail_metadata_rx: None,
             rail_poller_tx: None,
             update_poller_stop_tx: None,
+            chat_poll_control: None,
+            chat_poll_rx: None,
         };
 
         assert!(app.ensure_selected_styled_rows(2));
@@ -1556,6 +2143,8 @@ mod tests {
             rail_metadata_rx: None,
             rail_poller_tx: None,
             update_poller_stop_tx: None,
+            chat_poll_control: None,
+            chat_poll_rx: None,
         };
 
         assert!(!app.ensure_selected_styled_rows(2));
@@ -1818,6 +2407,8 @@ mod tests {
             rail_metadata_rx: None,
             rail_poller_tx: None,
             update_poller_stop_tx: None,
+            chat_poll_control: None,
+            chat_poll_rx: None,
         };
 
         assert_eq!(app.close_selected_session(), CloseSessionOutcome::NotClosed);
@@ -1867,6 +2458,8 @@ mod tests {
             rail_metadata_rx: None,
             rail_poller_tx: None,
             update_poller_stop_tx: None,
+            chat_poll_control: None,
+            chat_poll_rx: None,
         };
 
         app.resize(new_size.clone());
@@ -2495,6 +3088,8 @@ mod tests {
             rail_metadata_rx: None,
             rail_poller_tx: None,
             update_poller_stop_tx: None,
+            chat_poll_control: None,
+            chat_poll_rx: None,
         };
 
         app.resize_selected_session();
@@ -2555,6 +3150,8 @@ mod tests {
             rail_metadata_rx: Some(meta_rx),
             rail_poller_tx: None,
             update_poller_stop_tx: None,
+            chat_poll_control: None,
+            chat_poll_rx: None,
         };
 
         assert!(!app.refresh_rail_metadata());
@@ -2605,5 +3202,558 @@ mod tests {
             .expect("send blank label");
         assert!(app.refresh_rail_metadata());
         assert_eq!(app.view().custom_label, None);
+    }
+
+    #[derive(Default)]
+    struct RecordedChatCalls {
+        channels: Vec<ChatChannel>,
+        members: Vec<ChatMemberProfile>,
+        list_channels_requests: Vec<ChatListChannelsRequest>,
+        list_members_calls: usize,
+        read_requests: Vec<ChatReadMessagesRequest>,
+        send_requests: Vec<ChatSendMessageRequest>,
+        signal_requests: Vec<ChatSignalRequest>,
+        create_requests: Vec<ChatCreateChannelRequest>,
+        open_dm_requests: Vec<ChatOpenDmRequest>,
+        join_leave_requests: Vec<ChatJoinLeaveChannelRequest>,
+        search_requests: Vec<ChatSearchRequest>,
+    }
+
+    struct ChatRecordingSessionApi {
+        sessions: Vec<SessionId>,
+        chat: Mutex<RecordedChatCalls>,
+    }
+
+    impl ChatRecordingSessionApi {
+        fn new(sessions: Vec<SessionId>) -> Self {
+            Self {
+                sessions,
+                chat: Mutex::new(RecordedChatCalls {
+                    channels: vec![ChatChannel {
+                        id: ChannelId::default(),
+                        name: "general".to_string(),
+                        kind: triage_core::chat::ChannelKind::Public,
+                        topic: None,
+                        repo_root: None,
+                        member_ids: vec!["human".to_string()],
+                        last_message_id: 1,
+                        last_activity_ms: 100,
+                        unread_count: 0,
+                        unread_mention_count: 0,
+                        archived: false,
+                    }],
+                    ..RecordedChatCalls::default()
+                }),
+            }
+        }
+    }
+
+    impl SessionApi for ChatRecordingSessionApi {
+        fn list_sessions(&self) -> Result<Vec<SessionId>> {
+            Ok(self.sessions.clone())
+        }
+
+        fn start_session(&self, _request: StartSessionRequest) -> Result<SessionId> {
+            unreachable!("test starts no extra sessions")
+        }
+
+        fn attach_session(&self, request: AttachSessionRequest) -> Result<AttachSessionResponse> {
+            Ok(AttachSessionResponse {
+                snapshot: test_view(request.session_id).snapshot,
+                lease: InputLeaseState::default(),
+            })
+        }
+
+        fn subscribe_session_events(&self, _session_id: SessionId) -> Result<SessionEventReceiver> {
+            Ok(closed_event_receiver())
+        }
+
+        fn acquire_input_lease(&self, request: InputLeaseRequest) -> Result<LeaseChange> {
+            Ok(LeaseChange {
+                generation: 1,
+                previous: None,
+                current: Some(InputLeaseHolder {
+                    client_id: request.client_id,
+                    kind: request.kind,
+                }),
+                action: LeaseChangeAction::Acquired,
+            })
+        }
+
+        fn release_input_lease(
+            &self,
+            _session_id: SessionId,
+            _client_id: ClientId,
+        ) -> Result<LeaseChange> {
+            Ok(LeaseChange {
+                generation: 1,
+                previous: None,
+                current: None,
+                action: LeaseChangeAction::Released,
+            })
+        }
+
+        fn write_input(&self, _request: WriteInputRequest) -> Result<()> {
+            unreachable!()
+        }
+
+        fn resize_session(&self, request: ResizeSessionRequest) -> Result<SessionSnapshot> {
+            let mut snap = test_view(request.session_id).snapshot;
+            snap.size = request.size;
+            Ok(snap)
+        }
+
+        fn snapshot_session(&self, session_id: SessionId) -> Result<SessionSnapshot> {
+            Ok(test_view(session_id).snapshot)
+        }
+
+        fn styled_rows(&self, _request: StyledRowsRequest) -> Result<StyledRowsResponse> {
+            unreachable!()
+        }
+
+        fn shutdown_session(&self, _session_id: SessionId) -> Result<CompletedSession> {
+            unreachable!()
+        }
+
+        fn chat_list_channels(&self, request: ChatListChannelsRequest) -> Result<Vec<ChatChannel>> {
+            let mut chat = self.chat.lock().unwrap();
+            chat.list_channels_requests.push(request);
+            Ok(chat.channels.clone())
+        }
+
+        fn chat_list_members(&self) -> Result<Vec<ChatMemberProfile>> {
+            let mut chat = self.chat.lock().unwrap();
+            chat.list_members_calls += 1;
+            Ok(chat.members.clone())
+        }
+
+        fn chat_read_messages(
+            &self,
+            request: ChatReadMessagesRequest,
+        ) -> Result<ChatReadMessagesResponse> {
+            let mut chat = self.chat.lock().unwrap();
+            chat.read_requests.push(request);
+            Ok(ChatReadMessagesResponse {
+                channel: chat.channels[0].clone(),
+                messages: Vec::new(),
+                last_read_id: 0,
+                has_more: false,
+            })
+        }
+
+        fn chat_send_message(
+            &self,
+            request: ChatSendMessageRequest,
+        ) -> Result<ChatSendMessageResponse> {
+            let mut chat = self.chat.lock().unwrap();
+            let ch_id = request.channel_id.clone();
+            let body = request.body.clone();
+            chat.send_requests.push(request);
+            Ok(ChatSendMessageResponse {
+                message: ChatMessage {
+                    id: 10,
+                    channel_id: ch_id,
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    author_id: "human".to_string(),
+                    author_handle: "human".to_string(),
+                    author_kind: triage_core::chat::ChatAuthorKind::Human,
+                    author_session_id: None,
+                    body,
+                    mentions: Vec::new(),
+                    signals: Vec::new(),
+                    reply_count: 0,
+                    latest_reply_at_ms: None,
+                    created_at_ms: 100,
+                },
+                woke_session_ids: Vec::new(),
+            })
+        }
+
+        fn chat_signal(&self, request: ChatSignalRequest) -> Result<ChatSignalResponse> {
+            let mut chat = self.chat.lock().unwrap();
+            chat.signal_requests.push(request);
+            Ok(ChatSignalResponse {
+                applied: true,
+                message: ChatMessage {
+                    id: 10,
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    author_id: "human".to_string(),
+                    author_handle: "human".to_string(),
+                    author_kind: triage_core::chat::ChatAuthorKind::Human,
+                    author_session_id: None,
+                    body: "msg".to_string(),
+                    mentions: Vec::new(),
+                    signals: Vec::new(),
+                    reply_count: 0,
+                    latest_reply_at_ms: None,
+                    created_at_ms: 100,
+                },
+                existing_claim_holder: None,
+            })
+        }
+
+        fn chat_create_channel(&self, request: ChatCreateChannelRequest) -> Result<ChatChannel> {
+            let mut chat = self.chat.lock().unwrap();
+            chat.create_requests.push(request);
+            Ok(chat.channels[0].clone())
+        }
+
+        fn chat_open_dm(&self, request: ChatOpenDmRequest) -> Result<ChatChannel> {
+            let mut chat = self.chat.lock().unwrap();
+            chat.open_dm_requests.push(request);
+            Ok(chat.channels[0].clone())
+        }
+
+        fn chat_join_leave_channel(
+            &self,
+            request: ChatJoinLeaveChannelRequest,
+        ) -> Result<ChatChannel> {
+            let mut chat = self.chat.lock().unwrap();
+            chat.join_leave_requests.push(request);
+            Ok(chat.channels[0].clone())
+        }
+
+        fn chat_search(&self, request: ChatSearchRequest) -> Result<Vec<ChatMessage>> {
+            let mut chat = self.chat.lock().unwrap();
+            chat.search_requests.push(request);
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn select_session_by_id_and_chat_delegation() {
+        let s1 = SessionId::new("session-a").unwrap();
+        let s2 = SessionId::new("session-b").unwrap();
+        let missing = SessionId::new("session-missing").unwrap();
+        let api = std::sync::Arc::new(ChatRecordingSessionApi::new(vec![s1.clone(), s2.clone()]));
+        let wrapper: Box<dyn SessionApi> = Box::new(api.clone());
+        let mut app =
+            LocalSessionApp::start_with_manager(wrapper, SessionSize::default(), false).unwrap();
+
+        assert_eq!(app.selected_index(), 0);
+        assert!(!app.select_session_by_id(&missing));
+        assert_eq!(app.selected_index(), 0);
+        assert!(app.select_session_by_id(&s2));
+        assert_eq!(app.selected_index(), 1);
+        assert_eq!(app.view().session_id, s2);
+
+        let expected_actor = app.human_chat_actor();
+        assert_eq!(expected_actor.canonical_actor_id(), "human");
+        assert!(expected_actor.client_id.is_some());
+        assert!(expected_actor.session_id.is_none());
+
+        let channels = app.chat_list_channels().unwrap();
+        assert_eq!(channels.len(), 1);
+        app.chat_list_members().unwrap();
+        app.chat_read_messages(ChatReadMessagesRequest {
+            channel_id: ChannelId::default(),
+            thread_root_id: None,
+            viewer: expected_actor.clone(),
+            after_id: None,
+            before_id: None,
+            unread_only: false,
+            limit: Some(50),
+            mark_read: true,
+        })
+        .unwrap();
+        app.chat_send_message(ChatSendMessageRequest {
+            channel_id: ChannelId::default(),
+            thread_root_id: None,
+            also_broadcast_to_channel: false,
+            sender: expected_actor.clone(),
+            body: "hello".to_string(),
+            mentions: Vec::new(),
+            wake: None,
+        })
+        .unwrap();
+        app.chat_signal(ChatSignalRequest {
+            channel_id: ChannelId::default(),
+            message_id: 10,
+            actor: expected_actor.clone(),
+            signal: triage_core::chat::ChatSignalKind::Ack,
+            note: None,
+            remove: false,
+            exclusive_claim: false,
+        })
+        .unwrap();
+        app.chat_create_channel(ChatCreateChannelRequest {
+            name: "ops".to_string(),
+            kind: None,
+            topic: None,
+            creator: expected_actor.clone(),
+            member_targets: Vec::new(),
+        })
+        .unwrap();
+        app.chat_open_dm(ChatOpenDmRequest {
+            requester: expected_actor.clone(),
+            targets: vec!["backend".to_string()],
+        })
+        .unwrap();
+        app.chat_join_leave_channel(ChatJoinLeaveChannelRequest {
+            channel_id: ChannelId::default(),
+            actor: expected_actor.clone(),
+            join: true,
+        })
+        .unwrap();
+        app.chat_search(ChatSearchRequest {
+            viewer: expected_actor.clone(),
+            query: Some("hello".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let recorded = api.chat.lock().unwrap();
+        assert_eq!(recorded.list_channels_requests.len(), 1);
+        assert!(!recorded.list_channels_requests[0].include_archived);
+        assert_eq!(recorded.list_channels_requests[0].viewer, expected_actor);
+        assert_eq!(recorded.list_members_calls, 1);
+        assert_eq!(recorded.read_requests.len(), 1);
+        assert_eq!(recorded.read_requests[0].channel_id, ChannelId::default());
+        assert_eq!(recorded.read_requests[0].limit, Some(50));
+        assert!(recorded.read_requests[0].mark_read);
+        assert_eq!(recorded.send_requests.len(), 1);
+        assert_eq!(recorded.send_requests[0].body, "hello");
+        assert_eq!(recorded.send_requests[0].sender, expected_actor);
+        assert_eq!(recorded.signal_requests.len(), 1);
+        assert_eq!(recorded.signal_requests[0].message_id, 10);
+        assert_eq!(
+            recorded.signal_requests[0].signal,
+            triage_core::chat::ChatSignalKind::Ack
+        );
+        assert_eq!(recorded.create_requests.len(), 1);
+        assert_eq!(recorded.create_requests[0].name, "ops");
+        assert_eq!(recorded.open_dm_requests.len(), 1);
+        assert_eq!(
+            recorded.open_dm_requests[0].targets,
+            vec!["backend".to_string()]
+        );
+        assert_eq!(recorded.join_leave_requests.len(), 1);
+        assert!(recorded.join_leave_requests[0].join);
+        assert_eq!(recorded.search_requests.len(), 1);
+        assert_eq!(recorded.search_requests[0].query.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn chat_poll_control_guard_and_poller_step_track_generation_and_fallback() {
+        let general = ChannelId::default();
+        let ops = ChannelId::new("ops").unwrap();
+        let ctrl = ChatPollControl::new(general.clone());
+        assert_eq!(ctrl.current_generation(), Some(0));
+
+        // No-op update does not bump generation.
+        ctrl.update(false, &general, None);
+        assert_eq!(ctrl.current_generation(), Some(0));
+
+        ctrl.update(true, &ops, Some(9));
+        assert_eq!(ctrl.current_generation(), Some(1));
+        ctrl.invalidate();
+        assert_eq!(ctrl.current_generation(), Some(2));
+
+        let actor = ChatActorSpec::for_human(None);
+        let mut consecutive_failures = 0u32;
+        let general_ch = ChatChannel {
+            id: general.clone(),
+            name: "general".to_string(),
+            kind: triage_core::chat::ChannelKind::Public,
+            topic: None,
+            repo_root: None,
+            member_ids: vec!["human".to_string()],
+            last_message_id: 1,
+            last_activity_ms: 100,
+            unread_count: 0,
+            unread_mention_count: 0,
+            archived: false,
+        };
+        let target = ctrl.shared.0.lock().unwrap().clone();
+
+        // Failing step must bump consecutive_failures above 0 so the recovery assertion is non-vacuous.
+        let snap_err = poll_chat_snapshot_once(
+            &actor,
+            &target,
+            &mut consecutive_failures,
+            |_| anyhow::bail!("channels timeout"),
+            || Ok(Vec::new()),
+            |_| unreachable!("read_messages should not run when list_channels fails"),
+        );
+        assert_eq!(consecutive_failures, 1);
+        assert!(
+            snap_err
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("channels timeout"))
+        );
+
+        // Channel fallback from missing `ops` -> `general` clears `thread_root_id` so the
+        // poller never queries `general` with an unrelated thread root, marks active reads as
+        // read so channel unread badges clear immediately, and resets failure count.
+        let mut stale_unread = general_ch.clone();
+        stale_unread.unread_count = 3;
+        stale_unread.unread_mention_count = 1;
+        let mut read_roots = Vec::new();
+        let snap = poll_chat_snapshot_once(
+            &actor,
+            &target,
+            &mut consecutive_failures,
+            |_| Ok(vec![stale_unread]),
+            || Ok(Vec::new()),
+            |req| {
+                assert!(req.mark_read);
+                read_roots.push((req.channel_id.clone(), req.thread_root_id));
+                Ok(ChatReadMessagesResponse {
+                    channel: general_ch.clone(),
+                    messages: Vec::new(),
+                    last_read_id: 1,
+                    has_more: false,
+                })
+            },
+        );
+        assert_eq!(snap.generation, 2);
+        assert_eq!(snap.channel_id, general);
+        assert_eq!(snap.thread_root_id, None);
+        assert_eq!(snap.channels.unwrap()[0].unread_count, 0);
+        assert_eq!(read_roots, vec![(general.clone(), None)]);
+        assert_eq!(consecutive_failures, 0);
+
+        // When main `read_messages` fails, thread `read_messages` is skipped.
+        let ops_target = ChatPollTarget {
+            generation: 2,
+            open: true,
+            channel_id: general.clone(),
+            thread_root_id: Some(7),
+            closed: false,
+            stopped: false,
+            next_poll_at: None,
+        };
+        let mut ops_failures = 0u32;
+        let mut calls = 0usize;
+        let main_fail_snap = poll_chat_snapshot_once(
+            &actor,
+            &ops_target,
+            &mut ops_failures,
+            |_| Ok(vec![general_ch.clone()]),
+            || Err(anyhow::anyhow!("members error")),
+            |req| {
+                calls += 1;
+                assert!(req.thread_root_id.is_none());
+                Err(anyhow::anyhow!("main read error"))
+            },
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(ops_failures, 1);
+        assert!(main_fail_snap.members.is_none());
+        assert!(
+            main_fail_snap
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("main read error"))
+        );
+
+        // ChatPollGuard drop closes control cleanly and mark_stopped flips liveness.
+        assert!(!ctrl.is_stopped());
+        ctrl.mark_stopped();
+        assert!(ctrl.is_stopped());
+        let guard = ChatPollGuard(ctrl.clone());
+        drop(guard);
+        assert!(ctrl.shared.0.lock().unwrap().closed);
+    }
+
+    #[test]
+    fn chat_read_messages_mark_read_invalidates_and_drains_stale_polls() {
+        let s1 = SessionId::new("session-a").unwrap();
+        let api = std::sync::Arc::new(ChatRecordingSessionApi::new(vec![s1]));
+        let wrapper: Box<dyn SessionApi> = Box::new(api);
+        let mut app =
+            LocalSessionApp::start_with_manager(wrapper, SessionSize::default(), false).unwrap();
+
+        let ctrl = ChatPollControl::new(ChannelId::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.chat_poll_control = Some(ChatPollGuard(ctrl.clone()));
+        app.chat_poll_rx = Some(rx);
+
+        let make_snap = |generation: u64| ChatPollSnapshot {
+            generation,
+            channel_id: ChannelId::default(),
+            thread_root_id: None,
+            channels: None,
+            members: None,
+            messages: None,
+            thread_messages: None,
+            error: None,
+            thread_error: None,
+        };
+
+        // mark_read: false preserves the current poll generation and queued snapshot.
+        tx.send(make_snap(0)).unwrap();
+        app.chat_read_messages(ChatReadMessagesRequest {
+            channel_id: ChannelId::default(),
+            thread_root_id: None,
+            viewer: app.human_chat_actor(),
+            after_id: None,
+            before_id: None,
+            unread_only: false,
+            limit: Some(50),
+            mark_read: false,
+        })
+        .unwrap();
+        assert_eq!(ctrl.current_generation(), Some(0));
+        assert_eq!(app.drain_chat_poll().map(|s| s.generation), Some(0));
+
+        // mark_read: true advances generation, drains buffered pre-read polls,
+        // and schedules next_poll_at in the future without waking a racing poll.
+        let before = Instant::now();
+        tx.send(make_snap(0)).unwrap();
+        app.chat_read_messages(ChatReadMessagesRequest {
+            channel_id: ChannelId::default(),
+            thread_root_id: None,
+            viewer: app.human_chat_actor(),
+            after_id: None,
+            before_id: None,
+            unread_only: false,
+            limit: Some(50),
+            mark_read: true,
+        })
+        .unwrap();
+        assert_eq!(ctrl.current_generation(), Some(1));
+        let deadline = ctrl.shared.0.lock().unwrap().next_poll_at;
+        assert!(deadline.is_some_and(|d| d >= before + BACKGROUND_CHAT_POLL_INTERVAL));
+        assert!(app.drain_chat_poll().is_none());
+
+        // Late in-flight gen-0 snapshot sent after mark_read is still discarded;
+        // gen-1 snapshot is accepted.
+        tx.send(make_snap(0)).unwrap();
+        assert!(app.drain_chat_poll().is_none());
+        tx.send(make_snap(1)).unwrap();
+        assert_eq!(app.drain_chat_poll().map(|s| s.generation), Some(1));
+
+        // Write invalidation (chat_send_message) bumps generation and defers next_poll_at
+        // so spawn_chat_poller does not race ahead of follow-up refresh_active.
+        ctrl.update(true, &ChannelId::default(), None);
+        assert!(ChatBackend::has_background_chat_poller(&app));
+        ctrl.mark_stopped();
+        assert!(!ChatBackend::has_background_chat_poller(&app));
+        let gen_before_send = ctrl.current_generation().unwrap();
+        let before_send = Instant::now();
+        app.chat_send_message(ChatSendMessageRequest {
+            channel_id: ChannelId::default(),
+            thread_root_id: None,
+            also_broadcast_to_channel: false,
+            sender: app.human_chat_actor(),
+            body: "hello".to_string(),
+            mentions: Vec::new(),
+            wake: None,
+        })
+        .unwrap();
+        assert_eq!(ctrl.current_generation(), Some(gen_before_send + 1));
+        let send_deadline = ctrl.shared.0.lock().unwrap().next_poll_at;
+        assert!(send_deadline.is_some_and(|d| d >= before_send + ACTIVE_CHAT_POLL_INTERVAL));
+
+        // Waiter stays deferred in next_target until closed.
+        let ctrl_wait = ctrl.clone();
+        let waiter = std::thread::spawn(move || ctrl_wait.next_target());
+        ctrl.close();
+        assert!(waiter.join().unwrap().is_none());
     }
 }

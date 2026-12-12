@@ -535,4 +535,48 @@ mod tests {
         let snap = flatbuffers::root::<fb::SessionSnapshot>(builder.finished_data()).unwrap();
         assert!(snap.agent().is_none());
     }
+
+    #[test]
+    fn chat_union_discriminants_and_vtables_stay_append_only() {
+        assert_eq!(
+            fb::ClientRequestPayload::ChatRegisterProfileRequestTable.0,
+            37
+        );
+        assert_eq!(fb::ClientRequestPayload::ChatListMembersRequestTable.0, 38);
+        assert_eq!(fb::ClientRequestPayload::ChatListChannelsRequestTable.0, 39);
+        assert_eq!(
+            fb::ClientRequestPayload::ChatCreateChannelRequestTable.0,
+            40
+        );
+        assert_eq!(fb::ClientRequestPayload::ChatOpenDmRequestTable.0, 41);
+        assert_eq!(
+            fb::ClientRequestPayload::ChatJoinLeaveChannelRequestTable.0,
+            42
+        );
+        assert_eq!(fb::ClientRequestPayload::ChatSendMessageRequestTable.0, 43);
+        assert_eq!(fb::ClientRequestPayload::ChatReadMessagesRequestTable.0, 44);
+        assert_eq!(fb::ClientRequestPayload::ChatSignalRequestTable.0, 45);
+        assert_eq!(fb::ClientRequestPayload::ChatMarkReadRequestTable.0, 46);
+        assert_eq!(fb::ClientRequestPayload::ChatSearchRequestTable.0, 47);
+
+        assert_eq!(fb::ServerResultPayload::ChatMemberProfileResult.0, 24);
+        assert_eq!(fb::ServerResultPayload::ChatMembersResult.0, 25);
+        assert_eq!(fb::ServerResultPayload::ChatChannelsResult.0, 26);
+        assert_eq!(fb::ServerResultPayload::ChatChannelResult.0, 27);
+        assert_eq!(fb::ServerResultPayload::ChatSendMessageResult.0, 28);
+        assert_eq!(fb::ServerResultPayload::ChatReadMessagesResult.0, 29);
+        assert_eq!(fb::ServerResultPayload::ChatSignalResult.0, 30);
+        assert_eq!(fb::ServerResultPayload::ChatMessagesResult.0, 31);
+
+        assert_eq!(fb::ServerMessagePayload::ChatMessagePostedPayload.0, 13);
+        assert_eq!(fb::ServerMessagePayload::ChatMessageUpdatedPayload.0, 14);
+        assert_eq!(fb::ServerMessagePayload::ChatChannelUpdatedPayload.0, 15);
+
+        assert_eq!(fb::ChatReadMessagesRequestTable::VT_LIMIT, 22);
+        assert_eq!(fb::ChatReadMessagesRequestTable::VT_MARK_READ, 24);
+        assert_eq!(fb::ChatReadMessagesRequestTable::VT_HAS_LIMIT, 26);
+        assert_eq!(fb::ChatSearchRequestTable::VT_LIMIT, 18);
+        assert_eq!(fb::ChatSearchRequestTable::VT_VIEWER, 20);
+        assert_eq!(fb::ChatSearchRequestTable::VT_HAS_LIMIT, 22);
+    }
 }

@@ -30,6 +30,8 @@ use triage_core::session::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod chat_ui;
+
 const SIDEBAR_COLS: u16 = 28;
 const UI_EVENT_POLL: Duration = Duration::from_millis(8);
 fn main() -> Result<()> {
@@ -450,12 +452,14 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut LocalSession
     let mut settings: Option<SettingsOverlay> = None;
     let mut paste_decoder = BracketedPasteKeyDecoder::default();
     let mut pending_events = VecDeque::new();
+    let mut chat_ui = chat_ui::ChatUiState::new();
 
     loop {
         // Cheap non-blocking drain of the background poller's channel; the
         // blocking IPC round-trip happens on the poller thread.
         needs_draw |= app.refresh_update_status();
         needs_draw |= app.refresh_rail_metadata();
+        needs_draw |= chat_ui.maybe_poll(app);
 
         if sidebar_visible
             && selected_sidebar_context_overflows(app, sidebar_content_width_px)
@@ -468,18 +472,21 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut LocalSession
 
         needs_draw |= app.drain_events();
         if needs_draw {
-            if terminal_area.height > 0 {
+            if !chat_ui.open && terminal_area.height > 0 {
                 app.ensure_selected_styled_rows(usize::from(terminal_area.height));
             }
             terminal.draw(|frame| {
                 let layout = draw(
                     frame,
                     app,
-                    sidebar_visible,
-                    pending_confirmation,
-                    selection,
-                    sidebar_scroll_offset,
-                    settings,
+                    &DrawState {
+                        sidebar_visible,
+                        pending_confirmation,
+                        selection,
+                        sidebar_scroll_offset,
+                        settings,
+                        chat_ui: &chat_ui,
+                    },
                 );
                 terminal_area = layout.terminal_area;
                 if layout.sidebar_content_width > 0 {
@@ -544,6 +551,18 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut LocalSession
                     }
                 }
             }
+            Event::Key(key) if chat_ui.open => {
+                needs_draw = true;
+                pending_confirmation = None;
+                match chat_ui.handle_key(key, app) {
+                    chat_ui::ChatKeyOutcome::Consumed => {}
+                    chat_ui::ChatKeyOutcome::CloseChat
+                    | chat_ui::ChatKeyOutcome::JumpToSession(_) => {
+                        sidebar_scroll_offset = 0;
+                        last_sidebar_scroll_tick = Instant::now();
+                    }
+                }
+            }
             Event::Key(key) => match key_to_command(key) {
                 Some(AppCommand::New) => {
                     needs_draw = true;
@@ -603,6 +622,12 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut LocalSession
                         judge: app.selected_judge_policy(),
                     });
                 }
+                Some(AppCommand::ToggleChat) => {
+                    needs_draw = true;
+                    pending_confirmation = None;
+                    selection = None;
+                    chat_ui.open_chat(app);
+                }
                 Some(AppCommand::ScrollUp) => {
                     needs_draw = true;
                     pending_confirmation = None;
@@ -652,11 +677,14 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut LocalSession
                 selection = None;
                 app.resize(session_size_from_app_terminal(rows, cols, sidebar_visible));
             }
-            // A paste or a click must not reach the session behind the overlay
-            // either. Mouse events additionally change the selection, which
-            // would leave the overlay describing a session it is no longer
-            // showing the policy for.
-            Event::Paste(_) | Event::Mouse(_) if settings.is_some() => {}
+            // Forward pastes into the chat composer when the chat overlay is active;
+            // drop clicks and pastes targeting the underlying PTY while overlays are open.
+            Event::Paste(text) if settings.is_none() && chat_ui.open => {
+                if chat_ui.handle_paste(&text) {
+                    needs_draw = true;
+                }
+            }
+            Event::Paste(_) | Event::Mouse(_) if settings.is_some() || chat_ui.open => {}
             Event::Paste(text) => {
                 needs_draw = true;
                 pending_confirmation = None;
@@ -689,14 +717,19 @@ struct DrawLayout {
     sidebar_content_width: usize,
 }
 
-fn draw(
-    frame: &mut ratatui::Frame<'_>,
-    app: &LocalSessionApp,
+struct DrawState<'a> {
     sidebar_visible: bool,
     pending_confirmation: Option<Confirmation>,
     selection: Option<TerminalSelection>,
     sidebar_scroll_offset: usize,
     settings: Option<SettingsOverlay>,
+    chat_ui: &'a chat_ui::ChatUiState,
+}
+
+fn draw(
+    frame: &mut ratatui::Frame<'_>,
+    app: &LocalSessionApp,
+    state: &DrawState<'_>,
 ) -> DrawLayout {
     // An optional one-row update banner sits above the content; the status line
     // stays pinned to the bottom.
@@ -722,21 +755,35 @@ fn draw(
         (root[0], root[1])
     };
 
-    let (terminal_area, rendered_sidebar_width) = if sidebar_visible {
+    let (terminal_area, rendered_sidebar_width) = if state.sidebar_visible {
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(SIDEBAR_COLS), Constraint::Min(20)])
             .split(content_area);
-        draw_sidebar(frame, body[0], app, sidebar_scroll_offset);
-        draw_terminal(frame, body[1], app.view(), selection);
+        draw_sidebar(
+            frame,
+            body[0],
+            app,
+            state.sidebar_scroll_offset,
+            state.chat_ui,
+        );
+        if state.chat_ui.open {
+            state.chat_ui.draw_chat(frame, body[1]);
+        } else {
+            draw_terminal(frame, body[1], app.view(), state.selection);
+        }
         (body[1], sidebar_content_width(body[0]))
     } else {
-        draw_terminal(frame, content_area, app.view(), selection);
+        if state.chat_ui.open {
+            state.chat_ui.draw_chat(frame, content_area);
+        } else {
+            draw_terminal(frame, content_area, app.view(), state.selection);
+        }
         (content_area, 0)
     };
 
     // Drawn last so it sits above the terminal pane.
-    if let Some(settings) = settings {
+    if let Some(settings) = state.settings {
         draw_settings(frame, terminal_area, app, settings);
     }
 
@@ -745,7 +792,8 @@ fn draw(
         status_area,
         app.view(),
         app.last_error(),
-        pending_confirmation,
+        state.pending_confirmation,
+        state.chat_ui.unread_totals(),
     );
     DrawLayout {
         terminal_area,
@@ -887,20 +935,75 @@ fn draw_sidebar(
     area: Rect,
     app: &LocalSessionApp,
     scroll_offset: usize,
+    chat_ui: &chat_ui::ChatUiState,
 ) {
     let content_width = sidebar_content_width(area);
+    let (unread, mentions) = chat_ui.unread_totals();
+    let show_chat_summary = area.height >= 8 && (!chat_ui.channels.is_empty() || unread > 0);
+    let (sessions_area, chat_footer_area) = if show_chat_summary {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(4)])
+            .split(area);
+        (split[0], Some(split[1]))
+    } else {
+        (area, None)
+    };
+
     let rows = sidebar_visible_rows(
         app.session_entries(),
         app.selected_index(),
         content_width,
         scroll_offset,
-        usize::from(area.height),
+        usize::from(sessions_area.height),
     );
 
     frame.render_widget(
         Paragraph::new(rows).block(Block::default().borders(Borders::RIGHT)),
-        area,
+        sessions_area,
     );
+
+    if let Some(footer) = chat_footer_area {
+        let summary_line = if mentions > 0 {
+            format!("Chat (F6): {unread} unread @{mentions}")
+        } else if unread > 0 {
+            format!("Chat (F6): {unread} unread")
+        } else {
+            format!("Chat (F6): {} ch", chat_ui.channels.len())
+        };
+        let mut footer_lines = vec![Line::from(Span::styled(
+            truncate_to_width(summary_line, content_width),
+            Style::default()
+                .fg(if unread > 0 {
+                    Color::Yellow
+                } else {
+                    Color::Cyan
+                })
+                .add_modifier(Modifier::BOLD),
+        ))];
+        for ch in chat_ui.channels.iter().take(2) {
+            let name = crate::chat_ui::sanitize_terminal_text(&ch.channel.name);
+            let badge = if ch.channel.unread_count > 0 {
+                format!(" ({})", ch.channel.unread_count)
+            } else {
+                String::new()
+            };
+            let prefix = if ch.channel.kind == triage_core::chat::ChannelKind::Direct {
+                if name.starts_with('@') { "" } else { "@" }
+            } else {
+                "#"
+            };
+            footer_lines.push(Line::from(truncate_to_width(
+                format!("  {prefix}{name}{badge}"),
+                content_width,
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(footer_lines)
+                .block(Block::default().borders(Borders::TOP | Borders::RIGHT)),
+            footer,
+        );
+    }
 }
 
 fn sidebar_visible_rows<'a>(
@@ -1983,7 +2086,16 @@ fn draw_status(
     view: &SessionView,
     last_error: Option<&str>,
     pending_confirmation: Option<Confirmation>,
+    chat_totals: (u32, u32),
 ) {
+    let (unread, mentions) = chat_totals;
+    let chat_hint = if mentions > 0 {
+        format!("F6 chat({unread} @{mentions})")
+    } else if unread > 0 {
+        format!("F6 chat({unread})")
+    } else {
+        "F6 chat".to_string()
+    };
     let status = if let Some(error) = last_error {
         Line::from(vec![
             Span::styled("error ", Style::default().fg(Color::Red)),
@@ -1998,7 +2110,7 @@ fn draw_status(
         ))
     } else {
         Line::from(format!(
-            "seq {}  bytes {}  PgUp/PgDn scroll  Ctrl-N new  Ctrl-W close  F2 tabs  Alt/Ctrl-Alt arrows, F3/F4 switch  F5 settings  Ctrl-Q exit",
+            "seq {}  bytes {}  PgUp/PgDn scroll  Ctrl-N new  Ctrl-W close  F2 tabs  F3/F4 switch  F5 settings  {chat_hint}  Ctrl-Q exit",
             view.snapshot.output_seq, view.snapshot.bytes_logged
         ))
     };
@@ -2074,6 +2186,7 @@ enum AppCommand {
     ScrollUp,
     ScrollDown,
     OpenSettings,
+    ToggleChat,
 }
 
 fn key_to_command(key: KeyEvent) -> Option<AppCommand> {
@@ -2101,6 +2214,7 @@ fn key_to_command(key: KeyEvent) -> Option<AppCommand> {
         // `[keybindings]` today (every binding here is hardcoded), so adding a
         // config key would be another setting that parses and does nothing.
         KeyCode::F(5) => Some(AppCommand::OpenSettings),
+        KeyCode::F(6) => Some(AppCommand::ToggleChat),
         KeyCode::PageUp => Some(AppCommand::ScrollUp),
         KeyCode::PageDown => Some(AppCommand::ScrollDown),
         _ => None,
@@ -2585,6 +2699,10 @@ mod tests {
         assert_eq!(
             key_to_command(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)),
             Some(AppCommand::OpenSettings)
+        );
+        assert_eq!(
+            key_to_command(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE)),
+            Some(AppCommand::ToggleChat)
         );
     }
 
@@ -3824,5 +3942,300 @@ mod tests {
 
         let view = sidebar_test_view("session-1");
         assert!(!session_sidebar_overflows(&view, None, 2));
+    }
+
+    #[test]
+    fn draw_sidebar_and_status_render_chat_hints_and_badges() {
+        let mut chat_ui = chat_ui::ChatUiState::new();
+        chat_ui.channels = vec![
+            chat_ui::ChatChannelSummary {
+                channel: triage_core::chat::ChatChannel {
+                    id: triage_core::chat::ChannelId::default(),
+                    name: "general".to_string(),
+                    kind: triage_core::chat::ChannelKind::Public,
+                    topic: None,
+                    repo_root: None,
+                    member_ids: Vec::new(),
+                    last_message_id: 2,
+                    last_activity_ms: 100,
+                    unread_count: 3,
+                    unread_mention_count: 1,
+                    archived: false,
+                },
+            },
+            chat_ui::ChatChannelSummary {
+                channel: triage_core::chat::ChatChannel {
+                    id: triage_core::chat::ChannelId::new("dm-human-s1").unwrap(),
+                    name: "@backend, @human".to_string(),
+                    kind: triage_core::chat::ChannelKind::Direct,
+                    topic: None,
+                    repo_root: None,
+                    member_ids: Vec::new(),
+                    last_message_id: 1,
+                    last_activity_ms: 90,
+                    unread_count: 0,
+                    unread_mention_count: 0,
+                    archived: false,
+                },
+            },
+        ];
+
+        let view = triage::SessionView {
+            session_id: triage_core::session::SessionId::new("s1").unwrap(),
+            snapshot: triage_core::session::SessionSnapshot {
+                output_seq: 1,
+                bytes_logged: 42,
+                size: triage_core::session::SessionSize::default(),
+                visible_rows: vec!["ready".to_string()],
+                styled_rows_start: 0,
+                styled_rows: Vec::new(),
+                cursor: triage_core::session::TerminalCursor {
+                    row: 0,
+                    col: 0,
+                    visible: true,
+                },
+                current_working_directory: None,
+                context: None,
+                bracketed_paste_enabled: false,
+                exited: false,
+                raw_output: Vec::new(),
+                raw_output_start: 0,
+                raw_output_prefix: Vec::new(),
+                snippet: None,
+                snippet_detail: None,
+                agent: None,
+                parent_session_id: None,
+                outlive_parent: false,
+                pending_approval: false,
+                pending_approval_reason: None,
+            },
+            lease: triage_core::session::InputLeaseState::default(),
+            last_completed: None,
+            scroll_offset: 0,
+            custom_label: None,
+        };
+        let backend = ratatui::backend::TestBackend::new(120, 4);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+
+        // Mentions + unreads in status bar, draw_sidebar footer (height >= 8 vs < 8),
+        // and draw() switching between terminal and ChatUiState.
+        struct StubDrawApi(SessionView);
+        impl triage_core::session::SessionApi for StubDrawApi {
+            fn list_sessions(&self) -> Result<Vec<triage_core::session::SessionId>> {
+                Ok(vec![self.0.session_id.clone()])
+            }
+            fn start_session(
+                &self,
+                _request: triage_core::session::StartSessionRequest,
+            ) -> Result<triage_core::session::SessionId> {
+                Ok(self.0.session_id.clone())
+            }
+            fn attach_session(
+                &self,
+                _request: triage_core::session::AttachSessionRequest,
+            ) -> Result<triage_core::session::AttachSessionResponse> {
+                Ok(triage_core::session::AttachSessionResponse {
+                    snapshot: self.0.snapshot.clone(),
+                    lease: triage_core::session::InputLeaseState::default(),
+                })
+            }
+            fn subscribe_session_events(
+                &self,
+                _session_id: triage_core::session::SessionId,
+            ) -> Result<triage_core::session::SessionEventReceiver> {
+                let (_tx, rx) = std::sync::mpsc::channel();
+                Ok(rx)
+            }
+            fn acquire_input_lease(
+                &self,
+                request: triage_core::session::InputLeaseRequest,
+            ) -> Result<triage_core::session::LeaseChange> {
+                Ok(triage_core::session::LeaseChange {
+                    generation: 1,
+                    previous: None,
+                    current: Some(triage_core::session::InputLeaseHolder {
+                        client_id: request.client_id,
+                        kind: request.kind,
+                    }),
+                    action: triage_core::session::LeaseChangeAction::Acquired,
+                })
+            }
+            fn release_input_lease(
+                &self,
+                _session_id: triage_core::session::SessionId,
+                _client_id: triage_core::session::ClientId,
+            ) -> Result<triage_core::session::LeaseChange> {
+                Ok(triage_core::session::LeaseChange {
+                    generation: 1,
+                    previous: None,
+                    current: None,
+                    action: triage_core::session::LeaseChangeAction::Released,
+                })
+            }
+            fn write_input(&self, _request: triage_core::session::WriteInputRequest) -> Result<()> {
+                Ok(())
+            }
+            fn resize_session(
+                &self,
+                _request: triage_core::session::ResizeSessionRequest,
+            ) -> Result<triage_core::session::SessionSnapshot> {
+                Ok(self.0.snapshot.clone())
+            }
+            fn snapshot_session(
+                &self,
+                _session_id: triage_core::session::SessionId,
+            ) -> Result<triage_core::session::SessionSnapshot> {
+                Ok(self.0.snapshot.clone())
+            }
+            fn styled_rows(
+                &self,
+                _request: triage_core::session::StyledRowsRequest,
+            ) -> Result<triage_core::session::StyledRowsResponse> {
+                unreachable!()
+            }
+            fn shutdown_session(
+                &self,
+                _session_id: triage_core::session::SessionId,
+            ) -> Result<triage_core::session::CompletedSession> {
+                unreachable!()
+            }
+        }
+
+        let app = LocalSessionApp::start_with_api(
+            Box::new(StubDrawApi(view.clone())),
+            SessionSize::default(),
+            false,
+        )
+        .unwrap();
+
+        let buf_text = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| -> String {
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+
+        // draw_status renders unread/mention summary.
+        term.draw(|f| {
+            draw_status(f, f.area(), &view, None, None, chat_ui.unread_totals());
+        })
+        .unwrap();
+        assert!(buf_text(&term).contains("F6 chat(3 @1)"));
+
+        // draw_sidebar renders chat footer at height >= 8 and hides it at height < 8.
+        let mut sb_tall =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(28, 12)).unwrap();
+        sb_tall
+            .draw(|f| draw_sidebar(f, f.area(), &app, 0, &chat_ui))
+            .unwrap();
+        let sb_tall_text = buf_text(&sb_tall);
+        assert!(sb_tall_text.contains("Chat (F6): 3 unread @1"));
+        assert!(sb_tall_text.contains("#general (3)"));
+        assert!(sb_tall_text.contains("@backend, @human"));
+        assert!(!sb_tall_text.contains("@@"));
+
+        // draw_sidebar strips control/escape bytes from channel names.
+        let mut dirty_chat_ui = crate::chat_ui::ChatUiState::new();
+        dirty_chat_ui.channels = vec![crate::chat_ui::ChatChannelSummary {
+            channel: triage_core::chat::ChatChannel {
+                id: triage_core::chat::ChannelId::new("ops").unwrap(),
+                name: "ops\x1b[2J\x07".to_string(),
+                kind: triage_core::chat::ChannelKind::Public,
+                topic: None,
+                repo_root: None,
+                member_ids: vec!["human".to_string()],
+                last_message_id: 0,
+                last_activity_ms: 0,
+                unread_count: 1,
+                unread_mention_count: 0,
+                archived: false,
+            },
+        }];
+        let mut sb_sanitized =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(28, 12)).unwrap();
+        sb_sanitized
+            .draw(|f| draw_sidebar(f, f.area(), &app, 0, &dirty_chat_ui))
+            .unwrap();
+        for cell in sb_sanitized.backend().buffer().content() {
+            assert!(
+                !cell.symbol().chars().any(char::is_control),
+                "sidebar cell leaked control char: {:?}",
+                cell.symbol()
+            );
+        }
+        assert!(buf_text(&sb_sanitized).contains("#ops[2J (1)"));
+
+        let mut sb_height7 =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(28, 7)).unwrap();
+        sb_height7
+            .draw(|f| draw_sidebar(f, f.area(), &app, 0, &chat_ui))
+            .unwrap();
+        assert!(!buf_text(&sb_height7).contains("Chat (F6):"));
+
+        let mut sb_short =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(28, 6)).unwrap();
+        sb_short
+            .draw(|f| draw_sidebar(f, f.area(), &app, 0, &chat_ui))
+            .unwrap();
+        assert!(!buf_text(&sb_short).contains("Chat (F6):"));
+
+        // draw() switches main pane from terminal to ChatUiState when chat_ui.open is true.
+        let wide_backend = ratatui::backend::TestBackend::new(130, 24);
+        let mut wide_term = ratatui::Terminal::new(wide_backend).unwrap();
+        let closed_state = DrawState {
+            sidebar_visible: true,
+            pending_confirmation: None,
+            selection: None,
+            sidebar_scroll_offset: 0,
+            settings: None,
+            chat_ui: &chat_ui,
+        };
+        wide_term
+            .draw(|f| {
+                draw(f, &app, &closed_state);
+            })
+            .unwrap();
+        let closed_text = buf_text(&wide_term);
+        assert!(closed_text.contains("ready"));
+        assert!(closed_text.contains("F6 chat(3 @1)"));
+        assert!(!closed_text.contains("CHANNELS & DMs"));
+
+        chat_ui.open = true;
+        let open_state = DrawState {
+            sidebar_visible: true,
+            pending_confirmation: None,
+            selection: None,
+            sidebar_scroll_offset: 0,
+            settings: None,
+            chat_ui: &chat_ui,
+        };
+        wide_term
+            .draw(|f| {
+                draw(f, &app, &open_state);
+            })
+            .unwrap();
+        let chat_text = buf_text(&wide_term);
+        assert!(chat_text.contains("CHANNELS & DMs"));
+        assert!(chat_text.contains("#general"));
+        assert!(chat_text.contains("@backend, @human"));
+        assert!(!chat_text.contains("#@backend"));
+        assert!(!chat_text.contains("@@"));
+
+        let no_sidebar_state = DrawState {
+            sidebar_visible: false,
+            pending_confirmation: None,
+            selection: None,
+            sidebar_scroll_offset: 0,
+            settings: None,
+            chat_ui: &chat_ui,
+        };
+        wide_term
+            .draw(|f| {
+                draw(f, &app, &no_sidebar_state);
+            })
+            .unwrap();
+        assert!(buf_text(&wide_term).contains("CHANNELS & DMs"));
     }
 }

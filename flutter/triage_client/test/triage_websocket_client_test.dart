@@ -2715,4 +2715,664 @@ void main() {
       },
     );
   });
+
+  group('FlatBuffers chat wire fidelity', () {
+    TriageWebSocketClient createAuthenticatedFlatBuffersClient(
+      FakeAsync async,
+      RecordingWebSocketSink sink,
+      void Function(FakeWebSocketChannel) setChannel,
+    ) {
+      late FakeWebSocketChannel ch;
+      final client = TriageWebSocketClient(
+        Uri.parse('ws://localhost/ws'),
+        channelFactory: (_) {
+          ch = FakeWebSocketChannel(
+            sink: sink,
+            protocol: flatBuffersSubprotocol,
+          );
+          setChannel(ch);
+          return ch;
+        },
+      );
+      client.connect();
+      async.flushMicrotasks();
+
+      client.hello(clientId: 'client-1', token: 'tok-1');
+      async.flushMicrotasks();
+      final helloMsg = fbs.ClientMessage(sink.sent.last as Uint8List);
+      final helloSrv = fbs.ServerMessageObjectBuilder(
+        payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
+        payload: fbs.ResponsePayloadObjectBuilder(
+          id: helloMsg.id,
+          resultType: fbs.ServerResultPayloadTypeId.HelloResult,
+          result: fbs.HelloResultObjectBuilder(
+            protocolVersion: '2026-05-20',
+            authenticated: true,
+            serverVersion: '0.3.0',
+          ),
+        ),
+      );
+      ch.addIncoming(helloSrv.toBytes());
+      async.flushMicrotasks();
+      return client;
+    }
+
+    test(
+      'chatReadMessages and chatSearch encode hasLimit/null limit and authenticated viewer on FlatBuffers',
+      () {
+        fakeAsync((async) {
+          final sink = RecordingWebSocketSink();
+          late FakeWebSocketChannel channel;
+          final client = createAuthenticatedFlatBuffersClient(
+            async,
+            sink,
+            (ch) => channel = ch,
+          );
+
+          // 1) Explicit limit: 50 + all optional filters populated.
+          Map<String, dynamic>? readResult;
+          client
+              .chatReadMessages(
+                channelId: 'general',
+                threadRootId: 10,
+                afterId: 2,
+                beforeId: 99,
+                unreadOnly: true,
+                limit: 50,
+                markRead: true,
+              )
+              .then((res) {
+                readResult = res;
+              });
+          async.flushMicrotasks();
+
+          final readMsg = fbs.ClientMessage(sink.sent.last as Uint8List);
+          expect(
+            readMsg.payloadType,
+            fbs.ClientRequestPayloadTypeId.ChatReadMessagesRequestTable,
+          );
+          final readTable =
+              readMsg.payload as fbs.ChatReadMessagesRequestTable;
+          expect(readTable.channelId, 'general');
+          expect(readTable.viewer?.clientId, 'client-1');
+          expect(readTable.hasThreadRootId, isTrue);
+          expect(readTable.threadRootId, 10);
+          expect(readTable.hasAfterId, isTrue);
+          expect(readTable.afterId, 2);
+          expect(readTable.hasBeforeId, isTrue);
+          expect(readTable.beforeId, 99);
+          expect(readTable.unreadOnly, isTrue);
+          expect(readTable.hasLimit, isTrue);
+          expect(readTable.limit, 50);
+          expect(readTable.markRead, isTrue);
+
+          final chBuilder = fbs.ChatChannelTableObjectBuilder(
+            id: 'general',
+            name: 'general',
+            kind: fbs.ChatChannelKind.Repo,
+            topic: 'Repo discussion',
+            repoRoot: '/tmp/repo',
+            memberIds: const ['human', 'session:s1'],
+            lastMessageId: 12,
+            lastActivityMs: 1000,
+            unreadCount: 3,
+            unreadMentionCount: 1,
+            archived: false,
+          );
+          final resBuilder = fbs.ChatReadMessagesResultObjectBuilder(
+            channel: chBuilder,
+            messages: [
+              fbs.ChatMessageTableObjectBuilder(
+                id: 11,
+                channelId: 'general',
+                hasThreadRootId: true,
+                threadRootId: 10,
+                alsoBroadcastToChannel: true,
+                authorId: 'session:s1',
+                authorHandle: 'backend',
+                authorKind: fbs.ChatAuthorKind.Agent,
+                authorSessionId: 's1',
+                body: 'Reply @human',
+                mentions: [
+                  fbs.ChatMentionTableObjectBuilder(
+                    token: 'human',
+                    actorId: 'human',
+                  ),
+                ],
+                signals: [
+                  fbs.ChatSignalTableObjectBuilder(
+                    kind: 'CLAIM',
+                    actorId: 'session:s1',
+                    actorHandle: 'backend',
+                    note: 'owned',
+                    updatedAtMs: 1234,
+                  ),
+                ],
+                replyCount: 2,
+                hasLatestReplyAtMs: true,
+                latestReplyAtMs: 1300,
+                createdAtMs: 1100,
+              ),
+            ],
+            lastReadId: 11,
+            hasMore: true,
+          );
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
+              payload: fbs.ResponsePayloadObjectBuilder(
+                id: readMsg.id,
+                resultType: fbs.ServerResultPayloadTypeId.ChatReadMessagesResult,
+                result: resBuilder,
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+          expect(readResult, isNotNull);
+          expect(readResult!['channel']['kind'], 'repo');
+          expect(readResult!['channel']['unread_count'], 3);
+          expect(readResult!['last_read_id'], 11);
+          expect(readResult!['has_more'], isTrue);
+          final decodedMsg =
+              (readResult!['messages'] as List).single as Map<String, dynamic>;
+          expect(decodedMsg['thread_root_id'], 10);
+          expect(decodedMsg['also_broadcast_to_channel'], isTrue);
+          expect(decodedMsg['author_session_id'], 's1');
+          expect(decodedMsg['reply_count'], 2);
+          expect(decodedMsg['latest_reply_at_ms'], 1300);
+          expect(decodedMsg['signals'][0]['kind'], 'claim');
+          expect(decodedMsg['signals'][0]['note'], 'owned');
+
+          // 2) Null limit sets hasLimit: false; plus chatSearch optional fields.
+          List<Map<String, dynamic>>? searchResult;
+          client
+              .chatSearch(
+                query: 'handoff',
+                channelId: 'general',
+                author: 'backend',
+                mention: 'human',
+                signal: 'verified',
+                sinceMs: 900,
+              )
+              .then((res) {
+                searchResult = res;
+              });
+          async.flushMicrotasks();
+
+          final searchMsg = fbs.ClientMessage(sink.sent.last as Uint8List);
+          expect(
+            searchMsg.payloadType,
+            fbs.ClientRequestPayloadTypeId.ChatSearchRequestTable,
+          );
+          final searchTable =
+              searchMsg.payload as fbs.ChatSearchRequestTable;
+          expect(searchTable.query, 'handoff');
+          expect(searchTable.channelId, 'general');
+          expect(searchTable.author, 'backend');
+          expect(searchTable.mention, 'human');
+          expect(searchTable.signal, 'verified');
+          expect(searchTable.hasSinceMs, isTrue);
+          expect(searchTable.sinceMs, 900);
+          expect(searchTable.hasLimit, isFalse);
+          expect(searchTable.viewer?.clientId, 'client-1');
+
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
+              payload: fbs.ResponsePayloadObjectBuilder(
+                id: searchMsg.id,
+                resultType: fbs.ServerResultPayloadTypeId.ChatMessagesResult,
+                result: fbs.ChatMessagesResultObjectBuilder(
+                  messages: [
+                    fbs.ChatMessageTableObjectBuilder(
+                      id: 7,
+                      channelId: 'general',
+                      authorId: 'human',
+                      authorHandle: 'human',
+                      authorKind: fbs.ChatAuthorKind.Human,
+                      body: 'handoff complete',
+                      signals: [
+                        fbs.ChatSignalTableObjectBuilder(
+                          kind: 'Verified',
+                          actorId: 'human',
+                          actorHandle: 'human',
+                          updatedAtMs: 1234,
+                        ),
+                      ],
+                      createdAtMs: 1000,
+                    ),
+                  ],
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+          expect(searchResult, isNotNull);
+          expect(searchResult!.single['signals'].single['kind'], 'verified');
+        });
+      },
+    );
+
+    test(
+      'remaining chat RPCs, push decoders, and FlatBuffers entry validation guards',
+      () {
+        fakeAsync((async) {
+          final sink = RecordingWebSocketSink();
+          late FakeWebSocketChannel channel;
+          final client = createAuthenticatedFlatBuffersClient(
+            async,
+            sink,
+            (ch) => channel = ch,
+          );
+
+          // Validation guards: invalid channel kind & negative uint32 limit must throw.
+          expect(
+            () => client.chatCreateChannel(name: 'ops', kind: 'private'),
+            throwsArgumentError,
+          );
+          expect(
+            () => client.chatReadMessages(channelId: 'general', limit: -1),
+            throwsRangeError,
+          );
+          expect(
+            () => client.chatSearch(limit: 0x100000000),
+            throwsRangeError,
+          );
+
+          // chatRegisterProfile with hasAgentKind: true, plus chatListChannels & chatListMembers
+          Map<String, dynamic>? profRes;
+          client
+              .chatRegisterProfile(
+                handle: 'lead',
+                role: 'Coordinator',
+              )
+              .then((r) => profRes = r);
+          async.flushMicrotasks();
+          var req = fbs.ClientMessage(sink.sent.last as Uint8List);
+          expect(
+            req.payloadType,
+            fbs.ClientRequestPayloadTypeId.ChatRegisterProfileRequestTable,
+          );
+          final regTable = req.payload as fbs.ChatRegisterProfileRequestTable;
+          expect(regTable.hasRole, isTrue);
+          expect(regTable.role, 'Coordinator');
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
+              payload: fbs.ResponsePayloadObjectBuilder(
+                id: req.id,
+                resultType:
+                    fbs.ServerResultPayloadTypeId.ChatMemberProfileResult,
+                result: fbs.ChatMemberProfileResultObjectBuilder(
+                  profile: fbs.ChatMemberProfileTableObjectBuilder(
+                    actorId: 'session:s1',
+                    kind: fbs.ChatAuthorKind.Agent,
+                    sessionId: 's1',
+                    hasAgentKind: true,
+                    agentKind: fbs.AgentKind.Claude,
+                    handle: 'lead',
+                    role: 'Coordinator',
+                    presence: fbs.ChatPresence.Waiting,
+                    joinedChannels: const ['general'],
+                    updatedAtMs: 500,
+                  ),
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+          expect(profRes!['handle'], 'lead');
+          expect(profRes!['agent_kind'], 'claude');
+
+          // chatListChannels + chatListMembers including out-of-range AgentKind enum fallback.
+          List<Map<String, dynamic>>? chListRes;
+          client.chatListChannels(includeArchived: true).then((r) => chListRes = r);
+          async.flushMicrotasks();
+          req = fbs.ClientMessage(sink.sent.last as Uint8List);
+          expect(
+            req.payloadType,
+            fbs.ClientRequestPayloadTypeId.ChatListChannelsRequestTable,
+          );
+          final listChTbl = req.payload as fbs.ChatListChannelsRequestTable;
+          expect(listChTbl.includeArchived, isTrue);
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
+              payload: fbs.ResponsePayloadObjectBuilder(
+                id: req.id,
+                resultType: fbs.ServerResultPayloadTypeId.ChatChannelsResult,
+                result: fbs.ChatChannelsResultObjectBuilder(
+                  channels: [
+                    fbs.ChatChannelTableObjectBuilder(
+                      id: 'general',
+                      name: 'general',
+                      kind: fbs.ChatChannelKind.Public,
+                      unreadCount: 4,
+                      unreadMentionCount: 2,
+                    ),
+                  ],
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+          expect(chListRes!.single['id'], 'general');
+          expect(chListRes!.single['unread_count'], 4);
+          expect(chListRes!.single['unread_mention_count'], 2);
+
+          List<Map<String, dynamic>>? memListRes;
+          client.chatListMembers().then((r) => memListRes = r);
+          async.flushMicrotasks();
+          req = fbs.ClientMessage(sink.sent.last as Uint8List);
+          expect(
+            req.payloadType,
+            fbs.ClientRequestPayloadTypeId.ChatListMembersRequestTable,
+          );
+          // Build a ChatMemberProfileTable manually with an unknown AgentKind tag (99)
+          // and hasAgentKind: true so _agentKindNameOrNull exercises its fallback branch.
+          final rawB = fb.Builder(deduplicateTables: false);
+          final actorIdOff = rawB.writeString('session:future-agent');
+          final handleOff = rawB.writeString('future');
+          final reqIdOff = rawB.writeString(req.id!);
+          rawB.startTable(10);
+          rawB.addOffset(0, actorIdOff);
+          rawB.addInt8(1, fbs.ChatAuthorKind.Agent.value);
+          rawB.addBool(3, true);
+          rawB.addInt8(4, 99);
+          rawB.addOffset(5, handleOff);
+          rawB.addInt8(7, fbs.ChatPresence.IdleReady.value);
+          fbjs.addUint64(rawB, 9, 700);
+          final unkProfOff = rawB.endTable();
+          final memVecOff = rawB.writeList([unkProfOff]);
+          rawB.startTable(1);
+          rawB.addOffset(0, memVecOff);
+          final memResOff = rawB.endTable();
+          rawB.startTable(3);
+          rawB.addOffset(0, reqIdOff);
+          rawB.addUint8(1, fbs.ServerResultPayloadTypeId.ChatMembersResult.value);
+          rawB.addOffset(2, memResOff);
+          final respPayloadOff = rawB.endTable();
+          rawB.startTable(2);
+          rawB.addUint8(0, fbs.ServerMessagePayloadTypeId.ResponsePayload.value);
+          rawB.addOffset(1, respPayloadOff);
+          final serverMsgOff = rawB.endTable();
+          rawB.finish(serverMsgOff);
+          channel.addIncoming(rawB.buffer);
+          async.flushMicrotasks();
+          expect(memListRes!.single['handle'], 'future');
+          expect(memListRes!.single['agent_kind'], isNull);
+          expect(memListRes!.single['joined_channels'], isEmpty);
+          expect(memListRes!.single['updated_at_ms'], 700);
+
+          // chatCreateChannel / chatOpenDm / chatJoinLeaveChannel / chatMarkRead
+          Map<String, dynamic>? createdCh;
+          client
+              .chatCreateChannel(
+                name: 'backend',
+                kind: 'repo',
+                topic: 'API',
+                memberTargets: ['s1'],
+              )
+              .then((r) => createdCh = r);
+          async.flushMicrotasks();
+          req = fbs.ClientMessage(sink.sent.last as Uint8List);
+          expect(
+            req.payloadType,
+            fbs.ClientRequestPayloadTypeId.ChatCreateChannelRequestTable,
+          );
+          final createTbl = req.payload as fbs.ChatCreateChannelRequestTable;
+          expect(createTbl.kind, fbs.ChatChannelKind.Repo);
+          expect(createTbl.memberTargets, ['s1']);
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
+              payload: fbs.ResponsePayloadObjectBuilder(
+                id: req.id,
+                resultType: fbs.ServerResultPayloadTypeId.ChatChannelResult,
+                result: fbs.ChatChannelResultObjectBuilder(
+                  channel: fbs.ChatChannelTableObjectBuilder(
+                    id: 'repo-backend',
+                    name: 'repo/backend',
+                    kind: fbs.ChatChannelKind.Repo,
+                    memberIds: const ['human', 'session:s1'],
+                  ),
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+          expect(createdCh!['kind'], 'repo');
+
+          client.chatOpenDm(targets: ['s1']);
+          async.flushMicrotasks();
+          expect(
+            fbs.ClientMessage(sink.sent.last as Uint8List).payloadType,
+            fbs.ClientRequestPayloadTypeId.ChatOpenDmRequestTable,
+          );
+
+          client.chatJoinLeaveChannel(channelId: 'repo-backend', join: false);
+          async.flushMicrotasks();
+          final jl =
+              fbs.ClientMessage(sink.sent.last as Uint8List).payload
+                  as fbs.ChatJoinLeaveChannelRequestTable;
+          expect(jl.join, isFalse);
+
+          client.chatMarkRead(channelId: 'general', lastReadId: 7);
+          async.flushMicrotasks();
+          final mr =
+              fbs.ClientMessage(sink.sent.last as Uint8List).payload
+                  as fbs.ChatMarkReadRequestTable;
+          expect(mr.hasLastReadId, isTrue);
+          expect(mr.lastReadId, 7);
+
+          // chatSendMessage + chatSignal
+          Map<String, dynamic>? sentRes;
+          client
+              .chatSendMessage(
+                channelId: 'general',
+                threadRootId: 3,
+                alsoBroadcastToChannel: true,
+                body: 'Ping @s1',
+                mentions: ['s1'],
+                wake: true,
+              )
+              .then((r) => sentRes = r);
+          async.flushMicrotasks();
+          req = fbs.ClientMessage(sink.sent.last as Uint8List);
+          final sendTbl = req.payload as fbs.ChatSendMessageRequestTable;
+          expect(sendTbl.hasThreadRootId, isTrue);
+          expect(sendTbl.hasWake, isTrue);
+          expect(sendTbl.wake, isTrue);
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
+              payload: fbs.ResponsePayloadObjectBuilder(
+                id: req.id,
+                resultType:
+                    fbs.ServerResultPayloadTypeId.ChatSendMessageResult,
+                result: fbs.ChatSendMessageResultObjectBuilder(
+                  message: fbs.ChatMessageTableObjectBuilder(
+                    id: 12,
+                    channelId: 'general',
+                    authorId: 'human',
+                    authorHandle: 'human',
+                    authorKind: fbs.ChatAuthorKind.Human,
+                    body: 'Ping @s1',
+                  ),
+                  wokeSessionIds: const ['s1'],
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+          expect(sentRes!['woke_session_ids'], ['s1']);
+
+          Map<String, dynamic>? sigRes;
+          client
+              .chatSignal(
+                channelId: 'general',
+                messageId: 12,
+                signal: 'claim',
+                exclusiveClaim: true,
+              )
+              .then((r) => sigRes = r);
+          async.flushMicrotasks();
+          req = fbs.ClientMessage(sink.sent.last as Uint8List);
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
+              payload: fbs.ResponsePayloadObjectBuilder(
+                id: req.id,
+                resultType: fbs.ServerResultPayloadTypeId.ChatSignalResult,
+                result: fbs.ChatSignalResultObjectBuilder(
+                  applied: false,
+                  message: fbs.ChatMessageTableObjectBuilder(
+                    id: 12,
+                    channelId: 'general',
+                    authorId: 'human',
+                    authorHandle: 'human',
+                    authorKind: fbs.ChatAuthorKind.Human,
+                    body: 'Ping @s1',
+                  ),
+                  existingClaimHolder: 'backend',
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+          expect(sigRes!['applied'], isFalse);
+          expect(sigRes!['existing_claim_holder'], 'backend');
+
+          // Live FlatBuffers push events (message_posted, message_updated, channel_updated)
+          final receivedEvents = <Map<String, dynamic>>[];
+          final sub = client.events.listen(receivedEvents.add);
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType:
+                  fbs.ServerMessagePayloadTypeId.ChatMessagePostedPayload,
+              payload: fbs.ChatMessagePostedPayloadObjectBuilder(
+                message: fbs.ChatMessageTableObjectBuilder(
+                  id: 99,
+                  channelId: 'general',
+                  authorId: 'human',
+                  authorHandle: 'human',
+                  authorKind: fbs.ChatAuthorKind.Human,
+                  body: 'live post',
+                  mentions: [
+                    fbs.ChatMentionTableObjectBuilder(
+                      token: 'backend',
+                      actorId: 'session:s1',
+                    ),
+                  ],
+                  signals: [
+                    fbs.ChatSignalTableObjectBuilder(
+                      kind: 'ack',
+                      actorId: 'session:s1',
+                      actorHandle: 'backend',
+                      updatedAtMs: 800,
+                    ),
+                  ],
+                  replyCount: 2,
+                ),
+              ),
+            ).toBytes(),
+          );
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType:
+                  fbs.ServerMessagePayloadTypeId.ChatMessageUpdatedPayload,
+              payload: fbs.ChatMessageUpdatedPayloadObjectBuilder(
+                message: fbs.ChatMessageTableObjectBuilder(
+                  id: 99,
+                  channelId: 'general',
+                  authorId: 'human',
+                  authorHandle: 'human',
+                  authorKind: fbs.ChatAuthorKind.Human,
+                  body: 'live post',
+                  replyCount: 3,
+                ),
+              ),
+            ).toBytes(),
+          );
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType:
+                  fbs.ServerMessagePayloadTypeId.ChatChannelUpdatedPayload,
+              payload: fbs.ChatChannelUpdatedPayloadObjectBuilder(
+                channel: fbs.ChatChannelTableObjectBuilder(
+                  id: 'general',
+                  name: 'general',
+                  kind: fbs.ChatChannelKind.Public,
+                  unreadCount: 5,
+                  unreadMentionCount: 1,
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+          expect(
+            receivedEvents.map((e) => e['type']).toList(),
+            [
+              'chat_message_posted',
+              'chat_message_updated',
+              'chat_channel_updated',
+            ],
+          );
+          final posted = receivedEvents[0]['message'] as Map<String, dynamic>;
+          expect(posted['id'], 99);
+          expect(posted['reply_count'], 2);
+          expect((posted['mentions'] as List).single['token'], 'backend');
+          expect((posted['signals'] as List).single['kind'], 'ack');
+          final updated = receivedEvents[1]['message'] as Map<String, dynamic>;
+          expect(updated['id'], 99);
+          expect(updated['reply_count'], 3);
+          final chUpd = receivedEvents[2]['channel'] as Map<String, dynamic>;
+          expect(chUpd['id'], 'general');
+          expect(chUpd['kind'], 'public');
+          expect(chUpd['unread_count'], 5);
+          expect(chUpd['unread_mention_count'], 1);
+          sub.cancel();
+        });
+      },
+    );
+
+    test(
+      'setSessionJudgePolicy rethrows TriageAuthException instead of returning null',
+      () {
+        fakeAsync((async) {
+          final sink = RecordingWebSocketSink();
+          final channel = FakeWebSocketChannel(
+            sink: sink,
+            protocol: 'triage-json',
+          );
+          final client = TriageWebSocketClient(
+            Uri.parse('ws://localhost/ws'),
+            channelFactory: (_) => channel,
+          );
+          client.connect();
+          async.flushMicrotasks();
+
+          Object? caught;
+          client.setSessionJudgePolicy('sess-1', false).then<void>(
+            (_) {},
+            onError: (Object err) {
+              caught = err;
+            },
+          );
+          async.flushMicrotasks();
+          final judgeReq = jsonDecode(sink.sent.last as String)
+              as Map<String, dynamic>;
+          channel.addIncoming(
+            jsonEncode({
+              'type': 'error',
+              'id': judgeReq['id'],
+              'error': {'code': 'unauthorized', 'message': 'token expired'},
+            }),
+          );
+          async.flushMicrotasks();
+          expect(caught, isA<TriageAuthException>());
+        });
+      },
+    );
+  });
 }

@@ -8,14 +8,17 @@ import 'package:flutter/gestures.dart'
     show PointerDeviceKind, kSecondaryMouseButton;
 import 'package:flutter/material.dart'
     show
+        ActionChip,
         AlertDialog,
         CheckedPopupMenuItem,
+        CircularProgressIndicator,
         FilledButton,
         Icons,
         LinearProgressIndicator,
         MaterialApp,
         Scaffold,
         Switch,
+        TextButton,
         TextField,
         showDialog;
 import 'package:flutter/widgets.dart';
@@ -31,6 +34,7 @@ import 'package:triage_client/services/storage.dart';
 import 'package:triage_client/services/triage_websocket_client.dart';
 import 'package:triage_client/terminal/terminal_cell_buffer.dart';
 import 'package:triage_client/terminal/terminal_cell_protocol.dart';
+import 'package:triage_client/widgets/chat_workspace.dart';
 import 'package:triage_client/widgets/terminal_pane.dart';
 
 List<String> readTerminalBufferLines(TerminalCellBuffer terminal) => [
@@ -248,6 +252,374 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
   final List<String?> helloTokens = [];
   final List<String> snapshotSessionCalls = [];
   final List<String> subscribeSessionCalls = [];
+
+  List<Map<String, dynamic>> chatChannels = [
+    {
+      'id': 'general',
+      'name': 'general',
+      'kind': 'public',
+      'topic': 'Coordination',
+      'member_ids': ['human', 'session:flutter-spike'],
+      'last_message_id': 1,
+      'last_activity_ms': 1000,
+      'unread_count': 2,
+      'unread_mention_count': 1,
+      'archived': false,
+    },
+  ];
+  List<Map<String, dynamic>> chatMembers = [
+    {
+      'actor_id': 'session:flutter-spike',
+      'kind': 'agent',
+      'session_id': 'flutter-spike',
+      'agent_kind': 'claude',
+      'handle': 'backend',
+      'role': 'Rust',
+      'presence': 'idle_ready',
+      'joined_channels': ['general'],
+      'updated_at_ms': 1000,
+    },
+  ];
+  final Map<String, List<Map<String, dynamic>>> chatMessagesByChannel = {
+    'general': [
+      {
+        'id': 1,
+        'channel_id': 'general',
+        'author_id': 'session:flutter-spike',
+        'author_handle': 'backend',
+        'author_kind': 'agent',
+        'author_session_id': 'flutter-spike',
+        'body': 'Initial chat post',
+        'signals': <Map<String, dynamic>>[],
+        'mentions': <Map<String, dynamic>>[],
+        'reply_count': 0,
+        'created_at_ms': 1000,
+      },
+    ],
+  };
+  final List<String> chatMarkReadCalls = [];
+  final List<int?> chatMarkReadLastIds = [];
+  final List<
+    ({
+      String channelId,
+      int messageId,
+      String signal,
+      bool remove,
+      bool exclusiveClaim,
+    })
+  >
+  chatSignalCalls = [];
+  final List<({String channelId, int? threadRootId, bool markRead})>
+  chatReadCalls = [];
+  Completer<Map<String, dynamic>>? parkChatReadCompleter;
+  bool throwOnChatRead = false;
+  bool throwOnChatListChannels = false;
+  Completer<List<Map<String, dynamic>>>? parkChatListChannelsCompleter;
+  bool throwAuthOnSend = false;
+  bool throwAuthOnStartSession = false;
+  bool throwAuthOnShutdownSession = false;
+  bool throwAuthOnJudgePolicy = false;
+  bool throwAuthOnMarkRead = false;
+  bool signalExclusiveConflict = false;
+  bool signalUnchanged = false;
+  bool returnEmptyChannelOnCreate = false;
+  bool returnEmptyChannelOnOpenDm = false;
+
+  @override
+  Future<List<Map<String, dynamic>>> chatListChannels({
+    bool includeArchived = false,
+  }) async {
+    if (throwOnChatListChannels) {
+      throw Exception('chat list channels failed');
+    }
+    final parked = parkChatListChannelsCompleter;
+    if (parked != null) {
+      parkChatListChannelsCompleter = null;
+      return parked.future;
+    }
+    return chatChannels.map((c) => Map<String, dynamic>.from(c)).toList();
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> chatListMembers() async {
+    return chatMembers.map((m) => Map<String, dynamic>.from(m)).toList();
+  }
+
+  @override
+  Future<Map<String, dynamic>> chatCreateChannel({
+    required String name,
+    String? kind,
+    String? topic,
+    List<String> memberTargets = const [],
+  }) async {
+    if (returnEmptyChannelOnCreate) {
+      return const {};
+    }
+    final id = name.toLowerCase().replaceAll(' ', '-');
+    final ch = {
+      'id': id,
+      'name': id,
+      'kind': kind ?? 'public',
+      'topic': topic,
+      'member_ids': ['human', ...memberTargets],
+      'last_message_id': 0,
+      'last_activity_ms': 1001,
+      'unread_count': 0,
+      'unread_mention_count': 0,
+      'archived': false,
+    };
+    chatChannels.add(ch);
+    chatMessagesByChannel.putIfAbsent(id, () => []);
+    return Map<String, dynamic>.from(ch);
+  }
+
+  @override
+  Future<Map<String, dynamic>> chatOpenDm({
+    required List<String> targets,
+  }) async {
+    if (returnEmptyChannelOnOpenDm) {
+      return const {};
+    }
+    final id = 'dm-human-${targets.join('-')}';
+    final ch = {
+      'id': id,
+      'name': '@backend, @human',
+      'kind': 'direct',
+      'member_ids': ['human', ...targets],
+      'last_message_id': 0,
+      'last_activity_ms': 1002,
+      'unread_count': 0,
+      'unread_mention_count': 0,
+      'archived': false,
+    };
+    chatChannels.add(ch);
+    chatMessagesByChannel.putIfAbsent(id, () => []);
+    return Map<String, dynamic>.from(ch);
+  }
+
+  @override
+  Future<Map<String, dynamic>> chatSendMessage({
+    required String channelId,
+    int? threadRootId,
+    bool alsoBroadcastToChannel = false,
+    required String body,
+    List<String> mentions = const [],
+    bool? wake,
+  }) async {
+    if (throwAuthOnSend) {
+      throw TriageAuthException('unauthorized');
+    }
+    final msgs = chatMessagesByChannel.putIfAbsent(channelId, () => []);
+    final nextId = msgs.length + 10;
+    final msg = {
+      'id': nextId,
+      'channel_id': channelId,
+      'thread_root_id': threadRootId,
+      'also_broadcast_to_channel': alsoBroadcastToChannel,
+      'author_id': 'human',
+      'author_handle': 'human',
+      'author_kind': 'human',
+      'body': body,
+      'signals': <Map<String, dynamic>>[],
+      'mentions': <Map<String, dynamic>>[],
+      'reply_count': 0,
+      'created_at_ms': 1100,
+    };
+    msgs.add(msg);
+    return {'message': msg, 'woke_session_ids': <String>[]};
+  }
+
+  @override
+  Future<Map<String, dynamic>> chatReadMessages({
+    required String channelId,
+    int? threadRootId,
+    int? afterId,
+    int? beforeId,
+    bool unreadOnly = false,
+    int? limit,
+    bool markRead = false,
+  }) async {
+    chatReadCalls.add((
+      channelId: channelId,
+      threadRootId: threadRootId,
+      markRead: markRead,
+    ));
+    if (throwOnChatRead) {
+      throw Exception('chat read failed');
+    }
+    final parked = parkChatReadCompleter;
+    if (parked != null) {
+      parkChatReadCompleter = null;
+      return parked.future;
+    }
+    final all = chatMessagesByChannel[channelId] ?? const [];
+    final filtered = threadRootId == null
+        ? all
+              .where(
+                (m) =>
+                    m['thread_root_id'] == null ||
+                    m['also_broadcast_to_channel'] == true,
+              )
+              .toList()
+        : all
+              .where(
+                (m) =>
+                    m['id'] == threadRootId ||
+                    m['thread_root_id'] == threadRootId,
+              )
+              .toList();
+    final idx = chatChannels.indexWhere((c) => c['id'] == channelId);
+    final ch = idx == -1
+        ? {
+            'id': channelId,
+            'name': channelId,
+            'kind': 'public',
+            'unread_count': 0,
+            'unread_mention_count': 0,
+          }
+        : Map<String, dynamic>.from(chatChannels[idx]);
+    if (markRead) {
+      ch['unread_count'] = 0;
+      ch['unread_mention_count'] = 0;
+      if (idx != -1) chatChannels[idx] = ch;
+    }
+    return {
+      'channel': ch,
+      'messages': filtered,
+      'last_read_id': filtered.isEmpty ? 0 : filtered.last['id'],
+      'has_more': false,
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> chatSignal({
+    required String channelId,
+    required int messageId,
+    required String signal,
+    String? note,
+    bool remove = false,
+    bool exclusiveClaim = false,
+  }) async {
+    chatSignalCalls.add((
+      channelId: channelId,
+      messageId: messageId,
+      signal: signal,
+      remove: remove,
+      exclusiveClaim: exclusiveClaim,
+    ));
+    final channelList = chatMessagesByChannel[channelId];
+    final msgIdx =
+        channelList?.indexWhere((m) => m['id'] == messageId) ?? -1;
+    final msg = msgIdx != -1
+        ? Map<String, dynamic>.from(channelList![msgIdx])
+        : <String, dynamic>{
+            'id': messageId,
+            'channel_id': channelId,
+            'body': '',
+            'signals': <Map<String, dynamic>>[],
+          };
+    if (signalExclusiveConflict && exclusiveClaim) {
+      return {
+        'applied': false,
+        'message': msg,
+        'existing_claim_holder': 'backend',
+      };
+    }
+    if (signalUnchanged) {
+      return {'applied': false, 'message': msg, 'existing_claim_holder': null};
+    }
+    final signals = [
+      for (final raw in (msg['signals'] as List? ?? const []))
+        if (raw is Map<String, dynamic>) Map<String, dynamic>.from(raw),
+    ];
+    if (remove) {
+      signals.removeWhere(
+        (s) => s['actor_id'] == 'human' && s['kind'] == signal,
+      );
+    } else {
+      final existingIdx = signals.indexWhere(
+        (s) => s['actor_id'] == 'human' && s['kind'] == signal,
+      );
+      final entry = {
+        'kind': signal,
+        'actor_id': 'human',
+        'actor_handle': 'human',
+        if (note != null) 'note': note,
+        'updated_at_ms': 2000,
+      };
+      if (existingIdx != -1) {
+        signals[existingIdx] = entry;
+      } else {
+        signals.add(entry);
+      }
+    }
+    msg['signals'] = signals;
+    if (msgIdx != -1) {
+      channelList![msgIdx] = msg;
+    }
+    return {'applied': true, 'message': msg, 'existing_claim_holder': null};
+  }
+
+  @override
+  Future<Map<String, dynamic>> chatMarkRead({
+    required String channelId,
+    int? lastReadId,
+  }) async {
+    if (throwAuthOnMarkRead) {
+      throw TriageAuthException('unauthorized');
+    }
+    chatMarkReadCalls.add(channelId);
+    chatMarkReadLastIds.add(lastReadId);
+    final idx = chatChannels.indexWhere((c) => c['id'] == channelId);
+    if (idx != -1) {
+      final ch = Map<String, dynamic>.from(chatChannels[idx]);
+      ch['unread_count'] = 0;
+      ch['unread_mention_count'] = 0;
+      chatChannels[idx] = ch;
+      return ch;
+    }
+    return {'id': channelId, 'name': channelId, 'kind': 'public'};
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> chatSearch({
+    String? query,
+    String? channelId,
+    String? author,
+    String? mention,
+    String? signal,
+    int? sinceMs,
+    int? limit,
+  }) async {
+    final q = (query ?? '').toLowerCase();
+    return chatMessagesByChannel.values
+        .expand((list) => list)
+        .where(
+          (m) => q.isEmpty || (m['body'] as String).toLowerCase().contains(q),
+        )
+        .toList();
+  }
+
+  void emitChatMessagePosted(Map<String, dynamic> message) {
+    _testEventController.add({
+      'type': 'chat_message_posted',
+      'message': message,
+    });
+  }
+
+  void emitChatMessageUpdated(Map<String, dynamic> message) {
+    _testEventController.add({
+      'type': 'chat_message_updated',
+      'message': message,
+    });
+  }
+
+  void emitChatChannelUpdated(Map<String, dynamic> channel) {
+    _testEventController.add({
+      'type': 'chat_channel_updated',
+      'channel': channel,
+    });
+  }
 
   /// Sessions the daemon answers without a subscription id: the response
   /// shape `syncTerminalSession` fails closed on. Distinct from
@@ -990,6 +1362,9 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
   }) async {
     startSessionCommands.add(command);
     startSessionArgs.add(args);
+    if (throwAuthOnStartSession) {
+      throw TriageAuthException('unauthorized');
+    }
     if (failedStartSessionCommands.contains(command)) {
       throw Exception('start session failed for $command');
     }
@@ -1092,6 +1467,9 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
     bool? enabled,
   ) async {
     setJudgePolicyCalls.add((sessionId, enabled));
+    if (throwAuthOnJudgePolicy) {
+      throw TriageAuthException('unauthorized');
+    }
     final record = (explicit: enabled, effective: enabled ?? true);
     sessionJudgePolicies[sessionId] = record;
     emitJudgePolicyUpdated(
@@ -1233,6 +1611,9 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
 
   @override
   Future<void> shutdownSession({required String sessionId}) async {
+    if (throwAuthOnShutdownSession) {
+      throw TriageAuthException('unauthorized');
+    }
     shutdownSessionCalls.add(sessionId);
   }
 
@@ -7340,6 +7721,7 @@ void main() {
         addTearDown(() {
           TerminalPane.debugForceNativeTerminalView = false;
         });
+
         final client = FakeTriageWebSocketClient();
         await tester.pumpWidget(TriageClientApp(client: client));
         await tester.pumpAndSettle();
@@ -7740,6 +8122,1428 @@ void main() {
         client.attachCompleters.remove('websocket-session-api');
         expect(find.text('Connected to Daemon'), findsOneWidget);
         expect(find.textContaining('Loading '), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'chat workspace opens from SessionRail, handles live push, markRead, search-to-thread, signals, and session jump',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        // SessionRail displays chat toggle button + seeded unread badge count (2).
+        final chatButton = find.byIcon(Icons.forum_outlined).first;
+        expect(chatButton, findsOneWidget);
+        expect(find.text('2'), findsWidgets);
+
+        await tester.tap(chatButton);
+        await tester.pumpAndSettle();
+
+        // ChatWorkspace opened with initial message loaded & marked read.
+        expect(find.text('Initial chat post'), findsOneWidget);
+        expect(
+          client.chatReadCalls.where(
+            (c) => c.channelId == 'general' && c.markRead,
+          ),
+          isNotEmpty,
+        );
+
+        // Live push for selected channel renders immediately and triggers chatMarkRead.
+        client.emitChatMessagePosted({
+          'id': 25,
+          'channel_id': 'general',
+          'author_id': 'session:flutter-spike',
+          'author_handle': 'backend',
+          'author_kind': 'agent',
+          'author_session_id': 'flutter-spike',
+          'body': 'Live pushed message',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 0,
+          'created_at_ms': 1200,
+        });
+        await tester.pumpAndSettle();
+        expect(find.text('Live pushed message'), findsOneWidget);
+        expect(client.chatMarkReadCalls, contains('general'));
+
+        // Exclusive claim conflict displays SnackBar notice instead of silently ignoring.
+        client.signalExclusiveConflict = true;
+        await tester.tap(find.widgetWithText(ActionChip, '+claim').first);
+        await tester.pumpAndSettle();
+        expect(find.text('Already claimed by @backend'), findsOneWidget);
+
+        // Selecting a session in the rail exits ChatWorkspace back to SessionWorkspace.
+        await tester.tap(find.text('triage / main').first);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'chat workspace handles collapsed rail, cross-channel search-to-thread, session jump, auth draft preservation, stale load seq, mobile rail, and daemon switch',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        const workLaptop = DaemonServer(
+          id: 'server-work',
+          label: 'Work laptop',
+          address: 'work.tailnet:7777',
+        );
+        const homeMac = DaemonServer(
+          id: 'server-home',
+          label: 'Home mac',
+          address: 'home.tailnet:7777',
+        );
+        final client = FakeTriageWebSocketClient();
+        client.chatChannels.add({
+          'id': 'backend',
+          'name': 'backend',
+          'kind': 'public',
+          'topic': 'Rust backend',
+          'member_ids': ['human', 'session:flutter-spike'],
+          'last_message_id': 42,
+          'last_activity_ms': 1500,
+          'unread_count': 1,
+          'unread_mention_count': 0,
+          'archived': false,
+        });
+        client.chatMessagesByChannel['backend'] = [
+          {
+            'id': 42,
+            'channel_id': 'backend',
+            'author_id': 'session:flutter-spike',
+            'author_handle': 'backend',
+            'author_kind': 'agent',
+            'author_session_id': 'main',
+            'body': 'Cross channel needle',
+            'signals': <Map<String, dynamic>>[],
+            'mentions': <Map<String, dynamic>>[],
+            'reply_count': 0,
+            'created_at_ms': 1500,
+          },
+        ];
+
+        await tester.pumpWidget(
+          TriageClientApp(
+            client: client,
+            initialServers: ServerConfig(
+              servers: const [workLaptop, homeMac],
+              selectedId: workLaptop.id,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Collapsed rail still exposes the chat icon and total unread badge (2 + 1 = 3).
+        await tester.tap(find.byTooltip('Minimize sidebar'));
+        await tester.pumpAndSettle();
+        expect(find.byTooltip('Expand sidebar'), findsOneWidget);
+        expect(find.text('3'), findsWidgets);
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsOneWidget);
+
+        // Cross-channel search -> Reply switches selected channel and loads target thread (#42).
+        await tester.tap(find.byTooltip('Search chat'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Search all channels & threads...'),
+          'Cross channel',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Search'));
+        await tester.pumpAndSettle();
+        expect(find.text('Cross channel needle'), findsOneWidget);
+        await tester.tap(find.widgetWithText(TextButton, 'Reply').first);
+        await tester.pumpAndSettle();
+        expect(
+          client.chatReadCalls.where(
+            (c) => c.channelId == 'backend' && c.threadRootId == 42,
+          ),
+          isNotEmpty,
+        );
+
+        // Cross-channel search-to-thread automatically clears search results;
+        // switching away and back to the same channel while an older read is parked
+        // drops the stale snapshot via _chatLoadSeq even when channelId matches again.
+        expect(find.widgetWithText(TextButton, 'Clear'), findsNothing);
+        final staleRead = Completer<Map<String, dynamic>>();
+        client.parkChatReadCompleter = staleRead;
+        await tester.tap(find.text('general').first);
+        await tester.pump();
+        await tester.tap(find.text('backend').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
+        staleRead.complete({
+          'channel': client.chatChannels[0],
+          'messages': [
+            {
+              'id': 999,
+              'channel_id': 'general',
+              'author_id': 'human',
+              'author_handle': 'human',
+              'author_kind': 'human',
+              'body': 'Stale general clobber',
+              'signals': <Map<String, dynamic>>[],
+              'mentions': <Map<String, dynamic>>[],
+              'reply_count': 0,
+              'created_at_ms': 999,
+            },
+          ],
+          'last_read_id': 999,
+          'has_more': false,
+        });
+        await tester.pumpAndSettle();
+        expect(find.text('Stale general clobber'), findsNothing);
+        expect(find.text('Initial chat post'), findsOneWidget);
+        await tester.tap(find.text('backend').first);
+        await tester.pumpAndSettle();
+        expect(find.text('Cross channel needle'), findsWidgets);
+
+        // Author handle tap on message card jumps from active 'flutter-spike' to 'main'.
+        await tester.tap(find.text('@backend').last);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsNothing);
+        expect(client.attachSessionCalls.last, 'main');
+
+        // Switching servers purges chat state and exits ChatWorkspace; reopening
+        // chat on the new daemon does not leak old channels/messages/threads/drafts.
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('backend').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(TextButton, 'Reply').first);
+        await tester.pumpAndSettle();
+        expect(find.text('Thread #42'), findsOneWidget);
+        await tester.enterText(
+          find.widgetWithText(
+            TextField,
+            'Message #backend (@mention to notify idle agents)',
+          ),
+          'leaked draft across daemons',
+        );
+        await tester.pump();
+
+        await tester.tap(find.byTooltip('Daemons'));
+        await tester.pumpAndSettle();
+        client.chatChannels = [];
+        client.chatMessagesByChannel.clear();
+        client.throwOnChatListChannels = true;
+        client.throwOnChatRead = true;
+        await tester.tap(find.text('Home mac'));
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsNothing);
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsOneWidget);
+        expect(find.text('#backend'), findsNothing);
+        expect(find.text('Cross channel needle'), findsNothing);
+        expect(find.text('Thread #42'), findsNothing);
+        expect(find.text('leaked draft across daemons'), findsNothing);
+        client.throwOnChatListChannels = false;
+        client.throwOnChatRead = false;
+        await tester.tap(find.widgetWithText(TextButton, 'Retry'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('No messages yet. Mention an @agent or start a thread.'),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Terminal'));
+        await tester.pumpAndSettle();
+
+        // Mobile viewport opens overlay rail via menu button and toggles chat cleanly.
+        debugForceMobileLayoutForTest = true;
+        addTearDown(() => debugForceMobileLayoutForTest = false);
+        tester.view.physicalSize = const Size(480, 820);
+        await tester.pumpAndSettle();
+        // Sidebar was collapsed earlier, so SessionWorkspace shows the 'Sessions' button.
+        expect(find.byTooltip('Sessions'), findsOneWidget);
+        await tester.tap(find.byTooltip('Sessions'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsOneWidget);
+        expect(find.byTooltip('Sessions'), findsOneWidget);
+        await tester.tap(find.byTooltip('Sessions'));
+        await tester.pumpAndSettle();
+        // Close chat from the mobile rail via session selection, then reopen chat.
+        await tester.tap(find.text('triage / main').first);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsNothing);
+        await tester.tap(find.byTooltip('Sessions'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsOneWidget);
+        debugForceMobileLayoutForTest = false;
+        tester.view.physicalSize = const Size(1280, 820);
+        await tester.pumpAndSettle();
+        client.throwAuthOnSend = true;
+        await tester.enterText(
+          find.widgetWithText(
+            TextField,
+            'Message #general (@mention to notify idle agents)',
+          ),
+          'auth-protected draft',
+        );
+        await tester.tap(find.byTooltip('Send message'));
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsNothing);
+        client.throwAuthOnSend = false;
+        expect(find.text('Pair Remote Device'), findsOneWidget);
+        await tester.enterText(find.byType(TextField), 'WXYZ9876');
+        await tester.tap(find.text('Pair Device'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpAndSettle();
+        expect(find.text('Pair Remote Device'), findsNothing);
+        expect(find.byType(ChatWorkspace), findsOneWidget);
+        expect(find.text('auth-protected draft'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'chat and workspace render without LateInitializationError before client initialization',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+        debugForceMockModeForTest = true;
+        addTearDown(() => debugForceMockModeForTest = false);
+        const mockServer = DaemonServer(
+          id: 'mock-server',
+          label: 'Mock Daemon',
+          address: '127.0.0.1:7777',
+        );
+        await tester.pumpWidget(
+          TriageClientApp(
+            initialServers: ServerConfig(
+              servers: const [mockServer],
+              selectedId: mockServer.id,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        // Offline mock mode enters build()'s main else branch with _clientInitialized == false.
+        expect(find.text('Offline (Local Mock)'), findsOneWidget);
+
+        // Toggle ChatWorkspace (disconnected), switch session via SessionRail (_selectSession),
+        // create local session (_createSession), and open SettingsDialog (_openConnectionSettings).
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsOneWidget);
+
+        await tester.tap(find.byType(SessionListTile).first);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsNothing);
+
+        await tester.tap(find.byTooltip('New session').first);
+        await tester.pumpAndSettle();
+
+        // Opening chat and creating an offline session exits ChatWorkspace back to terminal.
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsOneWidget);
+        await tester.tap(find.byTooltip('New session').first);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsNothing);
+
+        await tester.tap(
+          find.byTooltip('Auto-Approval: Default ON (click to disable)').first,
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byTooltip('Daemons'));
+        await tester.pumpAndSettle();
+        expect(find.text('Daemons'), findsWidgets);
+      },
+    );
+
+    testWidgets(
+      'chat channel load failure renders error banner and clears loading indicator without crashing',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient()..throwOnChatRead = true;
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('Failed to load channel:'), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+
+        // Retry recovers cleanly once the transient error clears.
+        client.throwOnChatRead = false;
+        await tester.tap(find.widgetWithText(TextButton, 'Retry'));
+        await tester.pumpAndSettle();
+        expect(find.text('Initial chat post'), findsOneWidget);
+        expect(find.textContaining('Failed to load channel:'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'chat actions create channel, open DM, send, search/clear, push-update search, and apply main snapshot when thread closes mid-load',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+
+        // Send message succeeds and clears draft.
+        final mainComposer = find.widgetWithText(
+          TextField,
+          'Message #general (@mention to notify idle agents)',
+        );
+        await tester.enterText(mainComposer, 'First verified send');
+        await tester.tap(find.byTooltip('Send message'));
+        await tester.pumpAndSettle();
+        expect(find.text('First verified send'), findsOneWidget);
+        expect(
+          tester.widget<TextField>(mainComposer).controller?.text,
+          isEmpty,
+        );
+
+        // Create channel via sidebar icon button.
+        await tester.tap(find.byTooltip('New channel'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Channel name'),
+          'release',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Create'));
+        await tester.pumpAndSettle();
+        expect(find.text('#release'), findsWidgets);
+
+        // Open DM via sidebar icon button.
+        await tester.tap(find.byTooltip('New DM'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('@backend').last);
+        await tester.pumpAndSettle();
+        expect(find.text('backend, @human'), findsWidgets);
+
+        // Switch back to general, open thread -> close thread cleanly.
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(TextButton, 'Reply').first);
+        await tester.pumpAndSettle();
+        expect(find.text('Thread #1'), findsOneWidget);
+        await tester.tap(find.byTooltip('Close thread'));
+        await tester.pumpAndSettle();
+        expect(find.text('Thread #1'), findsNothing);
+
+        // Search -> chat_message_updated updates search hit -> Search off restores timeline.
+        await tester.tap(find.byTooltip('Search chat'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Search all channels & threads...'),
+          'Initial',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Search'));
+        await tester.pumpAndSettle();
+        expect(find.text('Initial chat post'), findsOneWidget);
+        expect(find.text('First verified send'), findsNothing);
+
+        client.emitChatMessageUpdated({
+          'id': 1,
+          'channel_id': 'general',
+          'author_id': 'session:flutter-spike',
+          'author_handle': 'backend',
+          'author_kind': 'agent',
+          'author_session_id': 'flutter-spike',
+          'body': 'Initial chat post updated',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 1,
+          'created_at_ms': 1000,
+        });
+        // Non-present evicted ID on chat_message_updated must not append to timeline.
+        client.emitChatMessageUpdated({
+          'id': 9999,
+          'channel_id': 'general',
+          'author_id': 'human',
+          'author_handle': 'human',
+          'author_kind': 'human',
+          'body': 'Ghost updated msg',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 0,
+          'created_at_ms': 9999,
+        });
+        await tester.pumpAndSettle();
+        expect(find.text('Initial chat post updated'), findsOneWidget);
+        expect(find.text('Ghost updated msg'), findsNothing);
+
+        await tester.tap(find.byTooltip('Search chat'));
+        await tester.pumpAndSettle();
+        expect(find.text('First verified send'), findsOneWidget);
+        // Assert after closing search when ChatWorkspace renders _chatMessages again.
+        expect(find.text('Ghost updated msg'), findsNothing);
+
+        // Closing thread while main + thread read are in flight must still apply main snapshot.
+        final parkedMain = Completer<Map<String, dynamic>>();
+        client.parkChatReadCompleter = parkedMain;
+        await tester.tap(find.widgetWithText(TextButton, 'Reply').first);
+        await tester.pump();
+        await tester.tap(find.byTooltip('Close thread'));
+        await tester.pump();
+        parkedMain.complete({
+          'channel': client.chatChannels[0],
+          'messages': [
+            {
+              'id': 77,
+              'channel_id': 'general',
+              'author_id': 'human',
+              'author_handle': 'human',
+              'author_kind': 'human',
+              'body': 'Main timeline survivor',
+              'signals': <Map<String, dynamic>>[],
+              'mentions': <Map<String, dynamic>>[],
+              'reply_count': 0,
+              'created_at_ms': 2000,
+            },
+          ],
+          'last_read_id': 77,
+          'has_more': false,
+        });
+        await tester.pumpAndSettle();
+        expect(find.text('Main timeline survivor'), findsOneWidget);
+        expect(find.text('Thread #1'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'seed error preserves live channels, fallback resets deleted selection, channel_updated and mergeNewerPushedMessages and Signal unchanged work',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        client.chatChannels.add({
+          'id': 'backend',
+          'name': 'backend',
+          'kind': 'public',
+          'topic': 'Rust',
+          'member_ids': ['human'],
+          'last_message_id': 42,
+          'last_activity_ms': 1500,
+          'unread_count': 1,
+          'unread_mention_count': 0,
+          'archived': false,
+        });
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        // Push arriving while chat is closed does not call chatMarkRead.
+        final markReadCountClosedBefore = client.chatMarkReadCalls.length;
+        client.emitChatMessagePosted({
+          'id': 70,
+          'channel_id': 'general',
+          'author_id': 'human',
+          'author_handle': 'human',
+          'author_kind': 'human',
+          'body': 'Closed push msg',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 0,
+          'created_at_ms': 1400,
+        });
+        await tester.pumpAndSettle();
+        expect(client.chatMarkReadCalls.length, markReadCountClosedBefore);
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+
+        // Push for a non-selected channel does not append to selected timeline or call chatMarkRead.
+        final markReadCountBeforeOther = client.chatMarkReadCalls.length;
+        client.emitChatMessagePosted({
+          'id': 71,
+          'channel_id': 'backend',
+          'author_id': 'human',
+          'author_handle': 'human',
+          'author_kind': 'human',
+          'body': 'Other channel hidden msg',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 0,
+          'created_at_ms': 1450,
+        });
+        await tester.pumpAndSettle();
+        expect(client.chatMarkReadCalls.length, markReadCountBeforeOther);
+        expect(find.text('Other channel hidden msg'), findsNothing);
+
+        // chat_channel_updated updates unread badge in channel list.
+        client.emitChatChannelUpdated({
+          'id': 'backend',
+          'name': 'backend',
+          'kind': 'public',
+          'topic': 'Rust',
+          'member_ids': ['human'],
+          'last_message_id': 43,
+          'last_activity_ms': 1600,
+          'unread_count': 7,
+          'unread_mention_count': 0,
+          'archived': false,
+        });
+        await tester.pumpAndSettle();
+        expect(find.text('7'), findsWidgets);
+
+        // signalUnchanged shows Signal unchanged SnackBar.
+        client.signalUnchanged = true;
+        await tester.tap(find.widgetWithText(ActionChip, '+ack').first);
+        await tester.pumpAndSettle();
+        expect(find.text('Signal unchanged'), findsOneWidget);
+        client.signalUnchanged = false;
+
+        // _mergeNewerPushedMessages merges live post arriving mid-read.
+        final parkedRead = Completer<Map<String, dynamic>>();
+        client.parkChatReadCompleter = parkedRead;
+        await tester.tap(find.text('backend').first);
+        await tester.pump();
+        client.emitChatMessagePosted({
+          'id': 88,
+          'channel_id': 'backend',
+          'author_id': 'human',
+          'author_handle': 'human',
+          'author_kind': 'human',
+          'body': 'Mid-read pushed msg',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 0,
+          'created_at_ms': 1800,
+        });
+        parkedRead.complete({
+          'channel': client.chatChannels[1],
+          'messages': [
+            {
+              'id': 42,
+              'channel_id': 'backend',
+              'author_id': 'human',
+              'author_handle': 'human',
+              'author_kind': 'human',
+              'body': 'Older snapshot msg',
+              'signals': <Map<String, dynamic>>[],
+              'mentions': <Map<String, dynamic>>[],
+              'reply_count': 0,
+              'created_at_ms': 1500,
+            },
+          ],
+          'last_read_id': 42,
+          'has_more': false,
+        });
+        await tester.pumpAndSettle();
+        expect(find.text('Older snapshot msg'), findsOneWidget);
+        expect(find.text('Mid-read pushed msg'), findsOneWidget);
+
+        // Creating a channel invokes _seedChatState; transient failure preserves existing
+        // channel list & sets _chatError instead of wiping channels.
+        client.throwOnChatListChannels = true;
+        await tester.tap(find.byTooltip('New channel'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Channel name'),
+          'transient-room',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Create'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Failed to load chat:'), findsOneWidget);
+        expect(find.text('general'), findsWidgets);
+
+        // Retry clears transient seed error and recovers cleanly; also test out-of-order
+        // _seedChatState completion does not clobber newer seed results.
+        client.throwOnChatListChannels = false;
+        await tester.tap(find.widgetWithText(TextButton, 'Retry'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Failed to load chat:'), findsNothing);
+
+        final staleSeed = Completer<List<Map<String, dynamic>>>();
+        client.parkChatListChannelsCompleter = staleSeed;
+        await tester.tap(find.text('Terminal'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pump();
+        // Second seed completes immediately before staleSeed.
+        client.chatChannels.removeWhere((c) => c['id'] != 'general');
+        await tester.tap(find.text('Terminal'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        staleSeed.complete([
+          {
+            'id': 'stale-channel',
+            'name': 'stale-channel',
+            'kind': 'public',
+            'unread_count': 0,
+            'unread_mention_count': 0,
+            'archived': false,
+          },
+        ]);
+        await tester.pumpAndSettle();
+        expect(find.text('#stale-channel'), findsNothing);
+        expect(find.text('Initial chat post'), findsOneWidget);
+        expect(find.text('Mid-read pushed msg'), findsNothing);
+
+        // _openAndSeedChat with both chatListChannels & chatReadMessages failing preserves
+        // 'Failed to load chat:' so Retry re-runs _seedChatState cleanly.
+        await tester.tap(find.text('Terminal'));
+        await tester.pumpAndSettle();
+        client.throwOnChatListChannels = true;
+        client.throwOnChatRead = true;
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Failed to load chat:'), findsOneWidget);
+        expect(find.textContaining('Failed to load channel:'), findsNothing);
+
+        client.throwOnChatListChannels = false;
+        client.throwOnChatRead = false;
+        await tester.tap(find.widgetWithText(TextButton, 'Retry'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Failed to load chat:'), findsNothing);
+        expect(find.text('Initial chat post'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'auth failures in startSession, shutdownSession, judge toggle, and chatMarkRead route to pairing',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        Future<void> rePair(FakeTriageWebSocketClient client) async {
+          expect(find.text('Pair Remote Device'), findsOneWidget);
+          await tester.enterText(find.byType(TextField).first, 'WXYZ9876');
+          await tester.tap(find.text('Pair Device'));
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pumpAndSettle();
+          expect(find.text('Pair Remote Device'), findsNothing);
+        }
+
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        // startSession auth failure -> pairing
+        client.throwAuthOnStartSession = true;
+        await tester.tap(find.byTooltip('New session').first);
+        await tester.pumpAndSettle();
+        client.throwAuthOnStartSession = false;
+        await rePair(client);
+
+        // setSessionJudgePolicy auth failure -> pairing
+        client.throwAuthOnJudgePolicy = true;
+        await tester.tap(
+          find.byTooltip('Auto-Approval: Default ON (click to disable)').first,
+        );
+        await tester.pumpAndSettle();
+        client.throwAuthOnJudgePolicy = false;
+        await rePair(client);
+
+        // shutdownSession auth failure -> pairing
+        client.throwAuthOnShutdownSession = true;
+        await tester.tap(find.byTooltip('Close session').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Close session'));
+        await tester.pumpAndSettle();
+        client.throwAuthOnShutdownSession = false;
+        await rePair(client);
+
+        // chatMarkRead auth failure on incoming chat_message_posted -> pairing
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        client.throwAuthOnMarkRead = true;
+        client.emitChatMessagePosted({
+          'id': 95,
+          'channel_id': 'general',
+          'author_id': 'human',
+          'author_handle': 'human',
+          'author_kind': 'human',
+          'body': 'Auth mark read trigger',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 0,
+          'created_at_ms': 1900,
+        });
+        await tester.pumpAndSettle();
+        client.throwAuthOnMarkRead = false;
+        await rePair(client);
+
+        // Sibling chat callbacks (create channel, open DM, search, apply signal)
+        // throw StateError and surface SnackBars when disconnected mid-frame before UI rebuilds.
+        await tester.tap(find.byTooltip('New channel'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Channel name'),
+          'disconnected-room',
+        );
+        client._connected = false;
+        await tester.tap(find.widgetWithText(FilledButton, 'Create'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Create channel failed:'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        client._connected = true;
+
+        await tester.tap(find.byTooltip('New DM'));
+        await tester.pumpAndSettle();
+        client._connected = false;
+        await tester.tap(find.text('@backend').last);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Open DM failed:'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        client._connected = true;
+
+        await tester.tap(find.byTooltip('Search chat'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Search all channels & threads...'),
+          'Initial',
+        );
+        client._connected = false;
+        await tester.tap(find.widgetWithText(FilledButton, 'Search'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Search failed:'), findsOneWidget);
+        client._connected = true;
+        await tester.pump(const Duration(seconds: 5));
+        await tester.tap(find.byTooltip('Search chat'));
+        await tester.pumpAndSettle();
+
+        final ackChip = find.widgetWithText(ActionChip, '+ack').first;
+        await tester.ensureVisible(ackChip);
+        client._connected = false;
+        await tester.tap(ackChip);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Apply signal failed:'), findsOneWidget);
+        client._connected = true;
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+
+        // Sending while socket disconnected mid-frame preserves composer draft and surfaces error.
+        final composer = find.widgetWithText(
+          TextField,
+          'Message #general (@mention to notify idle agents)',
+        );
+        await tester.enterText(composer, 'unsent while disconnecting');
+        client._connected = false;
+        await tester.tap(find.byTooltip('Send message'));
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<TextField>(composer).controller?.text,
+          'unsent while disconnecting',
+        );
+        expect(find.textContaining('Send failed:'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'stale _loadDaemonSessions does not bump _chatSeedSeq across server switch',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        const workLaptop = DaemonServer(
+          id: 'server-work',
+          label: 'Work laptop',
+          address: 'work.tailnet:7777',
+        );
+        const homeMac = DaemonServer(
+          id: 'server-home',
+          label: 'Home mac',
+          address: 'home.tailnet:7777',
+        );
+
+        final client = FakeTriageWebSocketClient();
+        final staleAttach = Completer<Map<String, dynamic>>();
+        client.attachCompleters['flutter-spike'] = staleAttach;
+
+        await tester.pumpWidget(
+          TriageClientApp(
+            client: client,
+            initialServers: ServerConfig(
+              servers: const [workLaptop, homeMac],
+              selectedId: workLaptop.id,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 600));
+
+        // Switch to Home mac while gen 1's _loadDaemonSessions is still parked on attachSession.
+        client.attachCompleters.remove('flutter-spike');
+        final gen2Seed = Completer<List<Map<String, dynamic>>>();
+        client.parkChatListChannelsCompleter = gen2Seed;
+
+        await tester.tap(find.byTooltip('Daemons'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Home mac'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 600));
+
+        // Complete gen 1's attach after gen 2's _seedChatState is in flight;
+        // gen 1 must bail without bumping _chatSeedSeq.
+        staleAttach.complete({
+          'response': {
+            'lease': {'holder': null, 'generation': 0},
+            'snapshot': {
+              'size': {'rows': 24, 'cols': 80},
+              'exited': false,
+              'styled_rows': const <Map<String, dynamic>>[],
+            },
+          },
+        });
+        await tester.pump();
+
+        gen2Seed.complete([
+          {
+            'id': 'gen2-room',
+            'name': 'gen2-room',
+            'kind': 'public',
+            'topic': 'Active gen2',
+            'member_ids': ['human'],
+            'last_message_id': 0,
+            'last_activity_ms': 1000,
+            'unread_count': 5,
+            'unread_mention_count': 0,
+            'archived': false,
+          },
+        ]);
+        await tester.pumpAndSettle();
+
+        // Badge '5' on SessionRail proves gen2Seed landed and was not discarded by stale gen1.
+        expect(find.text('5'), findsWidgets);
+        client.throwOnChatListChannels = true;
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.text('gen2-room'), findsWidgets);
+      },
+    );
+
+    testWidgets(
+      '_mergeNewerPushedMessages preserves chat_message_updated in timeline and thread and skips stale resp channel overwrite',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(TextButton, 'Reply').first);
+        await tester.pumpAndSettle();
+
+        // Trigger a reload while Thread #1 is already open (so _chatThreadMessages
+        // is already populated with #1) and park the channel read.
+        final parkedRead = Completer<Map<String, dynamic>>();
+        client.parkChatReadCompleter = parkedRead;
+        await tester.tap(find.widgetWithText(ActionChip, '+ack').first);
+        await tester.pump();
+
+        // While chatReadMessages is in flight, push a message update (id=1 <= maxId)
+        // and a channel update for 'general'.
+        client.emitChatMessageUpdated({
+          'id': 1,
+          'channel_id': 'general',
+          'author_id': 'session:flutter-spike',
+          'author_handle': 'backend',
+          'author_kind': 'agent',
+          'author_session_id': 'flutter-spike',
+          'body': 'Pushed edit during read',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 1,
+          'created_at_ms': 1000,
+        });
+        client.emitChatChannelUpdated({
+          'id': 'general',
+          'name': 'general',
+          'kind': 'public',
+          'topic': 'Updated live topic',
+          'member_ids': ['human', 'session:flutter-spike'],
+          'last_message_id': 1,
+          'last_activity_ms': 2000,
+          'unread_count': 0,
+          'unread_mention_count': 0,
+          'archived': false,
+        });
+        await tester.pump();
+
+        parkedRead.complete({
+          'channel': {
+            'id': 'general',
+            'name': 'general',
+            'kind': 'public',
+            'topic': 'Stale topic',
+            'member_ids': ['human', 'session:flutter-spike'],
+            'last_message_id': 1,
+            'last_activity_ms': 900,
+            'unread_count': 0,
+            'unread_mention_count': 0,
+            'archived': false,
+          },
+          'messages': [
+            {
+              'id': 1,
+              'channel_id': 'general',
+              'author_id': 'session:flutter-spike',
+              'author_handle': 'backend',
+              'author_kind': 'agent',
+              'author_session_id': 'flutter-spike',
+              'body': 'Stale snapshot body',
+              'signals': <Map<String, dynamic>>[],
+              'mentions': <Map<String, dynamic>>[],
+              'reply_count': 1,
+              'created_at_ms': 1000,
+            },
+          ],
+          'last_read_id': 1,
+          'has_more': false,
+        });
+        await tester.pumpAndSettle();
+
+        // Both main timeline and thread pane show the fresher pushed update, and header shows live topic.
+        expect(find.text('Pushed edit during read'), findsNWidgets(2));
+        expect(find.text('Stale snapshot body'), findsNothing);
+        expect(find.text('Updated live topic'), findsOneWidget);
+        expect(find.text('Stale topic'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      '_chatLoading clears across same-server reconnect and seed error',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        client.chatMessagesByChannel['general'] = [];
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        final parkedRead = Completer<Map<String, dynamic>>();
+        client.parkChatReadCompleter = parkedRead;
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pump();
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+        // Drop socket and fail chat seed on reconnect while old read is still in flight.
+        client.throwOnChatListChannels = true;
+        await client.emitSocketClosed();
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+
+        parkedRead.complete({
+          'channel': client.chatChannels[0],
+          'messages': const <Map<String, dynamic>>[],
+          'last_read_id': 0,
+          'has_more': false,
+        });
+        await tester.pumpAndSettle();
+
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(find.textContaining('Failed to load chat:'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      '_createSession rolls back _subscriptionIds and _pendingEvents on TriageAuthException',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+        final homeState = tester.state<State<TriageHome>>(
+          find.byType(TriageHome),
+        );
+
+        Future<void> triggerNewSession() async {
+          await tester.tap(find.byTooltip('New session').first);
+          await tester.pump();
+          final menuItems = find.byType(CheckedPopupMenuItem<NewSessionShell>);
+          if (menuItems.evaluate().isNotEmpty) {
+            await tester.tap(menuItems.first);
+            await tester.pump();
+          }
+        }
+
+        // Positive control: pre-attach events queued in _pendingEvents drain into
+        // the terminal buffer once syncTerminalSession finishes and the pane fits.
+        final pendingControlAttach = Completer<Map<String, dynamic>>();
+        client.attachCompleters['scratch-1'] = pendingControlAttach;
+        await triggerNewSession();
+        expect(client.startSessionCalls, contains('scratch-1'));
+        client.emitOutput(
+          'scratch-1',
+          'positive-pre-attach-output\r\n',
+          outputSeq: 1,
+        );
+        await tester.pump();
+        expect(debugPendingEventCount(homeState, 'scratch-1'), 1);
+
+        client.attachCompleters.remove('scratch-1');
+        pendingControlAttach.complete(
+          await client.syncTerminalSession(
+            sessionId: 'scratch-1',
+            clientId: 'test-client',
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(debugHasSessionSubscription(homeState, 'scratch-1'), isTrue);
+        tester.widget<TerminalPane>(find.byType(TerminalPane)).onViewFit!(
+          80,
+          24,
+        );
+        await tester.pumpAndSettle();
+        expect(debugPendingEventCount(homeState, 'scratch-1'), 0);
+        final controlPane = tester.widget<TerminalPane>(
+          find.byType(TerminalPane),
+        );
+        final controlBufferText = readTerminalBufferLines(
+          controlPane.terminal,
+        ).join('\n');
+        expect(controlBufferText, contains('positive-pre-attach-output'));
+
+        // Auth failure on scratch-2 must roll back both _subscriptionIds and
+        // _pendingEvents immediately on catch (before pairing reconnects).
+        final authAttach = Completer<Map<String, dynamic>>();
+        client.attachCompleters['scratch-2'] = authAttach;
+        await triggerNewSession();
+        expect(client.startSessionCalls, contains('scratch-2'));
+
+        // Buffer an event for scratch-2 before syncTerminalSession fails with TriageAuthException.
+        client.emitOutput(
+          'scratch-2',
+          'leaked-pre-auth-output\r\n',
+          outputSeq: 1,
+        );
+        await tester.pump();
+        expect(debugPendingEventCount(homeState, 'scratch-2'), 1);
+
+        authAttach.completeError(TriageAuthException('unauthorized'));
+        await tester.pumpAndSettle();
+        expect(find.text('Pair Remote Device'), findsOneWidget);
+        expect(debugHasSessionSubscription(homeState, 'scratch-2'), isFalse);
+        expect(debugPendingEventCount(homeState, 'scratch-2'), 0);
+
+        // After re-pairing, selecting scratch-2 and fitting the pane must load it
+        // cleanly without replaying the rolled-back _pendingEvents entry.
+        client.attachCompleters.remove('scratch-2');
+        client.snapshotVisibleRows.remove('scratch-2');
+        client.initialSessions = ['scratch-2', 'flutter-spike'];
+        await tester.enterText(find.byType(TextField).first, 'WXYZ9876');
+        await tester.tap(find.text('Pair Device'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('triage / scratch-2').first);
+        await tester.pumpAndSettle();
+        tester.widget<TerminalPane>(find.byType(TerminalPane)).onViewFit!(
+          80,
+          24,
+        );
+        await tester.pumpAndSettle();
+
+        final pane = tester.widget<TerminalPane>(find.byType(TerminalPane));
+        final bufferText = readTerminalBufferLines(pane.terminal).join('\n');
+        expect(bufferText, contains('line 1 from scratch-2'));
+        expect(find.textContaining('leaked-pre-auth-output'), findsNothing);
+        expect(bufferText, isNot(contains('leaked-pre-auth-output')));
+      },
+    );
+
+    testWidgets(
+      'onCreateChannel and onOpenDm surface error SnackBar when daemon returns empty channel id',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient()
+          ..returnEmptyChannelOnCreate = true
+          ..returnEmptyChannelOnOpenDm = true;
+
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byTooltip('New channel').first);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Channel name'),
+          'badchan',
+        );
+        await tester.tap(find.text('Create'));
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining(
+            'Create channel failed: Bad state: Daemon returned an empty channel id',
+          ),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byTooltip('New DM').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('@backend').last);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining(
+            'Open DM failed: Bad state: Daemon returned an empty channel id',
+          ),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'active open channel clears unread and mention badges after live push and chatMarkRead',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+
+        client.emitChatMessagePosted({
+          'id': 25,
+          'channel_id': 'general',
+          'author_id': 'session:flutter-spike',
+          'author_handle': 'backend',
+          'author_kind': 'agent',
+          'author_session_id': 'flutter-spike',
+          'body': 'Mentioning @human on open channel',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': [
+            {'token': '@human', 'actor_id': 'human'},
+          ],
+          'reply_count': 0,
+          'created_at_ms': 1300,
+        });
+        client.emitChatChannelUpdated({
+          'id': 'general',
+          'name': 'general',
+          'kind': 'public',
+          'topic': 'All agents',
+          'member_ids': ['human', 'session:flutter-spike'],
+          'last_message_id': 25,
+          'last_activity_ms': 1300,
+          'unread_count': 9,
+          'unread_mention_count': 9,
+          'archived': false,
+        });
+        await tester.pumpAndSettle();
+
+        expect(find.text('Mentioning @human on open channel'), findsOneWidget);
+        expect(client.chatMarkReadCalls, contains('general'));
+        expect(client.chatMarkReadLastIds, contains(25));
+        expect(find.text('@9'), findsNothing);
+        expect(find.text('9'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'chatMembers refreshes while ChatWorkspace stays open on session and author updates',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.text('@reviewer'), findsNothing);
+
+        client.chatMembers.add({
+          'actor_id': 'session:review-1',
+          'kind': 'agent',
+          'handle': 'reviewer',
+          'presence': 'active',
+          'session_id': 'review-1',
+          'agent_kind': 'codex',
+          'role': 'Reviewer',
+          'joined_channels': ['general'],
+        });
+        client.emitSessionStarted('review-1', branch: 'feat/review');
+        await tester.pumpAndSettle();
+        expect(find.text('@reviewer'), findsOneWidget);
+
+        client.chatMembers.add({
+          'actor_id': 'session:ops-1',
+          'kind': 'agent',
+          'handle': 'ops',
+          'presence': 'idle',
+          'session_id': 'ops-1',
+          'agent_kind': 'codex',
+          'role': 'Ops',
+          'joined_channels': ['backend'],
+        });
+        client.emitChatMessagePosted({
+          'id': 30,
+          'channel_id': 'backend',
+          'author_id': 'session:ops-1',
+          'author_handle': 'ops',
+          'author_kind': 'agent',
+          'author_session_id': 'ops-1',
+          'body': 'Background channel post from new member',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 0,
+          'created_at_ms': 1400,
+        });
+        await tester.pumpAndSettle();
+        expect(find.text('@ops'), findsOneWidget);
+
+        final revIdx = client.chatMembers.indexWhere(
+          (m) => m['actor_id'] == 'session:review-1',
+        );
+        client.chatMembers[revIdx] = {
+          ...client.chatMembers[revIdx],
+          'presence': 'offline',
+        };
+        client.emitSessionTerminated('review-1');
+        await tester.pumpAndSettle();
+        expect(find.text('offline'), findsWidgets);
+      },
+    );
+
+    testWidgets(
+      'onApplySignal toggles existing human claim off and preserves unread badges while search is active',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+
+        // First tap adds claim; second tap toggles claim off with remove=true.
+        await tester.tap(find.widgetWithText(ActionChip, '+claim').first);
+        await tester.pumpAndSettle();
+        expect(client.chatSignalCalls.length, 1);
+        expect(client.chatSignalCalls.last.remove, isFalse);
+        expect(client.chatSignalCalls.last.exclusiveClaim, isTrue);
+
+        await tester.tap(find.widgetWithText(ActionChip, '+claim').first);
+        await tester.pumpAndSettle();
+        expect(client.chatSignalCalls.length, 2);
+        expect(client.chatSignalCalls.last.remove, isTrue);
+        expect(client.chatSignalCalls.last.exclusiveClaim, isFalse);
+
+        // Activate search overlay; live post in selected channel must not mark read until Clear.
+        await tester.tap(find.byTooltip('Search chat'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Search all channels & threads...'),
+          'Initial',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Search'));
+        await tester.pumpAndSettle();
+
+        // Toggle signal while viewing search hits updates the search card directly.
+        await tester.tap(find.widgetWithText(ActionChip, '+claim').first);
+        await tester.pumpAndSettle();
+        expect(client.chatSignalCalls.length, 3);
+        expect(find.text('claim @human'), findsOneWidget);
+
+        final markReadBefore = client.chatMarkReadCalls.length;
+        final liveMsg = <String, dynamic>{
+          'id': 99,
+          'channel_id': 'general',
+          'author_id': 'session:flutter-spike',
+          'author_handle': 'backend',
+          'author_kind': 'agent',
+          'author_session_id': 'flutter-spike',
+          'body': 'Live post hidden under search results',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 0,
+          'created_at_ms': 1500,
+        };
+        client.chatMessagesByChannel['general']!.add(liveMsg);
+        client.emitChatMessagePosted(liveMsg);
+        await tester.pumpAndSettle();
+        expect(client.chatMarkReadCalls.length, markReadBefore);
+
+        await tester.tap(find.widgetWithText(TextButton, 'Clear'));
+        await tester.pumpAndSettle();
+        expect(client.chatReadCalls.last.markRead, isTrue);
+        expect(
+          find.text('Live post hidden under search results'),
+          findsOneWidget,
+        );
       },
     );
   });

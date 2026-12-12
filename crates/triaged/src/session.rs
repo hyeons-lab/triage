@@ -30,6 +30,13 @@ use tattoy_wezterm_term::{
     Intensity, StableRowIndex, Terminal, TerminalConfiguration, TerminalSize, Underline,
 };
 use triage_core::agent::{AgentAttachment, AgentKind};
+use triage_core::chat::{
+    ChatChannel, ChatCreateChannelRequest, ChatJoinLeaveChannelRequest, ChatListChannelsRequest,
+    ChatMarkReadRequest, ChatMemberProfile, ChatMessage, ChatOpenDmRequest,
+    ChatReadMessagesRequest, ChatReadMessagesResponse, ChatRegisterProfileRequest,
+    ChatSearchRequest, ChatSendMessageRequest, ChatSendMessageResponse, ChatSignalRequest,
+    ChatSignalResponse, ChatWaitRequest, ChatWaitResponse,
+};
 use triage_core::judge::{JudgeDecision, JudgeSource, JudgeVerdict};
 use triage_core::session::{
     AttachSessionRequest, AttachSessionResponse, ClientId, CompletedSession,
@@ -213,6 +220,9 @@ pub struct SessionActor {
     /// Shared lifecycle guards (unsubmitted human draft timestamp and pending
     /// approval flag) checked on wake and automated input paths.
     lifecycle: Arc<ActorLifecycleShared>,
+    /// Shared exit state updated when the actor observes child/PTY termination,
+    /// allowing read-only status snapshots to avoid blocking on `ActorCommand::Context`.
+    exited: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Default)]
@@ -303,6 +313,14 @@ impl SessionManagerConfig {
     fn manifest_path(&self) -> PathBuf {
         self.log_dir.join("sessions.json")
     }
+}
+
+fn sanitize_pty_wake_prompt(raw: &[u8]) -> Vec<u8> {
+    String::from_utf8_lossy(raw)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .into_bytes()
 }
 
 /// Crockford Base32 alphabet (RFC 4648 variant): excludes I, L, O, U to reduce typos.
@@ -487,6 +505,8 @@ pub struct SessionManager {
     parked_input: Mutex<HashMap<SessionId, Vec<ParkedInput>>>,
     /// Daemon-monotonic message id counter (starts at 1; 0 is never valid).
     next_message_id: AtomicU64,
+    /// Persistent Slack-like channel/DM/thread/signal hub.
+    chat: crate::chat::ChatHub,
     sessions: Mutex<HashMap<SessionId, ManagedSession>>,
     pins: Mutex<SessionPins>,
     custom_labels: Mutex<HashMap<String, String>>,
@@ -900,6 +920,22 @@ impl PersistedSessionLaunch {
 
 impl SessionManager {
     pub fn new(config: SessionManagerConfig) -> Self {
+        Self::new_with_chat_mode(config, false)
+    }
+
+    /// Construct a `SessionManager` for a handover successor before commit,
+    /// deferring chat disk writes and corrupt-metadata renames until
+    /// `reload_chat_from_disk` runs after `complete_handover_adoption`.
+    pub fn new_for_handover() -> Self {
+        Self::new_with_chat_mode(SessionManagerConfig::new(default_log_dir()), true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_handover_with_config(config: SessionManagerConfig) -> Self {
+        Self::new_with_chat_mode(config, true)
+    }
+
+    fn new_with_chat_mode(config: SessionManagerConfig, defer_chat_open: bool) -> Self {
         let (sessions, pins, custom_labels) = restore_sessions(&config).unwrap_or_else(|error| {
             tracing::warn!(error = ?error, "failed to restore persisted sessions");
             (HashMap::new(), SessionPins::default(), HashMap::new())
@@ -925,6 +961,12 @@ impl SessionManager {
         let (require_pairing, tailscale_pair_users) = (true, Vec::new());
         let (exit_notify_tx, exit_notify_rx) = mpsc::channel();
         let compression_worker = Arc::new(crate::storage::CompressionWorker::start());
+        let chat = if defer_chat_open {
+            crate::chat::ChatHub::open_read_only(&config.log_dir)
+        } else {
+            crate::chat::ChatHub::open(&config.log_dir)
+        };
+        let next_session = next_session.max(chat.max_persisted_session_number().saturating_add(1));
         Self {
             config,
             worker_registry: Mutex::new(worker_registry),
@@ -934,6 +976,7 @@ impl SessionManager {
             inbox_signal: Condvar::new(),
             parked_input: Mutex::new(HashMap::new()),
             next_message_id: AtomicU64::new(1),
+            chat,
             sessions: Mutex::new(sessions),
             pins: Mutex::new(pins),
             custom_labels: Mutex::new(custom_labels),
@@ -1805,6 +1848,10 @@ impl SessionManager {
     }
 
     fn try_wake_session_for_inbox(&self, session_id: &SessionId) -> bool {
+        self.try_wake_session_with_prompt(session_id, WAKE_INBOX_PROMPT_TEXT)
+    }
+
+    fn try_wake_session_with_prompt(&self, session_id: &SessionId, prompt: &[u8]) -> bool {
         let tx = {
             let Ok(sessions) = self.sessions() else {
                 return false;
@@ -1814,9 +1861,16 @@ impl SessionManager {
             };
             actor.tx.clone()
         };
+        let sanitized = sanitize_pty_wake_prompt(prompt);
+        if sanitized.is_empty() {
+            return false;
+        }
         let (resp_tx, resp_rx) = mpsc::channel();
         if tx
-            .send(ActorCommand::WakeForInbox { response: resp_tx })
+            .send(ActorCommand::WakeForInbox {
+                prompt: sanitized,
+                response: resp_tx,
+            })
             .is_err()
         {
             return false;
@@ -1825,10 +1879,284 @@ impl SessionManager {
             return false;
         };
         thread::sleep(WAKE_SUBMIT_DELAY);
-        let _ = tx.send(ActorCommand::WriteInput {
+        tx.send(ActorCommand::WriteInput {
             bytes: b"\r".to_vec(),
-        });
-        true
+        })
+        .is_ok()
+    }
+
+    /// Expose chat state reload after handover adoption completes.
+    pub fn reload_chat_from_disk(&self) -> Result<()> {
+        self.chat.reload_from_disk()?;
+        let min_next = self.chat.max_persisted_session_number().saturating_add(1);
+        self.next_session.fetch_max(min_next, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Freeze `ChatHub` writes and wake active chat waiters before handover commit.
+    pub fn freeze_chat_for_handover(&self) {
+        self.chat.freeze_for_handover();
+    }
+
+    /// Restore `ChatHub` writability if handover fails prior to commit.
+    pub fn unfreeze_chat_handover(&self) {
+        self.chat.unfreeze_handover();
+    }
+
+    fn build_session_chat_info(
+        &self,
+        sid: &SessionId,
+        managed: &ManagedSession,
+        custom_label: Option<String>,
+        context: Option<&SessionContext>,
+        now_ms: u64,
+    ) -> crate::chat::SessionChatInfo {
+        const CHAT_RECENT_ACTIVITY_THRESHOLD_MS: u64 = 5_000;
+        let (exited, agent_kind, active_recently, cwd_fallback) = match managed {
+            ManagedSession::Live {
+                actor,
+                agent,
+                last_known_cwd,
+                launch,
+                ..
+            } => {
+                let last_ms = actor.last_activity_ms.load(Ordering::Relaxed);
+                let active = last_ms > 0
+                    && now_ms.saturating_sub(last_ms) < CHAT_RECENT_ACTIVITY_THRESHOLD_MS;
+                (
+                    actor.exited.load(Ordering::Acquire),
+                    agent.as_ref().map(|a| a.kind),
+                    active,
+                    last_known_cwd.as_deref().or(launch.cwd.as_deref()),
+                )
+            }
+            ManagedSession::Historical { session, .. }
+            | ManagedSession::Restoring { session, .. } => (
+                true,
+                session.persisted.agent.as_ref().map(|a| a.kind),
+                false,
+                session
+                    .current_working_directory
+                    .as_deref()
+                    .or(session.persisted.last_known_cwd.as_deref())
+                    .or(session.persisted.cwd.as_deref()),
+            ),
+        };
+        let repo_root_path = context
+            .and_then(|c| c.repository_root.as_deref())
+            .or(cwd_fallback);
+        let repo_name = repo_root_path
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        let repo_root = context
+            .and_then(|c| c.repository_root.as_deref())
+            .map(|p| p.to_string_lossy().into_owned());
+        let worktree_leaf = context
+            .and_then(|c| c.worktree_root.as_deref())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        crate::chat::SessionChatInfo {
+            session_id: sid.clone(),
+            custom_label,
+            agent_kind,
+            repo_name,
+            repo_root,
+            worktree_leaf,
+            exited,
+            active_recently,
+        }
+    }
+
+    fn collect_single_chat_session_info(
+        &self,
+        sid: &SessionId,
+    ) -> Result<Option<crate::chat::SessionChatInfo>> {
+        enum Source {
+            Live(Sender<ActorCommand>),
+            Ready(Option<SessionContext>),
+        }
+        let source = {
+            let sessions = self.sessions()?;
+            match sessions.get(sid) {
+                Some(ManagedSession::Live { actor, .. }) => Source::Live(actor.tx.clone()),
+                Some(
+                    ManagedSession::Historical { session, .. }
+                    | ManagedSession::Restoring { session, .. },
+                ) => Source::Ready(session.context.clone()),
+                None => return Ok(None),
+            }
+        };
+        let context = match source {
+            Source::Ready(ctx) => ctx,
+            Source::Live(tx) => {
+                let (resp_tx, resp_rx) = mpsc::channel();
+                if tx.send(ActorCommand::Context { response: resp_tx }).is_ok() {
+                    resp_rx
+                        .recv_timeout(SESSION_CONTEXT_REQUEST_TIMEOUT)
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                } else {
+                    None
+                }
+            }
+        };
+        let label = self.custom_labels()?.get(sid.as_str()).cloned();
+        let sessions = self.sessions()?;
+        let now = now_unix_millis();
+        Ok(sessions.get(sid).map(|managed| {
+            self.build_session_chat_info(sid, managed, label, context.as_ref(), now)
+        }))
+    }
+
+    fn prepare_chat_actor(
+        &self,
+        actor: &triage_core::chat::ChatActorSpec,
+    ) -> Result<Option<crate::chat::SessionChatInfo>> {
+        if let Some(sid) = &actor.session_id {
+            self.require_known_session(sid)?;
+            let info = self.collect_single_chat_session_info(sid)?;
+            self.require_known_session(sid)?;
+            Ok(info)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn prepare_chat_actor_with_infos(
+        &self,
+        actor: &triage_core::chat::ChatActorSpec,
+    ) -> Result<HashMap<SessionId, crate::chat::SessionChatInfo>> {
+        if let Some(sid) = &actor.session_id {
+            self.require_known_session(sid)?;
+        }
+        let infos = self.collect_chat_session_infos()?;
+        if let Some(sid) = &actor.session_id {
+            self.require_known_session(sid)?;
+        }
+        Ok(infos)
+    }
+
+    fn collect_chat_session_infos(
+        &self,
+    ) -> Result<HashMap<SessionId, crate::chat::SessionChatInfo>> {
+        let contexts: HashMap<SessionId, SessionContext> = self
+            .list_session_contexts()?
+            .into_iter()
+            .filter_map(|row| row.context.map(|c| (row.session_id, c)))
+            .collect();
+        let labels = self.custom_labels()?.clone();
+        let sessions = self.sessions()?;
+        let now = now_unix_millis();
+        let mut out = HashMap::with_capacity(sessions.len());
+        for (sid, managed) in sessions.iter() {
+            out.insert(
+                sid.clone(),
+                self.build_session_chat_info(
+                    sid,
+                    managed,
+                    labels.get(sid.as_str()).cloned(),
+                    contexts.get(sid),
+                    now,
+                ),
+            );
+        }
+        Ok(out)
+    }
+
+    fn dispatch_chat_effects(&self, dispatch: crate::chat::ChatDispatch) -> Vec<SessionId> {
+        for message in dispatch.posted_messages {
+            self.broadcast_global(ServerMessage::ChatMessagePosted { message });
+        }
+        for message in dispatch.updated_messages {
+            self.broadcast_global(ServerMessage::ChatMessageUpdated { message });
+        }
+        for channel in dispatch.updated_channels {
+            self.broadcast_global(ServerMessage::ChatChannelUpdated { channel });
+        }
+
+        if dispatch.wake_targets.is_empty() {
+            return Vec::new();
+        }
+
+        let actors: HashMap<SessionId, Sender<ActorCommand>> = match self.sessions() {
+            Ok(sessions) => dispatch
+                .wake_targets
+                .iter()
+                .filter_map(|(sid, _)| match sessions.get(sid) {
+                    Some(ManagedSession::Live { actor, .. }) => {
+                        Some((sid.clone(), actor.tx.clone()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            Err(error) => {
+                tracing::warn!(?error, "failed locking sessions for chat wake dispatch");
+                HashMap::new()
+            }
+        };
+
+        let wake_tokens = dispatch.wake_tokens;
+        let mut pending = Vec::new();
+        for (sid, prompt) in dispatch.wake_targets {
+            let token = wake_tokens.get(&sid).copied();
+            let release = |sid: &SessionId, token: Option<u64>| {
+                if let Some(token) = token {
+                    self.chat.release_wake_nudge(sid, token);
+                }
+            };
+            let sanitized = sanitize_pty_wake_prompt(prompt.as_bytes());
+            let Some(tx) = actors.get(&sid).cloned() else {
+                release(&sid, token);
+                continue;
+            };
+            if sanitized.is_empty() {
+                release(&sid, token);
+                continue;
+            }
+            let (resp_tx, resp_rx) = mpsc::channel();
+            if tx
+                .send(ActorCommand::WakeForInbox {
+                    prompt: sanitized,
+                    response: resp_tx,
+                })
+                .is_err()
+            {
+                release(&sid, token);
+                continue;
+            }
+            pending.push((sid, tx, resp_rx, token));
+        }
+
+        let deadline = Instant::now() + WAKE_ACTOR_TIMEOUT;
+        let mut ready = Vec::new();
+        for (sid, tx, resp_rx, token) in pending {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Ok(true) = resp_rx.recv_timeout(remaining) {
+                ready.push((sid, tx, token));
+            } else if let Some(token) = token {
+                self.chat.release_wake_nudge(&sid, token);
+            }
+        }
+
+        let mut woke_sessions = Vec::new();
+        if !ready.is_empty() {
+            thread::sleep(WAKE_SUBMIT_DELAY);
+            for (sid, tx, token) in ready {
+                if tx
+                    .send(ActorCommand::WriteInput {
+                        bytes: b"\r".to_vec(),
+                    })
+                    .is_ok()
+                {
+                    self.chat.record_wake_nudge(&sid);
+                    woke_sessions.push(sid);
+                } else if let Some(token) = token {
+                    self.chat.release_wake_nudge(&sid, token);
+                }
+            }
+        }
+        woke_sessions
     }
 
     /// Drops a session's custom label in memory on shutdown/removal (the
@@ -3994,6 +4322,8 @@ impl SessionManager {
         // Owned before the `move` spawn: `h_sess` is borrowed from the adoption
         // batch and is read again after the actor starts.
         let inherited_agent = h_sess.agent.clone();
+        let exited = Arc::new(AtomicBool::new(false));
+        let actor_exited = Arc::clone(&exited);
         let worker = thread::Builder::new()
             .name("session-actor-worker".into())
             .spawn(move || {
@@ -4008,6 +4338,7 @@ impl SessionManager {
                     output,
                     size,
                     exited: false,
+                    exited_flag: actor_exited,
                     output_closed: false,
                     exit_broadcasted: false,
                     current_working_directory: initial_working_directory,
@@ -4056,6 +4387,7 @@ impl SessionManager {
             last_activity_ms,
             last_input_ms,
             lifecycle,
+            exited,
         };
 
         sessions.insert(
@@ -5259,6 +5591,9 @@ impl SessionApi for SessionManager {
         );
         self.require_known_session(&request.from)?;
         self.require_known_session(&request.to)?;
+        let from_session = request.from.clone();
+        let to_session = request.to.clone();
+        let mirror_body = request.body.clone();
         let (id, has_active_waiters, cooldown_active) = {
             let mut inboxes = self.inboxes()?;
             let inbox = inboxes.entry(request.to.clone()).or_default();
@@ -5299,6 +5634,39 @@ impl SessionApi for SessionManager {
         } else {
             false
         };
+
+        match self.collect_chat_session_infos() {
+            Ok(infos) => {
+                match self.chat.mirror_legacy_dm(
+                    &from_session,
+                    &to_session,
+                    &mirror_body,
+                    infos.get(&from_session),
+                    infos.get(&to_session),
+                    &infos,
+                ) {
+                    Ok(dispatch) => {
+                        let _ = self.dispatch_chat_effects(dispatch);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            ?error,
+                            from = %from_session,
+                            to = %to_session,
+                            "failed mirroring legacy session DM to chat channel"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    from = %from_session,
+                    to = %to_session,
+                    "failed collecting session info for legacy DM chat mirror"
+                );
+            }
+        }
 
         Ok(SendSessionMessageResponse {
             message_id: id,
@@ -6220,6 +6588,111 @@ impl SessionApi for SessionManager {
                 clamped_count,
             ),
         }
+    }
+
+    fn chat_register_profile(
+        &self,
+        request: ChatRegisterProfileRequest,
+    ) -> Result<ChatMemberProfile> {
+        let info = self.prepare_chat_actor(&request.actor)?;
+        let (profile, dispatch) = self.chat.register_profile(request, info.as_ref())?;
+        let _ = self.dispatch_chat_effects(dispatch);
+        Ok(profile)
+    }
+
+    fn chat_list_members(&self) -> Result<Vec<ChatMemberProfile>> {
+        let infos = self.collect_chat_session_infos()?;
+        self.chat.list_members(&infos)
+    }
+
+    fn chat_list_channels(&self, request: ChatListChannelsRequest) -> Result<Vec<ChatChannel>> {
+        let info = self.prepare_chat_actor(&request.viewer)?;
+        self.chat.list_channels(request, info.as_ref())
+    }
+
+    fn chat_create_channel(&self, request: ChatCreateChannelRequest) -> Result<ChatChannel> {
+        let infos = self.prepare_chat_actor_with_infos(&request.creator)?;
+        let info = request
+            .creator
+            .session_id
+            .as_ref()
+            .and_then(|sid| infos.get(sid));
+        let (channel, dispatch) = self.chat.create_channel(request, info, &infos)?;
+        let _ = self.dispatch_chat_effects(dispatch);
+        Ok(channel)
+    }
+
+    fn chat_open_dm(&self, request: ChatOpenDmRequest) -> Result<ChatChannel> {
+        let infos = self.prepare_chat_actor_with_infos(&request.requester)?;
+        let info = request
+            .requester
+            .session_id
+            .as_ref()
+            .and_then(|sid| infos.get(sid));
+        let (channel, dispatch) = self.chat.open_dm(request, info, &infos)?;
+        let _ = self.dispatch_chat_effects(dispatch);
+        Ok(channel)
+    }
+
+    fn chat_join_leave_channel(&self, request: ChatJoinLeaveChannelRequest) -> Result<ChatChannel> {
+        let info = self.prepare_chat_actor(&request.actor)?;
+        let (channel, dispatch) = self.chat.join_leave_channel(request, info.as_ref())?;
+        let _ = self.dispatch_chat_effects(dispatch);
+        Ok(channel)
+    }
+
+    fn chat_send_message(
+        &self,
+        request: ChatSendMessageRequest,
+    ) -> Result<ChatSendMessageResponse> {
+        let infos = self.prepare_chat_actor_with_infos(&request.sender)?;
+        let info = request
+            .sender
+            .session_id
+            .as_ref()
+            .and_then(|sid| infos.get(sid));
+        let (message, dispatch) = self.chat.send_message(request, info, &infos)?;
+        let woke_session_ids = self.dispatch_chat_effects(dispatch);
+        Ok(ChatSendMessageResponse {
+            message,
+            woke_session_ids,
+        })
+    }
+
+    fn chat_read_messages(
+        &self,
+        request: ChatReadMessagesRequest,
+    ) -> Result<ChatReadMessagesResponse> {
+        let info = self.prepare_chat_actor(&request.viewer)?;
+        let (response, dispatch) = self.chat.read_messages(request, info.as_ref())?;
+        let _ = self.dispatch_chat_effects(dispatch);
+        Ok(response)
+    }
+
+    fn chat_wait(&self, request: ChatWaitRequest) -> Result<ChatWaitResponse> {
+        let info = self.prepare_chat_actor(&request.actor)?;
+        let (response, dispatch) = self.chat.wait_for_messages(request, info.as_ref())?;
+        let _ = self.dispatch_chat_effects(dispatch);
+        Ok(response)
+    }
+
+    fn chat_signal(&self, request: ChatSignalRequest) -> Result<ChatSignalResponse> {
+        let info = self.prepare_chat_actor(&request.actor)?;
+        let (resp, dispatch) = self.chat.apply_signal(request, info.as_ref())?;
+        let _ = self.dispatch_chat_effects(dispatch);
+        Ok(resp)
+    }
+
+    fn chat_mark_read(&self, request: ChatMarkReadRequest) -> Result<ChatChannel> {
+        let info = self.prepare_chat_actor(&request.viewer)?;
+        let (channel, dispatch) = self.chat.mark_read(request, info.as_ref())?;
+        let _ = self.dispatch_chat_effects(dispatch);
+        Ok(channel)
+    }
+
+    fn chat_search(&self, request: ChatSearchRequest) -> Result<Vec<ChatMessage>> {
+        let _info = self.prepare_chat_actor(&request.viewer)?;
+        self.chat.search(request)
     }
 }
 
@@ -7505,43 +7978,57 @@ fn adopted_session_cwd(
 }
 
 fn replace_manifest(temp_path: &Path, manifest_path: &Path) -> Result<()> {
+    replace_file(temp_path, manifest_path, "session manifest")
+}
+
+pub(crate) fn replace_file(temp_path: &Path, target_path: &Path, label: &str) -> Result<()> {
     #[cfg(windows)]
     {
-        return replace_manifest_with_backup(temp_path, manifest_path);
+        return replace_manifest_with_backup(temp_path, target_path, label);
     }
 
     #[cfg(not(windows))]
-    fs::rename(temp_path, manifest_path).with_context(|| {
+    fs::rename(temp_path, target_path).with_context(|| {
         format!(
-            "moving session manifest {} to {}",
+            "moving {label} {} to {}",
             temp_path.display(),
-            manifest_path.display()
+            target_path.display()
         )
     })
 }
 
 #[cfg(any(windows, test))]
-fn replace_manifest_with_backup(temp_path: &Path, manifest_path: &Path) -> Result<()> {
-    if !manifest_path.exists() {
-        return fs::rename(temp_path, manifest_path).with_context(|| {
-            format!(
-                "moving session manifest {} to {}",
+fn replace_manifest_with_backup(temp_path: &Path, manifest_path: &Path, label: &str) -> Result<()> {
+    match fs::symlink_metadata(manifest_path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return fs::rename(temp_path, manifest_path).with_context(|| {
+                format!(
+                    "moving {label} {} to {}",
+                    temp_path.display(),
+                    manifest_path.display()
+                )
+            });
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            bail!(
+                "moving {label} {} to {}: target is a directory",
                 temp_path.display(),
                 manifest_path.display()
-            )
-        });
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspecting {label} target {}", manifest_path.display()));
+        }
     }
 
     let backup_path = manifest_path.with_extension("json.bak");
-    remove_path_if_exists(&backup_path).with_context(|| {
-        format!(
-            "removing stale session manifest backup {}",
-            backup_path.display()
-        )
-    })?;
+    remove_path_if_exists(&backup_path)
+        .with_context(|| format!("removing stale {label} backup {}", backup_path.display()))?;
     fs::rename(manifest_path, &backup_path).with_context(|| {
         format!(
-            "backing up session manifest {} to {}",
+            "backing up {label} {} to {}",
             manifest_path.display(),
             backup_path.display()
         )
@@ -7549,21 +8036,22 @@ fn replace_manifest_with_backup(temp_path: &Path, manifest_path: &Path) -> Resul
 
     match fs::rename(temp_path, manifest_path) {
         Ok(()) => {
-            remove_path_if_exists(&backup_path).with_context(|| {
-                format!("removing session manifest backup {}", backup_path.display())
-            })?;
+            remove_path_if_exists(&backup_path)
+                .with_context(|| format!("removing {label} backup {}", backup_path.display()))?;
             Ok(())
         }
         Err(error) => {
             if let Err(restore_error) = fs::rename(&backup_path, manifest_path) {
                 tracing::error!(
                     error = ?restore_error,
-                    "failed to restore previous session manifest after replacement failure"
+                    label = %label,
+                    "failed to restore previous {} after replacement failure",
+                    label
                 );
             }
             Err(error).with_context(|| {
                 format!(
-                    "moving session manifest {} to {}",
+                    "moving {label} {} to {}",
                     temp_path.display(),
                     manifest_path.display()
                 )
@@ -7885,6 +8373,8 @@ impl SessionActor {
         let actor_lifecycle = Arc::clone(&lifecycle);
         let child_exited = Arc::new(AtomicBool::new(false));
         let actor_child_exited = Arc::clone(&child_exited);
+        let exited = Arc::new(AtomicBool::new(false));
+        let actor_exited = Arc::clone(&exited);
         let reader = thread::Builder::new()
             .name("session-actor-reader".into())
             .spawn(move || read_pty_output(reader, output_tx))
@@ -7903,6 +8393,7 @@ impl SessionActor {
                     output,
                     size,
                     exited: false,
+                    exited_flag: actor_exited,
                     output_closed: false,
                     exit_broadcasted: false,
                     current_working_directory: initial_working_directory,
@@ -7941,6 +8432,7 @@ impl SessionActor {
             last_activity_ms,
             last_input_ms,
             lifecycle,
+            exited,
         })
     }
 
@@ -8081,6 +8573,7 @@ struct ActorState {
     output: OutputState,
     size: SessionSize,
     exited: bool,
+    exited_flag: Arc<AtomicBool>,
     output_closed: bool,
     exit_broadcasted: bool,
     current_working_directory: Option<PathBuf>,
@@ -8259,6 +8752,7 @@ enum ActorCommand {
         bytes: Vec<u8>,
     },
     WakeForInbox {
+        prompt: Vec<u8>,
         response: Sender<bool>,
     },
     WaitProbe {
@@ -8903,8 +9397,8 @@ impl ActorState {
                 self.write_input(bytes, true);
                 false
             }
-            ActorCommand::WakeForInbox { response } => {
-                let _ = response.send(self.wake_for_inbox());
+            ActorCommand::WakeForInbox { prompt, response } => {
+                let _ = response.send(self.wake_for_inbox(prompt));
                 false
             }
             ActorCommand::WaitProbe { response } => {
@@ -9119,7 +9613,7 @@ impl ActorState {
         }
     }
 
-    fn wake_for_inbox(&mut self) -> bool {
+    fn wake_for_inbox(&mut self, prompt: Vec<u8>) -> bool {
         if self.exited || self.output_closed {
             return false;
         }
@@ -9146,9 +9640,7 @@ impl ActorState {
             return false;
         }
         self.last_input_ms.store(now_ms, Ordering::Relaxed);
-        self.writer_tx
-            .try_send(WAKE_INBOX_PROMPT_TEXT.to_vec())
-            .is_ok()
+        self.writer_tx.try_send(prompt).is_ok()
     }
 
     fn wait_probe(&self) -> ActorWaitProbe {
@@ -9322,7 +9814,7 @@ impl ActorState {
                     tracing::info!(session_id = %session_id, "killing session child");
                 }
                 self.child.kill().context("terminating PTY child")?;
-                self.exited = true;
+                self.set_exited();
                 self.child_exited.store(true, Ordering::Release);
             }
         }
@@ -9488,10 +9980,15 @@ impl ActorState {
         self.reap_child();
     }
 
+    fn set_exited(&mut self) {
+        self.exited = true;
+        self.exited_flag.store(true, Ordering::Release);
+    }
+
     fn reap_child(&mut self) {
         match self.child.try_wait() {
             Ok(Some(_)) => {
-                self.exited = true;
+                self.set_exited();
                 self.child_exited.store(true, Ordering::Release);
             }
             Ok(None) => {}
@@ -9550,7 +10047,7 @@ impl ActorState {
                     }
                     self.output.flush_pending_translated_bytes();
                     self.output_closed = true;
-                    self.exited = true;
+                    self.set_exited();
                     self.child_exited.store(true, Ordering::Release);
                     self.broadcast_exit();
                     break;
@@ -14087,6 +14584,7 @@ impl SessionManager {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&session_id);
         self.forget_inbox(&session_id);
+        self.chat.on_session_removed(&session_id);
         self.forget_parked_input(&session_id);
         self.forget_custom_label(&session_id);
         // Only after the actor has shut down, so nothing is still writing to it.
@@ -16834,7 +17332,7 @@ mod tests {
         let temp_path = log_dir.join("sessions.json.tmp");
         std::fs::write(&manifest_path, b"previous manifest").expect("write previous manifest");
 
-        let error = replace_manifest_with_backup(&temp_path, &manifest_path)
+        let error = replace_manifest_with_backup(&temp_path, &manifest_path, "session manifest")
             .expect_err("missing temp manifest should fail replacement");
 
         assert!(
@@ -16846,6 +17344,38 @@ mod tests {
             b"previous manifest"
         );
         assert!(!manifest_path.with_extension("json.bak").exists());
+
+        let meta_path = log_dir.join("metadata.json");
+        let meta_tmp = log_dir.join("metadata.json.tmp");
+        std::fs::write(&meta_path, b"previous meta").expect("write previous meta");
+        let meta_error = replace_manifest_with_backup(&meta_tmp, &meta_path, "chat metadata")
+            .expect_err("missing temp chat metadata should fail replacement");
+        assert!(
+            meta_error.to_string().contains("moving chat metadata"),
+            "unexpected chat metadata error: {meta_error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&meta_path).expect("read restored chat metadata"),
+            b"previous meta"
+        );
+
+        let dir_target = log_dir.join("dir_target.json");
+        let dir_child = dir_target.join("blocker");
+        let dir_tmp = log_dir.join("dir_target.json.tmp");
+        std::fs::create_dir_all(&dir_child).expect("create directory blocker");
+        std::fs::write(&dir_tmp, b"replacement payload").expect("write dir_tmp");
+        let dir_error = replace_manifest_with_backup(&dir_tmp, &dir_target, "chat metadata")
+            .expect_err("directory target must refuse file replacement");
+        let dir_msg = format!("{dir_error:#}");
+        assert!(
+            dir_msg.contains("dir_target.json") && dir_msg.contains("target is a directory"),
+            "unexpected directory target error: {dir_error:?}"
+        );
+        assert!(dir_child.is_dir());
+        assert_eq!(
+            std::fs::read(&dir_tmp).expect("temp file must stay untouched"),
+            b"replacement payload"
+        );
 
         let _ = std::fs::remove_dir_all(&log_dir);
     }
@@ -17471,6 +18001,7 @@ mod tests {
                             last_activity_ms: Arc::new(AtomicU64::new(0)),
                             last_input_ms: Arc::new(AtomicU64::new(0)),
                             lifecycle: Arc::default(),
+                            exited: Arc::new(AtomicBool::new(false)),
                         },
                         lease: InputLeaseState::default(),
                         launch: PersistedSessionLaunch {
@@ -17986,6 +18517,7 @@ mod tests {
             last_activity_ms: Arc::new(AtomicU64::new(0)),
             last_input_ms: Arc::new(AtomicU64::new(0)),
             lifecycle: Arc::default(),
+            exited: Arc::new(AtomicBool::new(false)),
         };
 
         // Age the entry first: the restore must keep the original stamp,
@@ -21860,6 +22392,7 @@ mod tests {
                     last_activity_ms: Arc::new(AtomicU64::new(0)),
                     last_input_ms: Arc::new(AtomicU64::new(0)),
                     lifecycle: Arc::default(),
+                    exited: Arc::new(AtomicBool::new(false)),
                 },
                 lease,
                 launch: PersistedSessionLaunch {
@@ -21993,6 +22526,7 @@ mod tests {
                         last_activity_ms: Arc::new(AtomicU64::new(0)),
                         last_input_ms: Arc::new(AtomicU64::new(0)),
                         lifecycle: Arc::default(),
+                        exited: Arc::new(AtomicBool::new(false)),
                     },
                     lease: InputLeaseState::default(),
                     launch: PersistedSessionLaunch {
@@ -22112,6 +22646,7 @@ mod tests {
                     last_activity_ms: Arc::new(AtomicU64::new(0)),
                     last_input_ms: Arc::new(AtomicU64::new(0)),
                     lifecycle: Arc::default(),
+                    exited: Arc::new(AtomicBool::new(false)),
                 },
                 lease: InputLeaseState::default(),
                 launch: PersistedSessionLaunch {
@@ -23682,6 +24217,7 @@ mod tests {
             output,
             size,
             exited: false,
+            exited_flag: Arc::new(AtomicBool::new(false)),
             output_closed: false,
             exit_broadcasted: false,
             current_working_directory,
@@ -25869,6 +26405,450 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_pty_wake_prompt_strips_control_chars() {
+        let dirty = b"Check \x1b[31mchat\x07\r\nnow\x03\x7f!";
+        assert_eq!(sanitize_pty_wake_prompt(dirty), b"Check [31mchatnow!");
+    }
+
+    #[test]
+    fn session_manager_chat_rpc_dispatch_and_removal_lifecycle() {
+        let log_dir = unique_log_dir();
+        let manager = Arc::new(SessionManager::new(SessionManagerConfig::new(
+            log_dir.clone(),
+        )));
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let exited1 = Arc::new(AtomicBool::new(false));
+        let exited2 = Arc::new(AtomicBool::new(false));
+        let sid1 = SessionId::new("chat-s1").expect("sid1");
+        let sid2 = SessionId::new("chat-s2").expect("sid2");
+        {
+            let mut sessions = manager.sessions().expect("sessions lock");
+            for (sid, tx, exited) in [
+                (&sid1, tx1, Arc::clone(&exited1)),
+                (&sid2, tx2, Arc::clone(&exited2)),
+            ] {
+                sessions.insert(
+                    sid.clone(),
+                    ManagedSession::Live {
+                        actor: SessionActor {
+                            child_exited: Arc::new(AtomicBool::new(false)),
+                            tx,
+                            worker: None,
+                            reader: None,
+                            writer: None,
+                            last_activity_ms: Arc::new(AtomicU64::new(0)),
+                            last_input_ms: Arc::new(AtomicU64::new(0)),
+                            lifecycle: Arc::default(),
+                            exited,
+                        },
+                        lease: InputLeaseState::default(),
+                        launch: PersistedSessionLaunch {
+                            instance_id: crate::session::new_session_instance(),
+                            command: "/bin/sh".to_string(),
+                            args: Vec::new(),
+                            cwd: None,
+                            size: SessionSize::default(),
+                            log_path: log_dir.join(format!("{sid}.log")),
+                            parent_session_id: None,
+                            outlive_parent: false,
+                        },
+                        last_known_cwd: None,
+                        agent: None,
+                        agent_tracking: false,
+                        agent_observed: false,
+                    },
+                );
+            }
+        }
+        // Serve Context + WakeForInbox commands in background so chat actor lookups and wakes complete.
+        let fail_next_wake = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_next_wake_tx = Arc::clone(&fail_next_wake);
+        let waking_prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let waking_prompts_tx = Arc::clone(&waking_prompts);
+        let wake_cr_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_cr_tx = Arc::clone(&wake_cr_count);
+        let responder1 = thread::spawn(move || {
+            while let Ok(cmd) = rx1.recv() {
+                match cmd {
+                    ActorCommand::Context { response } => {
+                        let _ = response.send(Ok(None));
+                    }
+                    ActorCommand::WakeForInbox { prompt, response } => {
+                        if fail_next_wake_tx.swap(false, Ordering::AcqRel) {
+                            let _ = response.send(false);
+                        } else {
+                            waking_prompts_tx
+                                .lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&prompt).into_owned());
+                            let _ = response.send(true);
+                        }
+                    }
+                    ActorCommand::WriteInput { bytes } if bytes == b"\r" => {
+                        wake_cr_tx.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let responder2 = thread::spawn(move || {
+            while let Ok(cmd) = rx2.recv() {
+                if let ActorCommand::Context { response } = cmd {
+                    let _ = response.send(Ok(None));
+                }
+            }
+        });
+
+        let global_rx = manager.register_global_receiver();
+        manager
+            .chat_register_profile(ChatRegisterProfileRequest {
+                actor: triage_core::chat::ChatActorSpec::for_session(sid1.clone()),
+                handle: Some("worker-one".to_string()),
+                role: Some("dev".to_string()),
+            })
+            .expect("register s1");
+        manager
+            .chat_register_profile(ChatRegisterProfileRequest {
+                actor: triage_core::chat::ChatActorSpec::for_session(sid2.clone()),
+                handle: Some("worker-two".to_string()),
+                role: Some("reviewer".to_string()),
+            })
+            .expect("register s2");
+        exited2.store(true, Ordering::Release);
+        let members = manager.chat_list_members().expect("list members");
+        let p2 = members
+            .iter()
+            .find(|m| m.session_id.as_ref() == Some(&sid2))
+            .expect("s2 member");
+        assert_eq!(p2.presence, triage_core::chat::ChatPresence::Offline);
+
+        let sent = manager
+            .chat_send_message(ChatSendMessageRequest {
+                channel_id: triage_core::chat::ChannelId::default(),
+                thread_root_id: None,
+                also_broadcast_to_channel: false,
+                sender: triage_core::chat::ChatActorSpec::for_session(sid2.clone()),
+                body: "hello @worker-one".to_string(),
+                mentions: Vec::new(),
+                wake: None,
+            })
+            .expect("send message");
+        assert_eq!(sent.woke_session_ids, vec![sid1.clone()]);
+        {
+            let prompts = waking_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert!(prompts[0].contains("@worker-two"));
+            assert!(prompts[0].contains("#general"));
+        }
+        let cr_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while wake_cr_count.load(Ordering::Acquire) < 1 && std::time::Instant::now() < cr_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(wake_cr_count.load(Ordering::Acquire), 1);
+
+        // When WakeForInbox rejects, release_wake_nudge clears cooldown so immediate retry wakes.
+        manager.chat.clear_wake_cooldowns_for_test();
+        fail_next_wake.store(true, Ordering::Release);
+        let rejected_wake = manager
+            .chat_send_message(ChatSendMessageRequest {
+                channel_id: triage_core::chat::ChannelId::default(),
+                thread_root_id: None,
+                also_broadcast_to_channel: false,
+                sender: triage_core::chat::ChatActorSpec::for_session(sid2.clone()),
+                body: "retry wake @worker-one".to_string(),
+                mentions: Vec::new(),
+                wake: Some(true),
+            })
+            .expect("send with rejected wake");
+        assert!(rejected_wake.woke_session_ids.is_empty());
+
+        let immediate_retry = manager
+            .chat_send_message(ChatSendMessageRequest {
+                channel_id: triage_core::chat::ChannelId::default(),
+                thread_root_id: None,
+                also_broadcast_to_channel: false,
+                sender: triage_core::chat::ChatActorSpec::for_session(sid2.clone()),
+                body: "immediate retry @worker-one".to_string(),
+                mentions: Vec::new(),
+                wake: Some(true),
+            })
+            .expect("send after cooldown release");
+        assert_eq!(immediate_retry.woke_session_ids, vec![sid1.clone()]);
+        let cr_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while wake_cr_count.load(Ordering::Acquire) < 2 && std::time::Instant::now() < cr_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(wake_cr_count.load(Ordering::Acquire), 2);
+
+        // Human read with mark_read emits ChatChannelUpdated globally.
+        let read = manager
+            .chat_read_messages(ChatReadMessagesRequest {
+                channel_id: triage_core::chat::ChannelId::default(),
+                thread_root_id: None,
+                viewer: triage_core::chat::ChatActorSpec::for_human(None),
+                after_id: None,
+                before_id: None,
+                unread_only: false,
+                limit: None,
+                mark_read: true,
+            })
+            .expect("human read");
+        assert_eq!(read.last_read_id, immediate_retry.message.id);
+        let mut saw_posted = false;
+        let mut saw_updated_channel = false;
+        while let Ok(ev) = global_rx.try_recv() {
+            match ev {
+                ServerMessage::ChatMessagePosted { message }
+                    if message.id == immediate_retry.message.id =>
+                {
+                    saw_posted = true;
+                }
+                ServerMessage::ChatChannelUpdated { channel } if channel.unread_count == 0 => {
+                    saw_updated_channel = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_posted);
+        assert!(saw_updated_channel);
+
+        // Removing sid1 from sessions causes chat_* calls for sid1 to reject cleanly.
+        manager.sessions().expect("sessions").remove(&sid1);
+        manager.chat.on_session_removed(&sid1);
+        assert!(
+            manager
+                .chat_wait(ChatWaitRequest {
+                    actor: triage_core::chat::ChatActorSpec::for_session(sid1),
+                    channel_id: None,
+                    thread_root_id: None,
+                    mentions_only: false,
+                    after_id: None,
+                    mark_read: false,
+                    timeout_ms: 0,
+                })
+                .is_err()
+        );
+
+        drop(manager);
+        let _ = responder1.join();
+        let _ = responder2.join();
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn legacy_dm_mirrors_to_chat_and_shutdown_unblocks_waiter() {
+        let log_dir = unique_log_dir();
+        std::fs::create_dir_all(&log_dir).expect("create log dir");
+        let manager = Arc::new(SessionManager::new(SessionManagerConfig::new(
+            log_dir.clone(),
+        )));
+        let global_rx = manager.register_global_receiver();
+
+        let s1 = manager
+            .start_session(StartSessionRequest::new(long_running_shell_command()))
+            .expect("start s1");
+        let s2 = manager
+            .start_session(StartSessionRequest::new(long_running_shell_command()))
+            .expect("start s2");
+
+        let sent = manager
+            .send_session_message_with_options(SendSessionMessageRequest {
+                from: s1.clone(),
+                to: s2.clone(),
+                body: "legacy mirrored dm".to_string(),
+                wake: false,
+            })
+            .expect("send legacy session message");
+        assert!(sent.message_id > 0);
+
+        // Legacy DM mirroring persists into private DM storage without leaking over global broadcast.
+        let mut saw_mirrored_post = false;
+        while let Ok(ev) = global_rx.try_recv() {
+            if let ServerMessage::ChatMessagePosted { message } = ev
+                && message.body == "legacy mirrored dm"
+            {
+                saw_mirrored_post = true;
+            }
+        }
+        assert!(!saw_mirrored_post);
+
+        let dm_channels = manager
+            .chat_list_channels(triage_core::chat::ChatListChannelsRequest {
+                viewer: triage_core::chat::ChatActorSpec::for_session(s2.clone()),
+                include_archived: false,
+            })
+            .expect("list channels after legacy dm");
+        let dm = dm_channels
+            .iter()
+            .find(|ch| ch.kind == triage_core::chat::ChannelKind::Direct)
+            .expect("mirrored dm channel");
+        let dm_read = manager
+            .chat_read_messages(triage_core::chat::ChatReadMessagesRequest {
+                channel_id: dm.id.clone(),
+                thread_root_id: None,
+                viewer: triage_core::chat::ChatActorSpec::for_session(s2.clone()),
+                after_id: None,
+                before_id: None,
+                unread_only: false,
+                limit: None,
+                mark_read: false,
+            })
+            .expect("read mirrored dm");
+        assert!(
+            dm_read
+                .messages
+                .iter()
+                .any(|m| m.body == "legacy mirrored dm")
+        );
+
+        // shutdown_session invokes on_session_removed and unblocks a parked chat waiter.
+        let wait_mgr = Arc::clone(&manager);
+        let wait_s1 = s1.clone();
+        let wait_handle = thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let res = wait_mgr.chat_wait(ChatWaitRequest {
+                actor: triage_core::chat::ChatActorSpec::for_session(wait_s1),
+                channel_id: None,
+                thread_root_id: None,
+                mentions_only: false,
+                after_id: None,
+                mark_read: false,
+                timeout_ms: 15_000,
+            });
+            (res, started.elapsed())
+        });
+
+        let s1_actor =
+            triage_core::chat::ChatActorSpec::for_session(s1.clone()).canonical_actor_id();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_waiting = false;
+        while std::time::Instant::now() < deadline {
+            if manager.chat.has_active_waiter_for_test(&s1_actor) {
+                saw_waiting = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_waiting);
+
+        manager.shutdown_session(s1).expect("shutdown s1");
+        let (wait_res, elapsed) = wait_handle.join().unwrap();
+        assert!(
+            wait_res.is_ok(),
+            "wait should unblock cleanly on removal: {wait_res:?}"
+        );
+        assert!(wait_res.unwrap().messages.is_empty());
+        assert!(elapsed < Duration::from_secs(10));
+
+        manager.shutdown_session(s2).expect("shutdown s2");
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn handover_deferred_chat_avoids_precommit_writes_and_reloads_with_corrupt_sibling() {
+        let log_dir = unique_log_dir();
+        let chat_dir = log_dir.join("chat");
+        fs::create_dir_all(&chat_dir).unwrap();
+        let meta_path = chat_dir.join("metadata.json");
+        fs::write(&meta_path, "{precommit-corrupt").unwrap();
+
+        // Pre-commit handover manager must NOT rename corrupt metadata or write metadata.json.
+        let handover_mgr = SessionManager::new_for_handover_with_config(SessionManagerConfig::new(
+            log_dir.clone(),
+        ));
+        assert!(meta_path.exists());
+        assert!(
+            !fs::read_dir(&chat_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("metadata.json.corrupt-"))
+        );
+
+        // Also test empty chat dir: pre-commit handover manager must NOT create metadata.json.
+        let empty_log_dir = unique_log_dir();
+        let empty_handover_mgr = SessionManager::new_for_handover_with_config(
+            SessionManagerConfig::new(empty_log_dir.clone()),
+        );
+        assert!(!empty_log_dir.join("chat").join("metadata.json").exists());
+        drop(empty_handover_mgr);
+        let _ = fs::remove_dir_all(&empty_log_dir);
+
+        // Simulate outgoing daemon writing valid metadata + #ops message before exiting, while
+        // #general's log path is unreadable (directory).
+        let outgoing = crate::chat::ChatHub::open(&log_dir);
+        let (ops, _) = outgoing
+            .create_channel(
+                triage_core::chat::ChatCreateChannelRequest {
+                    name: "ops".to_string(),
+                    kind: None,
+                    topic: None,
+                    creator: triage_core::chat::ChatActorSpec::for_human(None),
+                    member_targets: Vec::new(),
+                },
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let (ops_msg, _) = outgoing
+            .send_message(
+                triage_core::chat::ChatSendMessageRequest {
+                    channel_id: ops.id.clone(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: triage_core::chat::ChatActorSpec::for_human(None),
+                    body: "outgoing message".to_string(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        drop(outgoing);
+
+        let general_log = chat_dir.join("channels").join("general.jsonl");
+        let _ = fs::remove_file(&general_log);
+        fs::create_dir_all(&general_log).unwrap();
+
+        // Post-commit reload_chat_from_disk succeeds despite corrupt #general sibling and picks up #ops.
+        handover_mgr.reload_chat_from_disk().unwrap();
+        let reloaded_ops = handover_mgr
+            .chat_read_messages(ChatReadMessagesRequest {
+                channel_id: ops.id.clone(),
+                thread_root_id: None,
+                viewer: triage_core::chat::ChatActorSpec::for_human(None),
+                after_id: None,
+                before_id: None,
+                unread_only: false,
+                limit: None,
+                mark_read: false,
+            })
+            .unwrap();
+        assert_eq!(reloaded_ops.messages.len(), 1);
+        assert_eq!(reloaded_ops.messages[0].id, ops_msg.id);
+
+        let next_sent = handover_mgr
+            .chat_send_message(ChatSendMessageRequest {
+                channel_id: ops.id,
+                thread_root_id: None,
+                also_broadcast_to_channel: false,
+                sender: triage_core::chat::ChatActorSpec::for_human(None),
+                body: "post-handover message".to_string(),
+                mentions: Vec::new(),
+                wake: Some(false),
+            })
+            .unwrap();
+        assert!(next_sent.message.id > ops_msg.id);
+
+        drop(handover_mgr);
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
     #[cfg_attr(
         windows,
         ignore = "portable-pty ConPTY EOF handling needs a dedicated Windows lifecycle test"
@@ -25898,6 +26878,108 @@ mod tests {
             SessionWaitOutcome::Exited
         );
         assert!(exit_wait.ready_sessions[0].exited);
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn closed_session_id_is_not_reused_across_restart_or_handover() {
+        let log_dir = unique_log_dir();
+        let manager = Arc::new(SessionManager::new(SessionManagerConfig::new(
+            log_dir.clone(),
+        )));
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let s1 = SessionId::new("session-1").unwrap();
+        let s2 = SessionId::new("session-2").unwrap();
+        {
+            let mut sessions = manager.sessions().unwrap();
+            for (sid, tx) in [(&s1, tx1), (&s2, tx2)] {
+                sessions.insert(
+                    sid.clone(),
+                    ManagedSession::Live {
+                        actor: SessionActor {
+                            child_exited: Arc::new(AtomicBool::new(false)),
+                            tx,
+                            worker: None,
+                            reader: None,
+                            writer: None,
+                            last_activity_ms: Arc::new(AtomicU64::new(0)),
+                            last_input_ms: Arc::new(AtomicU64::new(0)),
+                            lifecycle: Arc::default(),
+                            exited: Arc::new(AtomicBool::new(false)),
+                        },
+                        lease: InputLeaseState::default(),
+                        launch: PersistedSessionLaunch {
+                            instance_id: crate::session::new_session_instance(),
+                            command: "/bin/sh".to_string(),
+                            args: Vec::new(),
+                            cwd: None,
+                            size: SessionSize::default(),
+                            log_path: log_dir.join(format!("{sid}.log")),
+                            parent_session_id: None,
+                            outlive_parent: false,
+                        },
+                        last_known_cwd: None,
+                        agent: None,
+                        agent_tracking: false,
+                        agent_observed: false,
+                    },
+                );
+            }
+        }
+        let responder1 = thread::spawn(move || {
+            while let Ok(cmd) = rx1.recv() {
+                if let ActorCommand::Context { response } = cmd {
+                    let _ = response.send(Ok(None));
+                }
+            }
+        });
+        let responder2 = thread::spawn(move || {
+            while let Ok(cmd) = rx2.recv() {
+                if let ActorCommand::Context { response } = cmd {
+                    let _ = response.send(Ok(None));
+                }
+            }
+        });
+        let dm = manager
+            .chat_open_dm(triage_core::chat::ChatOpenDmRequest {
+                requester: triage_core::chat::ChatActorSpec::for_session(s1.clone()),
+                targets: vec![s2.as_str().to_string()],
+            })
+            .unwrap();
+        manager
+            .chat_send_message(ChatSendMessageRequest {
+                channel_id: dm.id.clone(),
+                thread_root_id: None,
+                also_broadcast_to_channel: false,
+                sender: triage_core::chat::ChatActorSpec::for_session(s1),
+                body: "secret dm for session-2".to_string(),
+                mentions: Vec::new(),
+                wake: Some(false),
+            })
+            .unwrap();
+        {
+            let mut sessions = manager.sessions().unwrap();
+            sessions.remove(&s2);
+        }
+        manager.chat.on_session_removed(&s2);
+        drop(manager);
+        responder1.join().unwrap();
+        responder2.join().unwrap();
+
+        // Fresh restart with no live sessions must advance past persisted session-2.
+        let restarted = SessionManager::new(SessionManagerConfig::new(log_dir.clone()));
+        let allocated_after_restart = restarted.allocate_session_id().unwrap();
+        assert_eq!(allocated_after_restart.as_str(), "session-3");
+        drop(restarted);
+
+        // Handover deferral + reload_chat_from_disk must also advance past persisted session-2.
+        let handover = SessionManager::new_for_handover_with_config(SessionManagerConfig::new(
+            log_dir.clone(),
+        ));
+        handover.reload_chat_from_disk().unwrap();
+        let allocated_after_handover = handover.allocate_session_id().unwrap();
+        assert_eq!(allocated_after_handover.as_str(), "session-3");
 
         let _ = fs::remove_dir_all(&log_dir);
     }
