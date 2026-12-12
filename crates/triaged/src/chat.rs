@@ -138,6 +138,7 @@ struct ChatState {
     last_wake_at: HashMap<SessionId, (Instant, u64)>,
     removed_actors: HashSet<String>,
     repo_channel_by_root: HashMap<String, ChannelId>,
+    channel_log_seq: HashMap<ChannelId, u64>,
     metadata_load_error: Option<String>,
     handover_frozen: bool,
 }
@@ -164,6 +165,7 @@ impl ChatState {
             last_wake_at: HashMap::new(),
             removed_actors: HashSet::new(),
             repo_channel_by_root,
+            channel_log_seq: HashMap::new(),
             metadata_load_error: None,
             handover_frozen: false,
         }
@@ -207,6 +209,7 @@ impl ChatState {
             last_wake_at: HashMap::new(),
             removed_actors: HashSet::new(),
             repo_channel_by_root: self.repo_channel_by_root.clone(),
+            channel_log_seq: HashMap::new(),
             metadata_load_error: self.metadata_load_error.clone(),
             handover_frozen: self.handover_frozen,
         }
@@ -1068,6 +1071,10 @@ impl ChatHub {
             }
         }
         push_in_memory_message(&mut state.messages, &request.channel_id, message.clone());
+        *state
+            .channel_log_seq
+            .entry(request.channel_id.clone())
+            .or_default() += 1;
 
         // Determine wake targets and atomically reserve cooldown stamps under the state lock.
         let should_wake_direct = request.wake.unwrap_or(true);
@@ -1662,7 +1669,12 @@ impl ChatHub {
         let now = now_unix_millis();
         let mut state = self.lock_state()?;
         let actor_id = request.actor.canonical_actor_id();
-        let prefetched_disk_msg = {
+        let prefetched_disk_msg = loop {
+            let seq_before = state
+                .channel_log_seq
+                .get(&request.channel_id)
+                .copied()
+                .unwrap_or(0);
             let ch = state
                 .channels
                 .get(&request.channel_id)
@@ -1672,21 +1684,31 @@ impl ChatHub {
                 .messages
                 .get(&request.channel_id)
                 .is_some_and(|msgs| msgs.iter().any(|m| m.id == request.message_id));
-            if !in_memory_present
-                && may_need_disk_for_message_id(
+            if in_memory_present
+                || !may_need_disk_for_message_id(
                     &state,
                     &request.channel_id,
                     ch.last_message_id,
                     request.message_id,
                 )
             {
-                drop(state);
-                let disk_msg = load_single_channel_log(&self.chat_dir, &request.channel_id)?
-                    .and_then(|msgs| msgs.into_iter().find(|m| m.id == request.message_id));
-                state = self.lock_state()?;
-                disk_msg
-            } else {
-                None
+                break None;
+            }
+            drop(state);
+            let disk_msg = load_single_channel_log(&self.chat_dir, &request.channel_id)?
+                .and_then(|msgs| msgs.into_iter().find(|m| m.id == request.message_id));
+            state = self.lock_state()?;
+            let seq_after = state
+                .channel_log_seq
+                .get(&request.channel_id)
+                .copied()
+                .unwrap_or(0);
+            let now_in_memory = state
+                .messages
+                .get(&request.channel_id)
+                .is_some_and(|msgs| msgs.iter().any(|m| m.id == request.message_id));
+            if now_in_memory || seq_after == seq_before {
+                break disk_msg;
             }
         };
 
@@ -1789,6 +1811,10 @@ impl ChatHub {
             {
                 msg.signals = target_msg.signals.clone();
             }
+            *state
+                .channel_log_seq
+                .entry(request.channel_id.clone())
+                .or_default() += 1;
             self.signal.notify_all();
         } else if profile_dirty {
             self.save_metadata(&staged)?;
@@ -1932,7 +1958,10 @@ impl ChatHub {
                     // Search full channel log on disk outside the state Mutex so long reads do
                     // not stall chat operations.
                     match load_single_channel_log(&self.chat_dir, &ch_id)? {
-                        Some(disk) => disk,
+                        Some(disk) => {
+                            let state = self.lock_state()?;
+                            merge_channel_history(Some(&disk), state.messages.get(&ch_id))
+                        }
                         None => self
                             .lock_state()?
                             .messages
@@ -2800,7 +2829,15 @@ fn collect_wait_matches(
             None
         };
         if let Some(disk) = disk_msgs {
-            append_channel_wait_matches(ch, actor_id, request, baseline, disk.iter(), &mut matches);
+            let merged = merge_channel_history(Some(disk), Some(in_mem));
+            append_channel_wait_matches(
+                ch,
+                actor_id,
+                request,
+                baseline,
+                merged.iter(),
+                &mut matches,
+            );
         } else {
             append_channel_wait_matches(
                 ch,
@@ -3395,15 +3432,22 @@ fn merge_channel_history(
     disk_msgs: Option<&[ChatMessage]>,
     in_mem: Option<&VecDeque<ChatMessage>>,
 ) -> Vec<ChatMessage> {
-    let mut merged = match disk_msgs {
-        Some(disk) => disk.to_vec(),
-        None => Vec::new(),
-    };
     if let Some(mem) = in_mem {
-        let last_disk_id = merged.last().map_or(0, |m| m.id);
-        merged.extend(mem.iter().filter(|m| m.id > last_disk_id).cloned());
+        let first_mem_id = mem.front().map_or(u64::MAX, |m| m.id);
+        let last_mem_id = mem.back().map_or(0, |m| m.id);
+        let mut merged: Vec<ChatMessage> = disk_msgs
+            .into_iter()
+            .flatten()
+            .filter(|m| m.id < first_mem_id)
+            .cloned()
+            .collect();
+        merged.extend(mem.iter().cloned());
+        if let Some(disk) = disk_msgs {
+            merged.extend(disk.iter().filter(|m| m.id > last_mem_id).cloned());
+        }
+        return merged;
     }
-    merged
+    disk_msgs.map_or_else(Vec::new, |disk| disk.to_vec())
 }
 
 #[cfg(test)]
@@ -6850,5 +6894,195 @@ mod tests {
             .unwrap();
         assert_eq!(thread_read.channel.unread_count, 0);
         assert_eq!(thread_read.channel.unread_mention_count, 0);
+    }
+
+    #[test]
+    fn merge_channel_history_prefers_in_mem_signals_and_replies_over_stale_disk() {
+        let make_msg = |id: u64, reply_count: u32, signals: Vec<ChatSignal>| ChatMessage {
+            id,
+            channel_id: ChannelId::default(),
+            thread_root_id: None,
+            also_broadcast_to_channel: false,
+            author_id: "session:s1".into(),
+            author_handle: "s1".into(),
+            author_kind: ChatAuthorKind::Agent,
+            author_session_id: Some(SessionId::new("s1").unwrap()),
+            body: format!("msg {id}"),
+            mentions: Vec::new(),
+            signals,
+            reply_count,
+            latest_reply_at_ms: None,
+            created_at_ms: id,
+        };
+        let sig = ChatSignal {
+            kind: ChatSignalKind::Claim,
+            actor_id: "session:s2".into(),
+            actor_handle: "s2".into(),
+            note: None,
+            updated_at_ms: 99,
+        };
+        let disk = vec![
+            make_msg(1, 0, Vec::new()),
+            make_msg(2, 0, Vec::new()),
+            make_msg(3, 0, Vec::new()),
+        ];
+        let in_mem = VecDeque::from([make_msg(2, 4, vec![sig]), make_msg(3, 1, Vec::new())]);
+        let merged = merge_channel_history(Some(&disk), Some(&in_mem));
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].id, 1);
+        assert_eq!(merged[1].reply_count, 4);
+        assert_eq!(merged[1].signals.len(), 1);
+        assert_eq!(merged[2].reply_count, 1);
+    }
+
+    #[test]
+    fn collect_wait_matches_merges_concurrent_in_mem_message_sent_while_disk_loaded() {
+        let temp = TestTempDir::new();
+        let hub = ChatHub::open(temp.path());
+        let (sid1, info1) = test_session("s-alpha", Some("alpha"));
+        let (sid2, info2) = test_session("s-beta", Some("beta"));
+        let sessions =
+            HashMap::from([(sid1.clone(), info1.clone()), (sid2.clone(), info2.clone())]);
+
+        for idx in 1..=(MAX_IN_MEMORY_MESSAGES_PER_CHANNEL + 5) {
+            hub.send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1.clone()),
+                    body: format!("filler {idx}"),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+        }
+        let disk = load_single_channel_log(&hub.chat_dir, &ChannelId::default())
+            .unwrap()
+            .unwrap();
+
+        // Simulate a concurrent post M arriving into in_mem after disk was read off-lock.
+        let (late_msg, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1),
+                    body: "@beta concurrent late arrival".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+        let state = hub.lock_state().unwrap();
+        let actor_spec = ChatActorSpec::for_session(sid2);
+        let actor_id = actor_spec.canonical_actor_id();
+        let request = ChatWaitRequest {
+            actor: actor_spec,
+            channel_id: Some(ChannelId::default()),
+            thread_root_id: None,
+            mentions_only: true,
+            after_id: None,
+            mark_read: false,
+            timeout_ms: 0,
+        };
+        let preloaded = HashMap::from([(ChannelId::default(), Some(disk))]);
+        let mut disk_checked = HashMap::new();
+        let collected =
+            collect_wait_matches(&state, &actor_id, &request, &mut disk_checked, &preloaded);
+        match collected {
+            WaitCollection::Matches(msgs) => {
+                assert!(msgs.iter().any(|m| m.id == late_msg.id));
+            }
+            WaitCollection::NeedDisk(_) => panic!("expected merged wait matches"),
+        }
+    }
+
+    #[test]
+    fn apply_signal_concurrent_evicted_exclusive_claim_is_atomic() {
+        let temp = TestTempDir::new();
+        let hub = std::sync::Arc::new(ChatHub::open(temp.path()));
+        let (sid1, info1) = test_session("s-alpha", Some("alpha"));
+        let (sid2, info2) = test_session("s-beta", Some("beta"));
+        let (sid3, info3) = test_session("s-gamma", Some("gamma"));
+        let sessions = HashMap::from([
+            (sid1.clone(), info1.clone()),
+            (sid2.clone(), info2.clone()),
+            (sid3.clone(), info3.clone()),
+        ]);
+
+        let (evicted_root, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1.clone()),
+                    body: "evicted claimable task".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+        for idx in 1..=(MAX_IN_MEMORY_MESSAGES_PER_CHANNEL + 5) {
+            hub.send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1.clone()),
+                    body: format!("filler {idx}"),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+        }
+
+        // Two threads race exclusive_claim on the evicted message.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let run_claim = |sid: SessionId, info: SessionChatInfo| {
+            let hub = std::sync::Arc::clone(&hub);
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                hub.apply_signal(
+                    ChatSignalRequest {
+                        channel_id: ChannelId::default(),
+                        message_id: evicted_root.id,
+                        actor: ChatActorSpec::for_session(sid),
+                        signal: ChatSignalKind::Claim,
+                        note: None,
+                        remove: false,
+                        exclusive_claim: true,
+                    },
+                    Some(&info),
+                )
+                .unwrap()
+                .0
+            })
+        };
+        let t1 = run_claim(sid2, info2);
+        let t2 = run_claim(sid3, info3);
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert_ne!(r1.applied, r2.applied, "expected exactly one claim winner");
+        let persisted = load_single_channel_log(&hub.chat_dir, &ChannelId::default())
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == evicted_root.id)
+            .unwrap();
+        assert_eq!(persisted.signals.len(), 1);
     }
 }

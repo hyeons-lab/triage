@@ -4051,10 +4051,21 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
                   : 0;
               if (maxThreadSeen > rawLastRead && _isClientConnected) {
                 unawaited(
-                  _client.chatMarkRead(
-                    channelId: updated.id,
-                    lastReadId: maxThreadSeen,
-                  ),
+                  _client
+                      .chatMarkRead(
+                        channelId: updated.id,
+                        lastReadId: maxThreadSeen,
+                      )
+                      .catchError((Object error, StackTrace stack) {
+                        if (error is TriageAuthException &&
+                            !_disposed &&
+                            mounted) {
+                          _routeStaleAuthFailure(generation);
+                        } else {
+                          debugPrint('chatMarkRead failed: $error\n$stack');
+                        }
+                        return const <String, dynamic>{};
+                      }),
                 );
               }
               final readUpTo = rawLastRead > maxThreadSeen
@@ -4285,9 +4296,10 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
                 }
                 final ch = ChatChannelVm.fromJson(rawChannel);
                 if (ch.id.isEmpty) return;
-                final ackedId = messageId > ch.lastMessageId
-                    ? messageId
-                    : ch.lastMessageId;
+                final ackedId =
+                    (ch.unreadCount == 0 && ch.lastMessageId > messageId)
+                    ? ch.lastMessageId
+                    : messageId;
                 final prevMarked = _chatMarkedReadIds[ch.id] ?? 0;
                 if (ackedId > prevMarked) {
                   _chatMarkedReadIds[ch.id] = ackedId;

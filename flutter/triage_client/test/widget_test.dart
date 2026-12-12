@@ -560,6 +560,9 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
     return {'applied': true, 'message': msg, 'existing_claim_holder': null};
   }
 
+  Map<String, dynamic> Function(String channelId, int? lastReadId)?
+      chatMarkReadOverride;
+
   @override
   Future<Map<String, dynamic>> chatMarkRead({
     required String channelId,
@@ -570,6 +573,10 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
     }
     chatMarkReadCalls.add(channelId);
     chatMarkReadLastIds.add(lastReadId);
+    final override = chatMarkReadOverride;
+    if (override != null) {
+      return override(channelId, lastReadId);
+    }
     final idx = chatChannels.indexWhere((c) => c['id'] == channelId);
     if (idx != -1) {
       final ch = Map<String, dynamic>.from(chatChannels[idx]);
@@ -9542,6 +9549,90 @@ void main() {
         expect(client.chatReadCalls.last.markRead, isTrue);
         expect(
           find.text('Live post hidden under search results'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'chatMarkRead ack preserves concurrent unreadCount when newer message arrives',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        client.chatChannels.add({
+          'id': 'ops',
+          'name': 'ops',
+          'kind': 'public',
+          'topic': 'Ops room',
+          'member_ids': ['human'],
+          'last_message_id': 1,
+          'last_activity_ms': 1000,
+          'unread_count': 0,
+          'unread_mention_count': 0,
+          'archived': false,
+        });
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+
+        client.chatMarkReadOverride = (ch, lastReadId) => {
+          'id': ch,
+          'name': ch,
+          'kind': 'public',
+          'topic': 'All agents',
+          'member_ids': ['human', 'session:flutter-spike'],
+          'last_message_id': 105,
+          'last_activity_ms': 1400,
+          'unread_count': 1,
+          'unread_mention_count': 0,
+          'archived': false,
+        };
+        client.emitChatMessagePosted({
+          'id': 100,
+          'channel_id': 'general',
+          'author_id': 'session:flutter-spike',
+          'author_handle': 'backend',
+          'author_kind': 'agent',
+          'author_session_id': 'flutter-spike',
+          'body': 'Message 100 triggers markRead',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 0,
+          'created_at_ms': 1300,
+        });
+        await tester.pumpAndSettle();
+        expect(client.chatMarkReadLastIds, contains(100));
+
+        // Switch away to #ops so #general's subsequent channel push preserves its badge.
+        await tester.tap(find.text('ops').first);
+        await tester.pumpAndSettle();
+
+        client.emitChatChannelUpdated({
+          'id': 'general',
+          'name': 'general',
+          'kind': 'public',
+          'topic': 'All agents',
+          'member_ids': ['human', 'session:flutter-spike'],
+          'last_message_id': 105,
+          'last_activity_ms': 1500,
+          'unread_count': 1,
+          'unread_mention_count': 0,
+          'archived': false,
+        });
+        await tester.pumpAndSettle();
+
+        expect(
+          find.descendant(
+            of: find.byType(ChatWorkspace),
+            matching: find.text('1'),
+          ),
           findsOneWidget,
         );
       },
