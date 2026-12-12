@@ -5,6 +5,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use triage_core::chat::{
+    CHAT_DEFAULT_WAIT_TIMEOUT_MS, CHAT_MAX_READ_LIMIT, CHAT_MAX_SEARCH_LIMIT,
+    CHAT_MAX_WAIT_TIMEOUT_MS, ChannelId, ChannelKind, ChatActorSpec, ChatCreateChannelRequest,
+    ChatJoinLeaveChannelRequest, ChatListChannelsRequest, ChatMarkReadRequest, ChatOpenDmRequest,
+    ChatReadMessagesRequest, ChatRegisterProfileRequest, ChatSearchRequest, ChatSendMessageRequest,
+    ChatSignalKind, ChatSignalRequest, ChatWaitRequest,
+};
 use triage_core::session::{
     SESSION_MESSAGE_DEFAULT_WAIT_TIMEOUT_MS, SESSION_MESSAGE_MAX_WAIT_TIMEOUT_MS,
     SESSION_WAIT_DEFAULT_IDLE_MS, SendSessionMessageRequest, SessionApi, SessionId, SessionSize,
@@ -325,6 +332,13 @@ impl<A: SessionApi, H: HostBackend> McpServer<A, H> {
             "wait_for_session_message" => tool_result(wait_for_session_message(api, arguments)?),
             "wait_for_sessions" => tool_result(wait_for_sessions(api, arguments)?),
             "ack_session_messages" => tool_result(ack_session_messages(api, arguments)?),
+            "chat_identity" => tool_result(chat_identity(api, arguments)?),
+            "chat_channels" => tool_result(chat_channels(api, arguments)?),
+            "chat_send" => tool_result(chat_send(api, arguments)?),
+            "chat_read" => tool_result(chat_read(api, arguments)?),
+            "chat_wait" => tool_result(chat_wait(api, arguments)?),
+            "chat_signal" => tool_result(chat_signal(api, arguments)?),
+            "chat_search" => tool_result(chat_search(api, arguments)?),
             other => {
                 Err(JsonRpcError::invalid_params(format!("unknown Triage tool {other}")).into())
             }
@@ -674,6 +688,358 @@ fn tool_definitions() -> Value {
             },
             "annotations": {
                 "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "chat_identity",
+            "title": "Register or Inspect Triage Chat Identity",
+            "description": "Register or update a session's @handle and role in Triage Channels, and list known members with live daemon-inferred presence (waiting, active, idle_ready, offline). Pass session_id to register/update; omit all write fields to inspect members.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Triage session id to register or update."
+                    },
+                    "handle": {
+                        "type": "string",
+                        "description": "Preferred unique handle without '@' (e.g. 'backend-dev'). Reserved broadcast handles (channel, all, here) are rejected."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Short role description shown in chat member lists (e.g. 'API & database engineer')."
+                    },
+                    "include_members": {
+                        "type": "boolean",
+                        "description": "Optional (default true). Return the full member directory with live presence alongside the registered profile."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "chat_channels",
+            "title": "Manage and List Triage Chat Channels",
+            "description": "List visible channels and DMs with unread/mention counts, create a named topic channel, open or return a canonical DM channel, or join/leave a channel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "create", "dm", "open_dm", "join", "leave"],
+                        "description": "Operation to perform (default 'list')."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Caller session id (required for create, dm/open_dm, join, and leave; optional for list, where it defaults to human when omitted)."
+                    },
+                    "include_archived": {
+                        "type": "boolean",
+                        "description": "Include archived channels when action is 'list'."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Channel slug or title (required for action 'create', e.g. 'api-contract')."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["public", "repo"],
+                        "description": "Channel kind for action 'create' (default 'public')."
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": "Optional topic summary for action 'create'."
+                    },
+                    "member_targets": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional initial member handles or session ids to add on 'create'."
+                    },
+                    "targets": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Participant handles or session ids for action 'dm' (e.g. ['@reviewer'] or ['human'])."
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Convenience single participant handle or session id for action 'dm'."
+                    },
+                    "channel_id": {
+                        "type": "string",
+                        "description": "Target channel id (required for actions 'join' and 'leave')."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "chat_send",
+            "title": "Send Triage Chat Message",
+            "description": "Post a message to a Triage channel, DM, or thread. Inline @handle/@session mentions resolve automatically; direct @mentions and DMs wake idle targets unless wake is false, while @channel/@all/@here only wake when wake is true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel_id": {
+                        "type": "string",
+                        "description": "Channel or DM id (e.g. 'general', 'repo-triage', or 'dm-...')."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Sender Triage session id."
+                    },
+                    "from_session_id": {
+                        "type": "string",
+                        "description": "Alias for session_id."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Non-empty message body (up to 65536 bytes)."
+                    },
+                    "thread_root_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional root message id to reply within a thread."
+                    },
+                    "also_broadcast_to_channel": {
+                        "type": "boolean",
+                        "description": "When replying in a thread, also surface the reply in the main channel timeline."
+                    },
+                    "mentions": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional additional target handles or session ids to mention."
+                    },
+                    "wake": {
+                        "type": "boolean",
+                        "description": "Override automatic wake routing (true wakes mentioned/broadcast targets; false suppresses wakes)."
+                    }
+                },
+                "required": ["channel_id", "body"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "chat_read",
+            "title": "Read Triage Chat Messages",
+            "description": "Read paginated channel or thread history, inspect unreads, or mark a channel read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel_id": {
+                        "type": "string",
+                        "description": "Channel or DM id."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Viewer session id (required when mark_read, mark_only, or unread_only is true; defaults to human for read-only non-cursor reads)."
+                    },
+                    "thread_root_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional thread root message id to read one thread (includes the root message plus replies)."
+                    },
+                    "after_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Return messages strictly newer than this id."
+                    },
+                    "before_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Return messages strictly older than this id."
+                    },
+                    "unread_only": {
+                        "type": "boolean",
+                        "description": "Return only messages newer than the viewer's read cursor."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": CHAT_MAX_READ_LIMIT,
+                        "description": "Maximum number of messages to return (default 50, max 200)."
+                    },
+                    "mark_read": {
+                        "type": "boolean",
+                        "description": "Advance the viewer's read cursor through the returned window (ignored on thread_root_id or before_id historical reads)."
+                    },
+                    "mark_only": {
+                        "type": "boolean",
+                        "description": "Only advance the viewer's read cursor without fetching messages."
+                    },
+                    "last_read_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Explicit read cursor target when mark_only is true."
+                    }
+                },
+                "required": ["channel_id"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "chat_wait",
+            "title": "Wait For Triage Chat Messages",
+            "description": "Block up to timeout_ms until new chat messages arrive in a specific channel/thread or across all joined/mentioned channels.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Waiting session id."
+                    },
+                    "channel_id": {
+                        "type": "string",
+                        "description": "Optional channel id filter; omit to watch all joined channels and DMs."
+                    },
+                    "thread_root_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional thread root id filter."
+                    },
+                    "mentions_only": {
+                        "type": "boolean",
+                        "description": "When true, wake/return only for DMs or messages mentioning this session."
+                    },
+                    "after_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional baseline message id; defaults to the session's read cursor."
+                    },
+                    "mark_read": {
+                        "type": "boolean",
+                        "description": "Advance the session's read cursor through matched messages (ignored when thread_root_id is set)."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": CHAT_MAX_WAIT_TIMEOUT_MS,
+                        "description": "Maximum milliseconds to wait before returning empty (default 30000, max 300000)."
+                    }
+                },
+                "required": ["session_id"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "chat_signal",
+            "title": "Apply Structured Chat Signal",
+            "description": "Add, claim exclusively, or remove a typed workflow signal (ack, claim, working, blocked, done, approved, rejected, or custom) on a chat message.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel_id": {
+                        "type": "string",
+                        "description": "Channel or DM id containing the message."
+                    },
+                    "message_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Target message id."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Acting session id."
+                    },
+                    "signal": {
+                        "type": "string",
+                        "description": "Signal kind: ack, claim, working, blocked, done, approved, rejected, or custom tag."
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "Optional short status note (up to 512 bytes)."
+                    },
+                    "remove": {
+                        "type": "boolean",
+                        "description": "Remove the caller's signal of this kind instead of setting it."
+                    },
+                    "exclusive_claim": {
+                        "type": "boolean",
+                        "description": "Enforce atomic first-writer-wins claim semantics so two agents do not claim the same work item."
+                    }
+                },
+                "required": ["channel_id", "message_id", "session_id", "signal"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "chat_search",
+            "title": "Search Triage Chat History",
+            "description": "Search persisted Triage chat history across channels by text query, channel, author, mention, signal, or timestamp.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Case-insensitive substring match against message bodies (use author or mention to match handles)."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional viewer session ID (needed to include private agent DMs for that session; defaults to human)."
+                    },
+                    "channel_id": {
+                        "type": "string",
+                        "description": "Optional channel id filter."
+                    },
+                    "author": {
+                        "type": "string",
+                        "description": "Optional author handle or actor id filter."
+                    },
+                    "mention": {
+                        "type": "string",
+                        "description": "Optional mentioned handle or actor id filter."
+                    },
+                    "signal": {
+                        "type": "string",
+                        "description": "Optional workflow signal kind filter (e.g. 'blocked', 'claim')."
+                    },
+                    "since_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Only return messages with created_at_ms >= since_ms."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": CHAT_MAX_SEARCH_LIMIT,
+                        "description": "Maximum number of results to return (default 25, max 100)."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true,
                 "openWorldHint": false
@@ -1055,7 +1421,7 @@ fn send_session_message(
     let arguments = arguments_object(&arguments)?;
     let from = named_session_id_arg(arguments, "from_session_id")?;
     let to = named_session_id_arg(arguments, "to_session_id")?;
-    let body = required_argument_string(arguments, "body")?.to_string();
+    let body = required_string(arguments, "body")?.to_string();
     let wake = optional_bool(arguments, "wake")?.unwrap_or(false);
 
     let response = api
@@ -1211,6 +1577,376 @@ fn ack_session_messages(
     Ok(json!({ "ok": true }))
 }
 
+fn chat_identity(
+    api: &impl SessionApi,
+    arguments: Value,
+) -> std::result::Result<Value, ToolCallError> {
+    let arguments = arguments_object(&arguments)?;
+    let session_id = optional_session_id_arg(arguments, "session_id")?;
+    let handle = optional_non_empty_string(arguments, "handle")?.map(str::to_string);
+    let role = optional_string_allow_empty(arguments, "role")?.map(str::to_string);
+    let include_members = optional_bool(arguments, "include_members")?.unwrap_or(true);
+
+    if (handle.is_some() || role.is_some()) && session_id.is_none() {
+        return Err(JsonRpcError::invalid_params(
+            "session_id is required when setting handle or role",
+        )
+        .into());
+    }
+
+    let profile = if let Some(sid) = session_id {
+        Some(
+            api.chat_register_profile(ChatRegisterProfileRequest {
+                actor: ChatActorSpec::for_session(sid),
+                handle,
+                role,
+            })
+            .context("registering chat identity")?,
+        )
+    } else {
+        None
+    };
+
+    let members = if include_members {
+        Some(api.chat_list_members().context("listing chat members")?)
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "profile": profile,
+        "members": members,
+    }))
+}
+
+fn chat_channels(
+    api: &impl SessionApi,
+    arguments: Value,
+) -> std::result::Result<Value, ToolCallError> {
+    let arguments = arguments_object(&arguments)?;
+    let action = optional_non_empty_string(arguments, "action")?.unwrap_or("list");
+    let session_id = optional_session_id_arg(arguments, "session_id")?;
+    let actor = actor_spec_from_optional_session(session_id.clone());
+
+    match action {
+        "list" => {
+            let include_archived = optional_bool(arguments, "include_archived")?.unwrap_or(false);
+            let channels = api
+                .chat_list_channels(ChatListChannelsRequest {
+                    viewer: actor,
+                    include_archived,
+                })
+                .context("listing chat channels")?;
+            Ok(json!({ "channels": channels }))
+        }
+        "create" => {
+            if session_id.is_none() {
+                return Err(JsonRpcError::invalid_params(
+                    "session_id is required for action 'create'",
+                )
+                .into());
+            }
+            let name = required_string(arguments, "name")?.to_string();
+            let kind = match optional_non_empty_string(arguments, "kind")? {
+                None | Some("public") => Some(ChannelKind::Public),
+                Some("repo") => Some(ChannelKind::Repo),
+                Some(other) => {
+                    return Err(JsonRpcError::invalid_params(format!(
+                        "unsupported channel kind '{other}' (expected 'public' or 'repo')"
+                    ))
+                    .into());
+                }
+            };
+            let topic = optional_string_allow_empty(arguments, "topic")?.map(str::to_string);
+            let member_targets =
+                optional_string_list(arguments, "member_targets")?.unwrap_or_default();
+            let channel = api
+                .chat_create_channel(ChatCreateChannelRequest {
+                    name,
+                    kind,
+                    topic,
+                    creator: actor,
+                    member_targets,
+                })
+                .context("creating chat channel")?;
+            Ok(json!({ "channel": channel }))
+        }
+        "dm" | "open_dm" => {
+            if session_id.is_none() {
+                return Err(JsonRpcError::invalid_params(format!(
+                    "session_id is required for action '{action}'"
+                ))
+                .into());
+            }
+            let mut targets = optional_string_list(arguments, "targets")?.unwrap_or_default();
+            if let Some(single) = optional_non_empty_string(arguments, "target")? {
+                targets.push(single.to_string());
+            }
+            if targets.is_empty() {
+                return Err(JsonRpcError::invalid_params(format!(
+                    "targets (or target) must specify at least one participant for action '{action}'"
+                ))
+                .into());
+            }
+            let channel = api
+                .chat_open_dm(ChatOpenDmRequest {
+                    requester: actor,
+                    targets,
+                })
+                .context("opening DM channel")?;
+            Ok(json!({ "channel": channel }))
+        }
+        "join" | "leave" => {
+            if session_id.is_none() {
+                return Err(JsonRpcError::invalid_params(format!(
+                    "session_id is required for action '{action}'"
+                ))
+                .into());
+            }
+            let channel_id = channel_id_arg(arguments, "channel_id")?;
+            let channel = api
+                .chat_join_leave_channel(ChatJoinLeaveChannelRequest {
+                    channel_id,
+                    actor,
+                    join: action == "join",
+                })
+                .with_context(|| format!("updating membership for action '{action}'"))?;
+            Ok(json!({ "channel": channel }))
+        }
+        other => Err(JsonRpcError::invalid_params(format!(
+            "unknown chat_channels action '{other}' (expected list, create, dm, open_dm, join, or leave)"
+        ))
+        .into()),
+    }
+}
+
+fn chat_send(api: &impl SessionApi, arguments: Value) -> std::result::Result<Value, ToolCallError> {
+    let arguments = arguments_object(&arguments)?;
+    let channel_id = channel_id_arg(arguments, "channel_id")?;
+    let session_id = match optional_session_id_arg(arguments, "session_id")? {
+        Some(sid) => sid,
+        None => named_session_id_arg(arguments, "from_session_id").map_err(|err| match err {
+            ToolCallError::Protocol(ref rpc)
+                if rpc.message == "from_session_id must be a non-empty string" =>
+            {
+                JsonRpcError::invalid_params(
+                    "session_id (or from_session_id) must be a non-empty string",
+                )
+                .into()
+            }
+            other => other,
+        })?,
+    };
+    let body = required_string(arguments, "body")?.to_string();
+    let thread_root_id = optional_positive_u64(arguments, "thread_root_id")?;
+    let also_broadcast_to_channel =
+        optional_bool(arguments, "also_broadcast_to_channel")?.unwrap_or(false);
+    let mentions = optional_string_list(arguments, "mentions")?.unwrap_or_default();
+    let wake = optional_bool(arguments, "wake")?;
+
+    let response = api
+        .chat_send_message(ChatSendMessageRequest {
+            channel_id: channel_id.clone(),
+            thread_root_id,
+            also_broadcast_to_channel,
+            sender: ChatActorSpec::for_session(session_id),
+            body,
+            mentions,
+            wake,
+        })
+        .with_context(|| format!("sending chat message to channel {channel_id}"))?;
+
+    Ok(serde_json::to_value(response).context("serializing chat_send response")?)
+}
+
+fn chat_read(api: &impl SessionApi, arguments: Value) -> std::result::Result<Value, ToolCallError> {
+    let arguments = arguments_object(&arguments)?;
+    let channel_id = channel_id_arg(arguments, "channel_id")?;
+    let session_id = optional_session_id_arg(arguments, "session_id")?;
+    let mark_only = optional_bool(arguments, "mark_only")?.unwrap_or(false);
+    let last_read_id = optional_u64(arguments, "last_read_id")?;
+    let thread_root_id = optional_positive_u64(arguments, "thread_root_id")?;
+    let after_id = optional_u64(arguments, "after_id")?;
+    let before_id = optional_positive_u64(arguments, "before_id")?;
+    let unread_only = optional_bool(arguments, "unread_only")?.unwrap_or(false);
+    let limit = optional_usize(arguments, "limit")?;
+    if let Some(limit) = limit
+        && (limit == 0 || limit > CHAT_MAX_READ_LIMIT)
+    {
+        return Err(JsonRpcError::invalid_params(format!(
+            "limit must be between 1 and {CHAT_MAX_READ_LIMIT}"
+        ))
+        .into());
+    }
+    let mark_read = optional_bool(arguments, "mark_read")?.unwrap_or(false);
+
+    if (mark_only || mark_read || unread_only) && session_id.is_none() {
+        return Err(JsonRpcError::invalid_params(
+            "session_id is required when mark_read, mark_only, or unread_only is true",
+        )
+        .into());
+    }
+    let viewer = actor_spec_from_optional_session(session_id);
+
+    if mark_only {
+        if thread_root_id.is_some()
+            || after_id.is_some()
+            || before_id.is_some()
+            || unread_only
+            || limit.is_some()
+            || mark_read
+        {
+            return Err(JsonRpcError::invalid_params(
+                "mark_only cannot be combined with thread_root_id, after_id, before_id, unread_only, limit, or mark_read",
+            )
+            .into());
+        }
+        let channel = api
+            .chat_mark_read(ChatMarkReadRequest {
+                channel_id: channel_id.clone(),
+                viewer,
+                last_read_id,
+            })
+            .with_context(|| format!("marking chat channel {channel_id} read"))?;
+        return Ok(json!({ "channel": channel }));
+    }
+
+    if last_read_id.is_some() {
+        return Err(JsonRpcError::invalid_params("last_read_id requires mark_only: true").into());
+    }
+
+    let response = api
+        .chat_read_messages(ChatReadMessagesRequest {
+            channel_id: channel_id.clone(),
+            thread_root_id,
+            viewer,
+            after_id,
+            before_id,
+            unread_only,
+            limit,
+            mark_read,
+        })
+        .with_context(|| format!("reading chat channel {channel_id}"))?;
+
+    Ok(serde_json::to_value(response).context("serializing chat_read response")?)
+}
+
+fn chat_wait(api: &impl SessionApi, arguments: Value) -> std::result::Result<Value, ToolCallError> {
+    let arguments = arguments_object(&arguments)?;
+    let session_id = session_id_arg(arguments)?;
+    let channel_id = optional_channel_id_arg(arguments, "channel_id")?;
+    let thread_root_id = optional_positive_u64(arguments, "thread_root_id")?;
+    let mentions_only = optional_bool(arguments, "mentions_only")?.unwrap_or(false);
+    let after_id = optional_u64(arguments, "after_id")?;
+    let mark_read = optional_bool(arguments, "mark_read")?.unwrap_or(false);
+    let timeout_ms = optional_u64(arguments, "timeout_ms")?.unwrap_or(CHAT_DEFAULT_WAIT_TIMEOUT_MS);
+    if timeout_ms > CHAT_MAX_WAIT_TIMEOUT_MS {
+        return Err(JsonRpcError::invalid_params(format!(
+            "timeout_ms must be at most {CHAT_MAX_WAIT_TIMEOUT_MS}"
+        ))
+        .into());
+    }
+
+    let response = api
+        .chat_wait(ChatWaitRequest {
+            actor: ChatActorSpec::for_session(session_id),
+            channel_id,
+            thread_root_id,
+            mentions_only,
+            after_id,
+            mark_read,
+            timeout_ms,
+        })
+        .context("waiting for chat messages")?;
+
+    Ok(serde_json::to_value(response).context("serializing chat_wait response")?)
+}
+
+fn chat_signal(
+    api: &impl SessionApi,
+    arguments: Value,
+) -> std::result::Result<Value, ToolCallError> {
+    let arguments = arguments_object(&arguments)?;
+    let channel_id = channel_id_arg(arguments, "channel_id")?;
+    let message_id = required_positive_u64(arguments, "message_id")?;
+    let session_id = session_id_arg(arguments)?;
+    let signal = ChatSignalKind::parse(required_string(arguments, "signal")?)
+        .context("validating signal")?;
+    let note = match optional_string_allow_empty(arguments, "note")? {
+        Some(raw) => {
+            if raw
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t' && c != '\r')
+            {
+                return Err(JsonRpcError::invalid_params(
+                    "note must not contain control characters",
+                )
+                .into());
+            }
+            Some(raw.to_string())
+        }
+        None => None,
+    };
+    let remove = optional_bool(arguments, "remove")?.unwrap_or(false);
+    let exclusive_claim = optional_bool(arguments, "exclusive_claim")?.unwrap_or(false);
+
+    let response = api
+        .chat_signal(ChatSignalRequest {
+            channel_id,
+            message_id,
+            actor: ChatActorSpec::for_session(session_id),
+            signal,
+            note,
+            remove,
+            exclusive_claim,
+        })
+        .context("applying chat signal")?;
+
+    Ok(serde_json::to_value(response).context("serializing chat_signal response")?)
+}
+
+fn chat_search(
+    api: &impl SessionApi,
+    arguments: Value,
+) -> std::result::Result<Value, ToolCallError> {
+    let arguments = arguments_object(&arguments)?;
+    let viewer =
+        actor_spec_from_optional_session(optional_session_id_arg(arguments, "session_id")?);
+    let query = optional_non_empty_string(arguments, "query")?.map(str::to_string);
+    let channel_id = optional_channel_id_arg(arguments, "channel_id")?;
+    let author = optional_non_empty_string(arguments, "author")?.map(str::to_string);
+    let mention = optional_non_empty_string(arguments, "mention")?.map(str::to_string);
+    let signal = match optional_non_empty_string(arguments, "signal")? {
+        Some(raw) => Some(ChatSignalKind::parse(raw).context("validating signal filter")?),
+        None => None,
+    };
+    let since_ms = optional_u64(arguments, "since_ms")?;
+    let limit = optional_usize(arguments, "limit")?;
+    if let Some(limit) = limit
+        && (limit == 0 || limit > CHAT_MAX_SEARCH_LIMIT)
+    {
+        return Err(JsonRpcError::invalid_params(format!(
+            "limit must be between 1 and {CHAT_MAX_SEARCH_LIMIT}"
+        ))
+        .into());
+    }
+
+    let messages = api
+        .chat_search(ChatSearchRequest {
+            viewer,
+            query,
+            channel_id,
+            author,
+            mention,
+            signal,
+            since_ms,
+            limit,
+        })
+        .context("searching chat messages")?;
+
+    Ok(json!({ "messages": messages }))
+}
+
 fn tool_result(structured_content: Value) -> std::result::Result<Value, ToolCallError> {
     let text = serde_json::to_string_pretty(&structured_content)
         .context("serializing tool result")
@@ -1247,6 +1983,25 @@ fn arguments_object(
         .ok_or_else(|| JsonRpcError::invalid_params("tool arguments must be an object").into())
 }
 
+fn trim_no_control_non_empty<'a>(
+    raw: &'a str,
+    field: &str,
+) -> std::result::Result<&'a str, ToolCallError> {
+    if raw.chars().any(char::is_control) {
+        return Err(JsonRpcError::invalid_params(format!(
+            "{field} must not contain control characters"
+        ))
+        .into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            JsonRpcError::invalid_params(format!("{field} must be a non-empty string")).into(),
+        );
+    }
+    Ok(trimmed)
+}
+
 fn session_id_arg(
     arguments: &serde_json::Map<String, Value>,
 ) -> std::result::Result<SessionId, ToolCallError> {
@@ -1257,22 +2012,11 @@ fn named_session_id_arg(
     arguments: &serde_json::Map<String, Value>,
     field: &str,
 ) -> std::result::Result<SessionId, ToolCallError> {
-    SessionId::new(required_argument_string(arguments, field)?)
+    let raw = required_string(arguments, field)?;
+    let trimmed = trim_no_control_non_empty(raw, field)?;
+    SessionId::new(trimmed)
         .with_context(|| format!("validating {field}"))
         .map_err(ToolCallError::Tool)
-}
-
-fn required_argument_string<'a>(
-    values: &'a serde_json::Map<String, Value>,
-    field: &str,
-) -> std::result::Result<&'a str, ToolCallError> {
-    values
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            JsonRpcError::invalid_params(format!("{field} must be a non-empty string")).into()
-        })
 }
 
 fn required_string<'a>(
@@ -1338,6 +2082,146 @@ fn optional_u64(
         Some(value) => value.as_u64().map(Some).ok_or_else(|| {
             JsonRpcError::invalid_params(format!("{field} must be a non-negative integer")).into()
         }),
+    }
+}
+
+fn required_u64(
+    values: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<u64, ToolCallError> {
+    values.get(field).and_then(Value::as_u64).ok_or_else(|| {
+        JsonRpcError::invalid_params(format!("{field} must be a non-negative integer")).into()
+    })
+}
+
+fn optional_positive_u64(
+    values: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<Option<u64>, ToolCallError> {
+    let Some(value) = optional_u64(values, field)? else {
+        return Ok(None);
+    };
+    if value == 0 {
+        return Err(JsonRpcError::invalid_params(format!("{field} must be at least 1")).into());
+    }
+    Ok(Some(value))
+}
+
+fn required_positive_u64(
+    values: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<u64, ToolCallError> {
+    let value = required_u64(values, field)?;
+    if value == 0 {
+        return Err(JsonRpcError::invalid_params(format!("{field} must be at least 1")).into());
+    }
+    Ok(value)
+}
+
+fn optional_usize(
+    values: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<Option<usize>, ToolCallError> {
+    let Some(value) = optional_u64(values, field)? else {
+        return Ok(None);
+    };
+    usize::try_from(value)
+        .with_context(|| format!("{field} must fit in usize"))
+        .map(Some)
+        .map_err(ToolCallError::Tool)
+}
+
+fn optional_non_empty_string<'a>(
+    values: &'a serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<Option<&'a str>, ToolCallError> {
+    match values.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let raw = value.as_str().ok_or_else(|| {
+                JsonRpcError::invalid_params(format!("{field} must be a non-empty string"))
+            })?;
+            trim_no_control_non_empty(raw, field).map(Some)
+        }
+    }
+}
+
+fn optional_string_allow_empty<'a>(
+    values: &'a serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<Option<&'a str>, ToolCallError> {
+    match values.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(JsonRpcError::invalid_params(format!("{field} must be a string")).into()),
+    }
+}
+
+fn optional_string_list(
+    values: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<Option<Vec<String>>, ToolCallError> {
+    match values.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(|s| s.to_string()).ok_or_else(|| {
+                    JsonRpcError::invalid_params(format!("{field} must be an array of strings"))
+                        .into()
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, ToolCallError>>()
+            .map(Some),
+        Some(_) => {
+            Err(JsonRpcError::invalid_params(format!("{field} must be an array of strings")).into())
+        }
+    }
+}
+
+fn optional_session_id_arg(
+    arguments: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<Option<SessionId>, ToolCallError> {
+    match optional_non_empty_string(arguments, field)? {
+        None => Ok(None),
+        Some(raw) => SessionId::new(raw)
+            .with_context(|| format!("validating {field}"))
+            .map(Some)
+            .map_err(ToolCallError::Tool),
+    }
+}
+
+fn parse_channel_id_str(raw: &str, field: &str) -> std::result::Result<ChannelId, ToolCallError> {
+    let trimmed = trim_no_control_non_empty(raw, field)?;
+    let normalized = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    ChannelId::parse(normalized)
+        .with_context(|| format!("validating {field}"))
+        .map_err(ToolCallError::Tool)
+}
+
+fn channel_id_arg(
+    arguments: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<ChannelId, ToolCallError> {
+    let raw = required_string(arguments, field)?;
+    parse_channel_id_str(raw, field)
+}
+
+fn optional_channel_id_arg(
+    arguments: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<Option<ChannelId>, ToolCallError> {
+    match optional_non_empty_string(arguments, field)? {
+        None => Ok(None),
+        Some(raw) => parse_channel_id_str(raw, field).map(Some),
+    }
+}
+
+fn actor_spec_from_optional_session(session_id: Option<SessionId>) -> ChatActorSpec {
+    match session_id {
+        Some(sid) => ChatActorSpec::for_session(sid),
+        None => ChatActorSpec::for_human(None),
     }
 }
 
@@ -1456,6 +2340,11 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc;
+    use triage_core::chat::{
+        ChatAuthorKind, ChatChannel, ChatMemberProfile, ChatMention, ChatMessage, ChatPresence,
+        ChatReadMessagesResponse, ChatSendMessageResponse, ChatSignal, ChatSignalResponse,
+        ChatWaitResponse,
+    };
     use triage_core::session::{
         AttachSessionRequest, AttachSessionResponse, CompletedSession, InputLeaseRequest,
         LeaseChange, RailLayout, ResizeSessionRequest, SessionEventReceiver, SessionMessage,
@@ -1469,6 +2358,20 @@ mod tests {
         snapshot_error: Option<&'static str>,
         failing_snapshot_session: Option<(&'static str, &'static str)>,
         inbox: RefCell<Vec<SessionMessage>>,
+        chat_channels: RefCell<Vec<ChatChannel>>,
+        chat_messages: RefCell<Vec<ChatMessage>>,
+        chat_members: RefCell<Vec<ChatMemberProfile>>,
+        last_register: Rc<RefCell<Option<ChatRegisterProfileRequest>>>,
+        last_list_channels: Rc<RefCell<Option<ChatListChannelsRequest>>>,
+        last_create_channel: Rc<RefCell<Option<ChatCreateChannelRequest>>>,
+        last_open_dm: Rc<RefCell<Option<ChatOpenDmRequest>>>,
+        last_join_leave: Rc<RefCell<Option<ChatJoinLeaveChannelRequest>>>,
+        last_send: Rc<RefCell<Option<ChatSendMessageRequest>>>,
+        last_read: Rc<RefCell<Option<ChatReadMessagesRequest>>>,
+        last_wait: Rc<RefCell<Option<ChatWaitRequest>>>,
+        last_signal: Rc<RefCell<Option<ChatSignalRequest>>>,
+        last_mark_read: Rc<RefCell<Option<ChatMarkReadRequest>>>,
+        last_search: Rc<RefCell<Option<ChatSearchRequest>>>,
         labels: HashMap<String, String>,
         layout_error: bool,
         starts: Rc<RefCell<Vec<StartSessionRequest>>>,
@@ -1512,6 +2415,32 @@ mod tests {
                 snapshot_error: None,
                 failing_snapshot_session: None,
                 inbox: RefCell::new(Vec::new()),
+                chat_channels: RefCell::new(vec![ChatChannel {
+                    id: ChannelId::default(),
+                    name: "general".to_string(),
+                    kind: ChannelKind::Public,
+                    topic: Some("General coordination".to_string()),
+                    repo_root: None,
+                    member_ids: vec!["human".to_string(), "session:session-1".to_string()],
+                    last_message_id: 0,
+                    last_activity_ms: 1_700_000_000_000,
+                    unread_count: 0,
+                    unread_mention_count: 0,
+                    archived: false,
+                }]),
+                chat_messages: RefCell::new(Vec::new()),
+                chat_members: RefCell::new(Vec::new()),
+                last_register: Rc::new(RefCell::new(None)),
+                last_list_channels: Rc::new(RefCell::new(None)),
+                last_create_channel: Rc::new(RefCell::new(None)),
+                last_open_dm: Rc::new(RefCell::new(None)),
+                last_join_leave: Rc::new(RefCell::new(None)),
+                last_send: Rc::new(RefCell::new(None)),
+                last_read: Rc::new(RefCell::new(None)),
+                last_wait: Rc::new(RefCell::new(None)),
+                last_signal: Rc::new(RefCell::new(None)),
+                last_mark_read: Rc::new(RefCell::new(None)),
+                last_search: Rc::new(RefCell::new(None)),
                 labels: HashMap::new(),
                 layout_error: false,
                 starts: Rc::new(RefCell::new(Vec::new())),
@@ -1712,6 +2641,265 @@ mod tests {
                 visible_rows: self.snapshot.visible_rows.clone(),
             })
         }
+
+        fn chat_register_profile(
+            &self,
+            request: ChatRegisterProfileRequest,
+        ) -> Result<ChatMemberProfile> {
+            *self.last_register.borrow_mut() = Some(request.clone());
+            let actor_id = request.actor.canonical_actor_id();
+            let handle = request.handle.unwrap_or_else(|| "session-1".to_string());
+            let profile = ChatMemberProfile {
+                actor_id: actor_id.clone(),
+                kind: ChatAuthorKind::Agent,
+                session_id: request.actor.session_id,
+                agent_kind: None,
+                handle,
+                role: request.role,
+                presence: ChatPresence::IdleReady,
+                joined_channels: vec![ChannelId::default()],
+                updated_at_ms: 1_700_000_000_000,
+            };
+            let mut members = self.chat_members.borrow_mut();
+            members.retain(|m| m.actor_id != actor_id);
+            members.push(profile.clone());
+            Ok(profile)
+        }
+
+        fn chat_list_members(&self) -> Result<Vec<ChatMemberProfile>> {
+            Ok(self.chat_members.borrow().clone())
+        }
+
+        fn chat_list_channels(&self, request: ChatListChannelsRequest) -> Result<Vec<ChatChannel>> {
+            *self.last_list_channels.borrow_mut() = Some(request.clone());
+            Ok(self
+                .chat_channels
+                .borrow()
+                .iter()
+                .filter(|c| request.include_archived || !c.archived)
+                .cloned()
+                .collect())
+        }
+
+        fn chat_create_channel(&self, request: ChatCreateChannelRequest) -> Result<ChatChannel> {
+            *self.last_create_channel.borrow_mut() = Some(request.clone());
+            let id = ChannelId::new(triage_core::chat::normalize_channel_slug(&request.name)?)?;
+            let mut member_ids = vec![request.creator.canonical_actor_id()];
+            member_ids.extend(request.member_targets);
+            let ch = ChatChannel {
+                id: id.clone(),
+                name: id.as_str().to_string(),
+                kind: request.kind.unwrap_or(ChannelKind::Public),
+                topic: request.topic,
+                repo_root: None,
+                member_ids,
+                last_message_id: 0,
+                last_activity_ms: 1_700_000_000_000,
+                unread_count: 0,
+                unread_mention_count: 0,
+                archived: false,
+            };
+            self.chat_channels.borrow_mut().push(ch.clone());
+            Ok(ch)
+        }
+
+        fn chat_open_dm(&self, request: ChatOpenDmRequest) -> Result<ChatChannel> {
+            *self.last_open_dm.borrow_mut() = Some(request.clone());
+            let mut participants = vec![request.requester.canonical_actor_id()];
+            participants.extend(request.targets);
+            let id = triage_core::chat::direct_channel_id(&participants)?;
+            let ch = ChatChannel {
+                id,
+                name: "DM".to_string(),
+                kind: ChannelKind::Direct,
+                topic: None,
+                repo_root: None,
+                member_ids: participants,
+                last_message_id: 0,
+                last_activity_ms: 1_700_000_000_000,
+                unread_count: 0,
+                unread_mention_count: 0,
+                archived: false,
+            };
+            self.chat_channels.borrow_mut().push(ch.clone());
+            Ok(ch)
+        }
+
+        fn chat_join_leave_channel(
+            &self,
+            request: ChatJoinLeaveChannelRequest,
+        ) -> Result<ChatChannel> {
+            *self.last_join_leave.borrow_mut() = Some(request.clone());
+            let mut channels = self.chat_channels.borrow_mut();
+            let ch = channels
+                .iter_mut()
+                .find(|c| c.id == request.channel_id)
+                .ok_or_else(|| anyhow::anyhow!("unknown channel"))?;
+            let actor_id = request.actor.canonical_actor_id();
+            if request.join && !ch.member_ids.contains(&actor_id) {
+                ch.member_ids.push(actor_id);
+            } else if !request.join {
+                ch.member_ids.retain(|id| id != &actor_id);
+            }
+            Ok(ch.clone())
+        }
+
+        fn chat_send_message(
+            &self,
+            request: ChatSendMessageRequest,
+        ) -> Result<ChatSendMessageResponse> {
+            *self.last_send.borrow_mut() = Some(request.clone());
+            let id = self.chat_messages.borrow().len() as u64 + 1;
+            let msg = ChatMessage {
+                id,
+                channel_id: request.channel_id,
+                thread_root_id: request.thread_root_id,
+                also_broadcast_to_channel: request.also_broadcast_to_channel,
+                author_id: request.sender.canonical_actor_id(),
+                author_handle: "session-1".to_string(),
+                author_kind: ChatAuthorKind::Agent,
+                author_session_id: request.sender.session_id,
+                body: request.body,
+                mentions: request
+                    .mentions
+                    .into_iter()
+                    .map(|token| ChatMention {
+                        token,
+                        actor_id: None,
+                    })
+                    .collect(),
+                signals: Vec::new(),
+                reply_count: 0,
+                latest_reply_at_ms: None,
+                created_at_ms: 1_700_000_000_000 + id,
+            };
+            self.chat_messages.borrow_mut().push(msg.clone());
+            Ok(ChatSendMessageResponse {
+                message: msg,
+                woke_session_ids: if request.wake.unwrap_or(false) {
+                    vec![SessionId::new("session-2")?]
+                } else {
+                    Vec::new()
+                },
+            })
+        }
+
+        fn chat_read_messages(
+            &self,
+            request: ChatReadMessagesRequest,
+        ) -> Result<ChatReadMessagesResponse> {
+            *self.last_read.borrow_mut() = Some(request.clone());
+            let ch = self
+                .chat_channels
+                .borrow()
+                .iter()
+                .find(|c| c.id == request.channel_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("unknown channel {}", request.channel_id))?;
+            let mut msgs: Vec<ChatMessage> = self
+                .chat_messages
+                .borrow()
+                .iter()
+                .filter(|m| m.channel_id == request.channel_id)
+                .filter(|m| {
+                    request
+                        .thread_root_id
+                        .is_none_or(|root| m.id == root || m.thread_root_id == Some(root))
+                })
+                .filter(|m| request.after_id.is_none_or(|after| m.id > after))
+                .filter(|m| request.before_id.is_none_or(|before| m.id < before))
+                .cloned()
+                .collect();
+            let limit = request.limit.unwrap_or(50);
+            let has_more = msgs.len() > limit;
+            if msgs.len() > limit {
+                msgs.truncate(limit);
+            }
+            Ok(ChatReadMessagesResponse {
+                channel: ch,
+                last_read_id: msgs.last().map_or(0, |m| m.id),
+                messages: msgs,
+                has_more,
+            })
+        }
+
+        fn chat_wait(&self, request: ChatWaitRequest) -> Result<ChatWaitResponse> {
+            *self.last_wait.borrow_mut() = Some(request.clone());
+            let msgs: Vec<ChatMessage> = self
+                .chat_messages
+                .borrow()
+                .iter()
+                .filter(|m| {
+                    request
+                        .channel_id
+                        .as_ref()
+                        .is_none_or(|cid| cid == &m.channel_id)
+                })
+                .filter(|m| {
+                    request
+                        .thread_root_id
+                        .is_none_or(|root| m.id == root || m.thread_root_id == Some(root))
+                })
+                .filter(|m| request.after_id.is_none_or(|after| m.id > after))
+                .cloned()
+                .collect();
+            Ok(ChatWaitResponse {
+                latest_id: msgs.last().map_or(0, |m| m.id),
+                messages: msgs,
+            })
+        }
+
+        fn chat_signal(&self, request: ChatSignalRequest) -> Result<ChatSignalResponse> {
+            *self.last_signal.borrow_mut() = Some(request.clone());
+            let mut msgs = self.chat_messages.borrow_mut();
+            let msg = msgs
+                .iter_mut()
+                .find(|m| m.channel_id == request.channel_id && m.id == request.message_id)
+                .ok_or_else(|| anyhow::anyhow!("unknown message"))?;
+            if request.remove {
+                let actor_id = request.actor.canonical_actor_id();
+                msg.signals
+                    .retain(|s| !(s.kind == request.signal && s.actor_id == actor_id));
+            } else {
+                msg.signals.push(ChatSignal {
+                    kind: request.signal,
+                    actor_id: request.actor.canonical_actor_id(),
+                    actor_handle: "session-1".to_string(),
+                    note: request.note,
+                    updated_at_ms: 1_700_000_000_010,
+                });
+            }
+            Ok(ChatSignalResponse {
+                applied: true,
+                message: msg.clone(),
+                existing_claim_holder: None,
+            })
+        }
+
+        fn chat_mark_read(&self, request: ChatMarkReadRequest) -> Result<ChatChannel> {
+            *self.last_mark_read.borrow_mut() = Some(request.clone());
+            let mut ch = self
+                .chat_channels
+                .borrow()
+                .iter()
+                .find(|c| c.id == request.channel_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("unknown channel {}", request.channel_id))?;
+            ch.last_message_id = request.last_read_id.unwrap_or(ch.last_message_id);
+            Ok(ch)
+        }
+
+        fn chat_search(&self, request: ChatSearchRequest) -> Result<Vec<ChatMessage>> {
+            *self.last_search.borrow_mut() = Some(request.clone());
+            let needle = request.query.unwrap_or_default().to_ascii_lowercase();
+            Ok(self
+                .chat_messages
+                .borrow()
+                .iter()
+                .filter(|m| needle.is_empty() || m.body.to_ascii_lowercase().contains(&needle))
+                .cloned()
+                .collect())
+        }
     }
 
     #[test]
@@ -1805,7 +2993,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 26);
         assert_eq!(tools[0]["name"], "list_sessions");
         let names = tools
             .iter()
@@ -1824,6 +3012,13 @@ mod tests {
                 "wait_for_session_message",
                 "wait_for_sessions",
                 "ack_session_messages",
+                "chat_identity",
+                "chat_channels",
+                "chat_send",
+                "chat_read",
+                "chat_wait",
+                "chat_signal",
+                "chat_search",
                 "list_templates",
                 "list_hosts",
                 "list_worker_profiles",
@@ -3065,5 +4260,612 @@ mod tests {
             .unwrap();
         assert_eq!(start_local["isError"], false);
         assert_eq!(local_starts.borrow().len(), 1);
+    }
+
+    #[test]
+    fn chat_tools_round_trip_and_validate_arguments() {
+        let api = RecordingApi::new();
+        let server = McpServer::new(api.clone());
+
+        let ident = call_tool(
+            &server,
+            "chat_identity",
+            json!({
+                "session_id": "session-1",
+                "handle": "backend",
+                "role": "Rust API"
+            }),
+        );
+        assert_eq!(ident["structuredContent"]["profile"]["handle"], "backend");
+        assert_eq!(
+            ident["structuredContent"]["members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let reg = api.last_register.borrow().clone().unwrap();
+        assert_eq!(
+            reg.actor,
+            ChatActorSpec::for_session(SessionId::new("session-1").unwrap())
+        );
+        assert_eq!(reg.handle.as_deref(), Some("backend"));
+        assert_eq!(reg.role.as_deref(), Some("Rust API"));
+
+        let created = call_tool(
+            &server,
+            "chat_channels",
+            json!({
+                "action": "create",
+                "session_id": "session-1",
+                "name": "#API Contract",
+                "kind": "repo",
+                "topic": "Coordinate changes",
+                "member_targets": ["session-2"]
+            }),
+        );
+        assert_eq!(
+            created["structuredContent"]["channel"]["id"],
+            "api-contract"
+        );
+        let create_req = api.last_create_channel.borrow().clone().unwrap();
+        assert_eq!(create_req.kind, Some(ChannelKind::Repo));
+        assert_eq!(create_req.topic.as_deref(), Some("Coordinate changes"));
+        assert_eq!(create_req.member_targets, vec!["session-2".to_string()]);
+        assert_eq!(
+            create_req.creator,
+            ChatActorSpec::for_session(SessionId::new("session-1").unwrap())
+        );
+
+        let listed = call_tool(
+            &server,
+            "chat_channels",
+            json!({
+                "include_archived": true
+            }),
+        );
+        assert_eq!(
+            listed["structuredContent"]["channels"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let list_req = api.last_list_channels.borrow().clone().unwrap();
+        assert_eq!(list_req.viewer, ChatActorSpec::for_human(None));
+        assert!(list_req.include_archived);
+
+        let sent = call_tool(
+            &server,
+            "chat_send",
+            json!({
+                "channel_id": "#api-contract",
+                "from_session_id": "session-1",
+                "body": "Ready for review",
+                "mentions": ["frontend"],
+                "wake": true
+            }),
+        );
+        assert_eq!(sent["structuredContent"]["message"]["id"], 1);
+        assert_eq!(
+            sent["structuredContent"]["woke_session_ids"],
+            json!(["session-2"])
+        );
+        let send_req = api.last_send.borrow().clone().unwrap();
+        assert_eq!(send_req.channel_id.as_str(), "api-contract");
+        assert_eq!(
+            send_req.sender,
+            ChatActorSpec::for_session(SessionId::new("session-1").unwrap())
+        );
+        assert_eq!(send_req.mentions, vec!["frontend".to_string()]);
+        assert_eq!(send_req.wake, Some(true));
+
+        let reply = call_tool(
+            &server,
+            "chat_send",
+            json!({
+                "channel_id": "api-contract",
+                "session_id": "session-1",
+                "body": "Thread update",
+                "thread_root_id": 1,
+                "also_broadcast_to_channel": true
+            }),
+        );
+        assert_eq!(reply["structuredContent"]["message"]["id"], 2);
+        let reply_req = api.last_send.borrow().clone().unwrap();
+        assert_eq!(reply_req.thread_root_id, Some(1));
+        assert!(reply_req.also_broadcast_to_channel);
+
+        let sig = call_tool(
+            &server,
+            "chat_signal",
+            json!({
+                "channel_id": "api-contract",
+                "message_id": 1,
+                "session_id": "session-1",
+                "signal": "claim",
+                "note": "taking PR",
+                "exclusive_claim": true
+            }),
+        );
+        assert_eq!(sig["structuredContent"]["applied"], true);
+        let sig_req = api.last_signal.borrow().clone().unwrap();
+        assert_eq!(sig_req.note.as_deref(), Some("taking PR"));
+        assert!(!sig_req.remove);
+        assert!(sig_req.exclusive_claim);
+
+        let un_sig = call_tool(
+            &server,
+            "chat_signal",
+            json!({
+                "channel_id": "api-contract",
+                "message_id": 1,
+                "session_id": "session-1",
+                "signal": "claim",
+                "remove": true
+            }),
+        );
+        assert_eq!(un_sig["structuredContent"]["applied"], true);
+        assert!(api.last_signal.borrow().as_ref().unwrap().remove);
+
+        let read = call_tool(
+            &server,
+            "chat_read",
+            json!({
+                "channel_id": "#api-contract",
+                "session_id": "session-1",
+                "thread_root_id": 1,
+                "after_id": 1,
+                "before_id": 3,
+                "unread_only": false,
+                "limit": 10,
+                "mark_read": true
+            }),
+        );
+        assert_eq!(read["structuredContent"]["channel"]["id"], "api-contract");
+        assert_eq!(
+            read["structuredContent"]["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let read_req = api.last_read.borrow().clone().unwrap();
+        assert_eq!(read_req.channel_id.as_str(), "api-contract");
+        assert_eq!(read_req.thread_root_id, Some(1));
+        assert_eq!(read_req.after_id, Some(1));
+        assert_eq!(read_req.before_id, Some(3));
+        assert_eq!(read_req.limit, Some(10));
+        assert!(read_req.mark_read);
+
+        let marked = call_tool(
+            &server,
+            "chat_read",
+            json!({
+                "channel_id": "api-contract",
+                "session_id": "session-1",
+                "mark_only": true,
+                "last_read_id": 2
+            }),
+        );
+        assert_eq!(marked["structuredContent"]["channel"]["last_message_id"], 2);
+        assert_eq!(
+            api.last_mark_read.borrow().as_ref().unwrap().last_read_id,
+            Some(2)
+        );
+
+        let waited = call_tool(
+            &server,
+            "chat_wait",
+            json!({
+                "session_id": "session-1",
+                "channel_id": "api-contract",
+                "thread_root_id": 1,
+                "mentions_only": true,
+                "after_id": 1,
+                "mark_read": true,
+                "timeout_ms": 100
+            }),
+        );
+        assert_eq!(waited["structuredContent"]["latest_id"], 2);
+        let wait_req = api.last_wait.borrow().clone().unwrap();
+        assert_eq!(wait_req.thread_root_id, Some(1));
+        assert!(wait_req.mentions_only);
+        assert_eq!(wait_req.after_id, Some(1));
+        assert!(wait_req.mark_read);
+        assert_eq!(wait_req.timeout_ms, 100);
+
+        let found = call_tool(
+            &server,
+            "chat_search",
+            json!({
+                "query": "review",
+                "session_id": "session-1",
+                "channel_id": "api-contract",
+                "author": "session-1",
+                "mention": "frontend",
+                "signal": "claim",
+                "since_ms": 1_700_000_000_000u64,
+                "limit": 15
+            }),
+        );
+        assert_eq!(
+            found["structuredContent"]["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let search_req = api.last_search.borrow().clone().unwrap();
+        assert_eq!(
+            search_req.viewer,
+            ChatActorSpec::for_session(SessionId::new("session-1").unwrap())
+        );
+        assert_eq!(search_req.channel_id.unwrap().as_str(), "api-contract");
+        assert_eq!(search_req.author.as_deref(), Some("session-1"));
+        assert_eq!(search_req.mention.as_deref(), Some("frontend"));
+        assert_eq!(search_req.signal, Some(ChatSignalKind::Claim));
+        assert_eq!(search_req.since_ms, Some(1_700_000_000_000));
+        assert_eq!(search_req.limit, Some(15));
+    }
+
+    fn assert_invalid_params(server: &McpServer<RecordingApi>, name: &str, arguments: Value) {
+        let err = server
+            .handle(JsonRpcRequest {
+                id: JsonRpcId::Request(json!(format!("invalid-{name}"))),
+                method: "tools/call".to_string(),
+                params: Some(json!({
+                    "name": name,
+                    "arguments": arguments
+                })),
+            })
+            .expect("response")
+            .error
+            .unwrap_or_else(|| panic!("expected invalid_params error for {name}"));
+        assert_eq!(
+            err.code, -32602,
+            "unexpected error code for {name}: {err:?}"
+        );
+    }
+
+    #[test]
+    fn chat_tools_validate_boundaries_actions_and_guards() {
+        let api = RecordingApi::new();
+        let server = McpServer::new(api.clone());
+
+        // chat_identity modes & missing session_id guards.
+        let ro = call_tool(
+            &server,
+            "chat_identity",
+            json!({ "include_members": false }),
+        );
+        assert!(ro["structuredContent"]["profile"].is_null());
+        assert!(ro["structuredContent"]["members"].is_null());
+        assert_invalid_params(&server, "chat_identity", json!({ "handle": "nope" }));
+        assert_invalid_params(&server, "chat_identity", json!({ "role": "worker" }));
+
+        // chat_channels actions (dm, open_dm, join, leave) & omitted session_id/unknown action.
+        let dm = call_tool(
+            &server,
+            "chat_channels",
+            json!({
+                "action": "dm",
+                "session_id": "session-1",
+                "targets": ["session-2"]
+            }),
+        );
+        let dm_id = dm["structuredContent"]["channel"]["id"].as_str().unwrap();
+        assert!(dm_id.starts_with("dm-"));
+
+        let open_dm = call_tool(
+            &server,
+            "chat_channels",
+            json!({
+                "action": "open_dm",
+                "session_id": "session-1",
+                "target": "human"
+            }),
+        );
+        assert!(
+            open_dm["structuredContent"]["channel"]["id"]
+                .as_str()
+                .is_some()
+        );
+        assert_eq!(
+            api.last_open_dm.borrow().as_ref().unwrap().targets,
+            vec!["human".to_string()]
+        );
+
+        call_tool(
+            &server,
+            "chat_channels",
+            json!({ "action": "join", "session_id": "session-1", "channel_id": "#general" }),
+        );
+        assert!(api.last_join_leave.borrow().as_ref().unwrap().join);
+        call_tool(
+            &server,
+            "chat_channels",
+            json!({ "action": "leave", "session_id": "session-1", "channel_id": "general" }),
+        );
+        assert!(!api.last_join_leave.borrow().as_ref().unwrap().join);
+
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "create", "name": "room" }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "dm", "targets": ["a"] }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "open_dm", "target": "a" }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "join", "channel_id": "general" }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "dm", "session_id": "session-1" }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "create", "session_id": "session-1", "name": "room", "kind": "private" }),
+        );
+        assert_invalid_params(&server, "chat_channels", json!({ "action": "bogus" }));
+
+        // >= 1 ID bounds across send, read, wait, signal + limit/timeout/conflict guards.
+        assert_invalid_params(
+            &server,
+            "chat_send",
+            json!({ "channel_id": "general", "session_id": "session-1", "body": "hi", "thread_root_id": 0 }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_read",
+            json!({ "channel_id": "general", "thread_root_id": 0 }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_read",
+            json!({ "channel_id": "general", "before_id": 0 }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_read",
+            json!({ "channel_id": "general", "limit": 0 }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_read",
+            json!({ "channel_id": "general", "limit": CHAT_MAX_READ_LIMIT + 1 }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_read",
+            json!({ "channel_id": "general", "mark_read": true }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_read",
+            json!({ "channel_id": "general", "mark_only": true }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_read",
+            json!({ "channel_id": "general", "unread_only": true }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_read",
+            json!({ "channel_id": "general", "last_read_id": 1 }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_read",
+            json!({ "channel_id": "general", "session_id": "session-1", "mark_only": true, "limit": 5 }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_wait",
+            json!({ "session_id": "session-1", "thread_root_id": 0 }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_wait",
+            json!({ "session_id": "session-1", "timeout_ms": CHAT_MAX_WAIT_TIMEOUT_MS + 1 }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_signal",
+            json!({ "channel_id": "general", "message_id": 0, "session_id": "session-1", "signal": "ack" }),
+        );
+        assert_invalid_params(&server, "chat_search", json!({ "limit": 0 }));
+        assert_invalid_params(
+            &server,
+            "chat_search",
+            json!({ "limit": CHAT_MAX_SEARCH_LIMIT + 1 }),
+        );
+    }
+
+    #[test]
+    fn chat_tools_trim_spaces_and_reject_control_chars() {
+        let api = RecordingApi::new();
+        let server = McpServer::new(api.clone());
+
+        // Spaces around session_id and channel_id are trimmed symmetrically across all chat tools.
+        let sent = call_tool(
+            &server,
+            "chat_send",
+            json!({
+                "channel_id": " #general ",
+                "from_session_id": " session-1 ",
+                "body": "line 1\nline 2"
+            }),
+        );
+        assert_eq!(sent["isError"], false);
+        let send_req = api.last_send.borrow().clone().unwrap();
+        assert_eq!(send_req.channel_id.as_str(), "general");
+        assert_eq!(
+            send_req.sender,
+            ChatActorSpec::for_session(SessionId::new("session-1").unwrap())
+        );
+        assert_eq!(send_req.body, "line 1\nline 2");
+
+        let waited = call_tool(
+            &server,
+            "chat_wait",
+            json!({
+                "session_id": " session-1 ",
+                "channel_id": " general ",
+                "timeout_ms": 10
+            }),
+        );
+        assert_eq!(waited["isError"], false);
+        let wait_req = api.last_wait.borrow().clone().unwrap();
+        assert_eq!(
+            wait_req.actor,
+            ChatActorSpec::for_session(SessionId::new("session-1").unwrap())
+        );
+        assert_eq!(wait_req.channel_id.unwrap().as_str(), "general");
+
+        let signaled = call_tool(
+            &server,
+            "chat_signal",
+            json!({
+                "channel_id": " #general ",
+                "message_id": 1,
+                "session_id": " session-1 ",
+                "signal": " ack ",
+                "note": "line 1\nline 2"
+            }),
+        );
+        assert_eq!(signaled["isError"], false);
+        let sig_req = api.last_signal.borrow().clone().unwrap();
+        assert_eq!(sig_req.channel_id.as_str(), "general");
+        assert_eq!(
+            sig_req.actor,
+            ChatActorSpec::for_session(SessionId::new("session-1").unwrap())
+        );
+        assert_eq!(sig_req.signal, ChatSignalKind::Ack);
+        assert_eq!(sig_req.note.as_deref(), Some("line 1\nline 2"));
+
+        let read = call_tool(
+            &server,
+            "chat_read",
+            json!({
+                "channel_id": " #general ",
+                "session_id": " session-1 "
+            }),
+        );
+        assert_eq!(read["isError"], false);
+        let read_req = api.last_read.borrow().clone().unwrap();
+        assert_eq!(read_req.channel_id.as_str(), "general");
+        assert_eq!(
+            read_req.viewer,
+            ChatActorSpec::for_session(SessionId::new("session-1").unwrap())
+        );
+
+        let searched = call_tool(
+            &server,
+            "chat_search",
+            json!({
+                "session_id": " session-1 ",
+                "channel_id": " general ",
+                "signal": " ack "
+            }),
+        );
+        assert_eq!(searched["isError"], false);
+        let search_req = api.last_search.borrow().clone().unwrap();
+        assert_eq!(
+            search_req.viewer,
+            ChatActorSpec::for_session(SessionId::new("session-1").unwrap())
+        );
+        assert_eq!(search_req.channel_id.unwrap().as_str(), "general");
+        assert_eq!(search_req.signal, Some(ChatSignalKind::Ack));
+
+        // Leading/trailing/embedded control characters must be rejected with -32602 invalid_params.
+        for bad_sid in ["\tsession-1\n", "session-1\r", "\n", "\x1bsession-1"] {
+            assert_invalid_params(
+                &server,
+                "chat_send",
+                json!({ "channel_id": "general", "from_session_id": bad_sid, "body": "hi" }),
+            );
+            assert_invalid_params(
+                &server,
+                "chat_send",
+                json!({ "channel_id": "general", "session_id": bad_sid, "body": "hi" }),
+            );
+            assert_invalid_params(&server, "chat_wait", json!({ "session_id": bad_sid }));
+            assert_invalid_params(
+                &server,
+                "chat_signal",
+                json!({ "channel_id": "general", "message_id": 1, "session_id": bad_sid, "signal": "ack" }),
+            );
+            assert_invalid_params(
+                &server,
+                "chat_read",
+                json!({ "channel_id": "general", "session_id": bad_sid }),
+            );
+            assert_invalid_params(&server, "chat_identity", json!({ "session_id": bad_sid }));
+            assert_invalid_params(
+                &server,
+                "chat_channels",
+                json!({ "action": "list", "session_id": bad_sid }),
+            );
+            assert_invalid_params(&server, "chat_search", json!({ "session_id": bad_sid }));
+        }
+
+        for bad_ch in [
+            "general\n",
+            "\tgeneral\r",
+            "\n",
+            "\x1bgeneral",
+            "\t#general",
+        ] {
+            assert_invalid_params(
+                &server,
+                "chat_send",
+                json!({ "channel_id": bad_ch, "from_session_id": "session-1", "body": "hi" }),
+            );
+            assert_invalid_params(
+                &server,
+                "chat_wait",
+                json!({ "session_id": "session-1", "channel_id": bad_ch }),
+            );
+            assert_invalid_params(
+                &server,
+                "chat_signal",
+                json!({ "channel_id": bad_ch, "message_id": 1, "session_id": "session-1", "signal": "ack" }),
+            );
+            assert_invalid_params(&server, "chat_read", json!({ "channel_id": bad_ch }));
+            assert_invalid_params(&server, "chat_search", json!({ "channel_id": bad_ch }));
+        }
+
+        assert_invalid_params(&server, "chat_search", json!({ "signal": "\tack\n" }));
+        assert_invalid_params(
+            &server,
+            "chat_signal",
+            json!({
+                "channel_id": "general",
+                "message_id": 1,
+                "session_id": "session-1",
+                "signal": "ack",
+                "note": "bad\x1bnote"
+            }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_identity",
+            json!({ "session_id": "session-1", "handle": "agent\n" }),
+        );
+        assert_invalid_params(&server, "chat_channels", json!({ "action": "list\n" }));
     }
 }

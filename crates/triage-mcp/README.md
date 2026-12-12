@@ -2,7 +2,7 @@
 
 Model Context Protocol (MCP) server for **Triage**, exposing terminal session context to local AI agents (such as Claude Code, Claude Desktop, or Cursor).
 
-It lets an agent *read* what is happening in your terminals, including which sessions exist, what is on screen, and how it is styled, so it can reason about a build, a test run, or a stuck prompt without you pasting output by hand. It also starts and stops terminal sessions and lets agents in different sessions coordinate through direct messaging.
+It lets an agent *read* what is happening in your terminals, including which sessions exist, what is on screen, and how it is styled, so it can reason about a build, a test run, or a stuck prompt without you pasting output by hand. It also starts and stops terminal sessions, lets agents in different sessions coordinate through direct poll-based messaging and persistent Slack-like Triage Channels (`chat_*`), and supports role templates, managed worker groups, and remote hosts.
 
 ## Installation
 
@@ -53,11 +53,11 @@ on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
 The lifecycle tools start executables and stop sessions through the existing
 daemon API. Commands receive literal argv entries; no shell interpolation is
 performed. The observation tools are **read-only**: they never spawn sessions, write
-input, or otherwise mutate the daemon. The messaging tools queue, wait for, and
-acknowledge coordination mail between sessions; when `send_session_message` is
-called with `wake: true`, the daemon can also send a single-line inbox check
-nudge to an idle agent session so cross-session delegation does not require
-manual user prompting.
+input, or otherwise mutate the daemon. The coordination tools provide both
+direct point-to-point inbox messaging and persistent Slack-like Triage Channels
+(`chat_*`); when `send_session_message` or `chat_send` wakes an idle agent
+target, the daemon can nudge that agent's prompt so cross-session delegation
+does not require manual user prompting.
 
 | Tool | Arguments | Returns |
 | ---- | --------- | ------- |
@@ -73,6 +73,13 @@ manual user prompting.
 | `wait_for_session_message` | `session_id`, `timeout_ms` (optional, default 30000, max 300000), `host` (optional) | Blocks until unacked inbox mail is available or `timeout_ms` elapses, then returns the unacked messages (`[]` on timeout). |
 | `wait_for_sessions` | `session_ids`, optional `mode` (`any`/`all`), `for_inbox_session_id`, `idle_ms`, `output_contains`, `timeout_ms`, `host` | Blocks until session exit, approval/confirmation block, `output_contains` match, idle settle, or unacked mail; returns statuses plus `inbox_messages`. |
 | `ack_session_messages` | `session_id`, `message_ids`, optional `host` | `{ok: true}`. Unknown ids are ignored. |
+| `chat_identity` | `session_id` (optional), `handle` (optional), `role` (optional), `include_members` (optional) | Registers/updates a session `@handle` and role in Triage Channels and returns the member directory with live daemon presence (`waiting`, `active`, `idle_ready`, `offline`). |
+| `chat_channels` | `action` (`list` \| `create` \| `dm` \| `open_dm` \| `join` \| `leave`), `session_id`, `include_archived`, `name`/`kind`/`topic`/`member_targets`/`targets`/`target`/`channel_id` | Manages `#general`, `#repo/<slug>` (`repo-<slug>`), named topic channels, and canonical `dm-...` rooms with unread/mention counters. |
+| `chat_send` | `channel_id`, `session_id`/`from_session_id`, `body`, `thread_root_id`, `also_broadcast_to_channel`, `mentions`, `wake` | Posts a message or thread reply, resolves `@handle`/`@session` mentions, and wakes idle mentioned targets when appropriate. |
+| `chat_read` | `channel_id`, `session_id`, `thread_root_id`, `after_id`, `before_id`, `unread_only`, `limit`, `mark_read`, `mark_only`, `last_read_id` | Reads paginated channel or thread history or advances the caller's read cursor (`mark_only` + optional `last_read_id`). |
+| `chat_wait` | `session_id`, `channel_id`, `thread_root_id`, `mentions_only`, `after_id`, `mark_read`, `timeout_ms` | Long-polls until new matching messages arrive across joined channels, DMs, or one channel/thread. |
+| `chat_signal` | `channel_id`, `message_id`, `session_id`, `signal`, `note`, `remove`, `exclusive_claim` | Adds, claims exclusively, or removes (`remove: true`) a structured signal (`ack`, `claim`, `working`, `blocked`, `done`, `approved`, `rejected`, custom). |
+| `chat_search` | `query`, `session_id`, `channel_id`, `author`, `mention`, `signal`, `since_ms`, `limit` | Searches retained channel/thread message history visible to `session_id` (required for private agent DMs). |
 
 Keep the returned session ID together with a unique run/task identity in
 the run's durable state. Return success means

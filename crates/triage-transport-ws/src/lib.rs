@@ -6,6 +6,13 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use triage_core::chat::{
+    ChatChannel, ChatCreateChannelRequest, ChatJoinLeaveChannelRequest, ChatListChannelsRequest,
+    ChatMarkReadRequest, ChatMemberProfile, ChatMessage, ChatOpenDmRequest,
+    ChatReadMessagesRequest, ChatReadMessagesResponse, ChatRegisterProfileRequest,
+    ChatSearchRequest, ChatSendMessageRequest, ChatSendMessageResponse, ChatSignalRequest,
+    ChatSignalResponse,
+};
 use triage_core::judge::SessionJudgePolicy;
 use triage_core::session::{
     AttachSessionRequest, AttachSessionResponse, ClientId, CompletedSession,
@@ -252,48 +259,74 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
         !self.authenticator.require_pairing() || self.authenticated
     }
 
-    pub fn handle_text_message(&mut self, message: &str) -> String {
-        let response = match serde_json::from_str::<Value>(message) {
-            Ok(value) => {
-                let id = request_id_from_value(&value);
-                match serde_json::from_value::<ClientMessage>(value) {
-                    Ok(message) => self.handle_message(message),
-                    Err(error) => ServerMessage::Error {
-                        id,
-                        error: ProtocolError::new("invalid_request", error.to_string()),
-                    },
-                }
-            }
-            Err(error) => ServerMessage::Error {
-                id: None,
-                error: ProtocolError::new("invalid_json", error.to_string()),
-            },
-        };
+    fn unauthorized_if_unauthenticated(
+        &self,
+        id: &Option<Value>,
+        auth_exempt: bool,
+    ) -> Option<ServerMessage> {
+        if !self.is_authenticated() && !auth_exempt {
+            Some(ServerMessage::Error {
+                id: id.clone(),
+                error: ProtocolError::new("unauthorized", TransportError::Unauthorized.to_string()),
+            })
+        } else {
+            None
+        }
+    }
 
+    pub fn handle_text_message(&mut self, message: &str) -> String {
+        let response = self
+            .process_text_message(message, false)
+            .expect("non-optional text message handler must always return a response");
         serialize_server_message(&response)
     }
 
     /// Handles a JSON text message, returning `None` for fire-and-forget
     /// `AckTerminalSync` frames that omit `id` and succeed cleanly.
     pub fn handle_text_message_optional(&mut self, message: &str) -> Option<String> {
+        self.process_text_message(message, true)
+            .map(|response| serialize_server_message(&response))
+    }
+
+    fn process_text_message(&mut self, message: &str, suppress_ack: bool) -> Option<ServerMessage> {
         let response = match serde_json::from_str::<Value>(message) {
             Ok(value) => {
                 let id = request_id_from_value(&value);
-                match serde_json::from_value::<ClientMessage>(value) {
-                    Ok(parsed) => {
-                        let is_fire_and_forget_ack = is_absent_id(&parsed.id)
-                            && matches!(parsed.request, ClientRequest::AckTerminalSync { .. });
-                        let resp = self.handle_message(parsed);
-                        if is_fire_and_forget_ack && matches!(resp, ServerMessage::Response { .. })
-                        {
-                            return None;
+                let msg_type = value.get("type").and_then(Value::as_str);
+                let auth_exempt = matches!(
+                    msg_type,
+                    Some("hello" | "pairing_challenge" | "pair" | "pair_via_tailscale")
+                );
+                if let Some(err) = self.unauthorized_if_unauthenticated(&id, auth_exempt) {
+                    err
+                } else {
+                    match serde_json::from_value::<ClientMessage>(value) {
+                        Ok(parsed) => {
+                            if let Err(error) =
+                                flatbuffers_proto::validate_chat_client_request(&parsed.request)
+                            {
+                                ServerMessage::Error { id, error }
+                            } else {
+                                let is_fire_and_forget_ack = suppress_ack
+                                    && is_absent_id(&parsed.id)
+                                    && matches!(
+                                        parsed.request,
+                                        ClientRequest::AckTerminalSync { .. }
+                                    );
+                                let resp = self.handle_message(parsed);
+                                if is_fire_and_forget_ack
+                                    && matches!(resp, ServerMessage::Response { .. })
+                                {
+                                    return None;
+                                }
+                                resp
+                            }
                         }
-                        resp
+                        Err(error) => ServerMessage::Error {
+                            id,
+                            error: ProtocolError::new("invalid_request", error.to_string()),
+                        },
                     }
-                    Err(error) => ServerMessage::Error {
-                        id,
-                        error: ProtocolError::new("invalid_request", error.to_string()),
-                    },
                 }
             }
             Err(error) => ServerMessage::Error {
@@ -302,7 +335,7 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
             },
         };
 
-        Some(serialize_server_message(&response))
+        Some(response)
     }
 
     pub fn handle_binary_message(&mut self, message: &[u8]) -> Vec<u8> {
@@ -315,9 +348,21 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                     .id()
                     .filter(|s| !s.is_empty())
                     .map(|s| Value::String(s.to_string()));
-                match flatbuffers_proto::parse_client_message(fb_msg) {
-                    Ok(parsed) => self.handle_message(parsed),
-                    Err(error) => ServerMessage::Error { id, error },
+                let payload_type = fb_msg.payload_type();
+                let auth_exempt = matches!(
+                    payload_type,
+                    triage_core::generated::triage::generated::ClientRequestPayload::HelloRequest
+                        | triage_core::generated::triage::generated::ClientRequestPayload::PairingChallengeRequest
+                        | triage_core::generated::triage::generated::ClientRequestPayload::PairRequest
+                        | triage_core::generated::triage::generated::ClientRequestPayload::PairViaTailscaleRequest
+                );
+                if let Some(err) = self.unauthorized_if_unauthenticated(&id, auth_exempt) {
+                    err
+                } else {
+                    match flatbuffers_proto::parse_client_message(fb_msg) {
+                        Ok(parsed) => self.handle_message(parsed),
+                        Err(error) => ServerMessage::Error { id, error },
+                    }
                 }
             }
             Err(error) => ServerMessage::Error {
@@ -341,18 +386,31 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                     .id()
                     .filter(|s| !s.is_empty())
                     .map(|s| Value::String(s.to_string()));
-                match flatbuffers_proto::parse_client_message(fb_msg) {
-                    Ok(parsed) => {
-                        let is_fire_and_forget_ack = is_absent_id(&parsed.id)
-                            && matches!(parsed.request, ClientRequest::AckTerminalSync { .. });
-                        let resp = self.handle_message(parsed);
-                        if is_fire_and_forget_ack && matches!(resp, ServerMessage::Response { .. })
-                        {
-                            return None;
+                let payload_type = fb_msg.payload_type();
+                let auth_exempt = matches!(
+                    payload_type,
+                    triage_core::generated::triage::generated::ClientRequestPayload::HelloRequest
+                        | triage_core::generated::triage::generated::ClientRequestPayload::PairingChallengeRequest
+                        | triage_core::generated::triage::generated::ClientRequestPayload::PairRequest
+                        | triage_core::generated::triage::generated::ClientRequestPayload::PairViaTailscaleRequest
+                );
+                if let Some(err) = self.unauthorized_if_unauthenticated(&id, auth_exempt) {
+                    err
+                } else {
+                    match flatbuffers_proto::parse_client_message(fb_msg) {
+                        Ok(parsed) => {
+                            let is_fire_and_forget_ack = is_absent_id(&parsed.id)
+                                && matches!(parsed.request, ClientRequest::AckTerminalSync { .. });
+                            let resp = self.handle_message(parsed);
+                            if is_fire_and_forget_ack
+                                && matches!(resp, ServerMessage::Response { .. })
+                            {
+                                return None;
+                            }
+                            resp
                         }
-                        resp
+                        Err(error) => ServerMessage::Error { id, error },
                     }
-                    Err(error) => ServerMessage::Error { id, error },
                 }
             }
             Err(error) => ServerMessage::Error {
@@ -379,7 +437,7 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                 };
                 ServerMessage::Error {
                     id,
-                    error: ProtocolError::new(code, error.to_string()),
+                    error: ProtocolError::new(code, format!("{error:#}")),
                 }
             }
         }
@@ -696,6 +754,7 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                     self.terminal_sync_subs.clear();
                     self.session_to_sync_sub.clear();
                     self.pending_events.clear();
+                    self.global_rx = None;
                 }
 
                 let update = self.api.server_update_info();
@@ -1188,6 +1247,50 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                 }
                 Ok(ServerResult::Unit)
             }
+            ClientRequest::ChatRegisterProfile { request } => {
+                let profile = self.api.chat_register_profile(request)?;
+                Ok(ServerResult::ChatMemberProfile { profile })
+            }
+            ClientRequest::ChatListMembers => {
+                let members = self.api.chat_list_members()?;
+                Ok(ServerResult::ChatMembers { members })
+            }
+            ClientRequest::ChatListChannels { request } => {
+                let channels = self.api.chat_list_channels(request)?;
+                Ok(ServerResult::ChatChannels { channels })
+            }
+            ClientRequest::ChatCreateChannel { request } => {
+                let channel = self.api.chat_create_channel(request)?;
+                Ok(ServerResult::ChatChannel { channel })
+            }
+            ClientRequest::ChatOpenDm { request } => {
+                let channel = self.api.chat_open_dm(request)?;
+                Ok(ServerResult::ChatChannel { channel })
+            }
+            ClientRequest::ChatJoinLeaveChannel { request } => {
+                let channel = self.api.chat_join_leave_channel(request)?;
+                Ok(ServerResult::ChatChannel { channel })
+            }
+            ClientRequest::ChatSendMessage { request } => {
+                let response = self.api.chat_send_message(request)?;
+                Ok(ServerResult::ChatSendMessage { response })
+            }
+            ClientRequest::ChatReadMessages { request } => {
+                let response = self.api.chat_read_messages(request)?;
+                Ok(ServerResult::ChatReadMessages { response })
+            }
+            ClientRequest::ChatSignal { request } => {
+                let response = self.api.chat_signal(request)?;
+                Ok(ServerResult::ChatSignal { response })
+            }
+            ClientRequest::ChatMarkRead { request } => {
+                let channel = self.api.chat_mark_read(request)?;
+                Ok(ServerResult::ChatChannel { channel })
+            }
+            ClientRequest::ChatSearch { request } => {
+                let messages = self.api.chat_search(request)?;
+                Ok(ServerResult::ChatMessages { messages })
+            }
         }
     }
 
@@ -1448,6 +1551,37 @@ pub enum ClientRequest {
         subscription_id: SubscriptionId,
         frame_seq: u64,
     },
+    ChatRegisterProfile {
+        request: ChatRegisterProfileRequest,
+    },
+    ChatListMembers,
+    ChatListChannels {
+        request: ChatListChannelsRequest,
+    },
+    ChatCreateChannel {
+        request: ChatCreateChannelRequest,
+    },
+    ChatOpenDm {
+        request: ChatOpenDmRequest,
+    },
+    ChatJoinLeaveChannel {
+        request: ChatJoinLeaveChannelRequest,
+    },
+    ChatSendMessage {
+        request: ChatSendMessageRequest,
+    },
+    ChatReadMessages {
+        request: ChatReadMessagesRequest,
+    },
+    ChatSignal {
+        request: ChatSignalRequest,
+    },
+    ChatMarkRead {
+        request: ChatMarkReadRequest,
+    },
+    ChatSearch {
+        request: ChatSearchRequest,
+    },
 }
 
 /// One session's current snippet, as carried in [`ServerResult::SessionSnippets`].
@@ -1590,6 +1724,18 @@ pub enum ServerMessage {
     SessionTerminated {
         session_id: SessionId,
     },
+    /// Connection-wide push: a new chat message or thread reply was posted.
+    ChatMessagePosted {
+        message: ChatMessage,
+    },
+    /// Connection-wide push: an existing chat message's replies or signals changed.
+    ChatMessageUpdated {
+        message: ChatMessage,
+    },
+    /// Connection-wide push: a channel's metadata, membership, or unread state changed.
+    ChatChannelUpdated {
+        channel: ChatChannel,
+    },
 }
 
 impl ServerMessage {
@@ -1609,6 +1755,9 @@ impl ServerMessage {
             ServerMessage::SessionCustomLabelUpdated { .. } => "session_custom_label_updated",
             ServerMessage::SessionStarted { .. } => "session_started",
             ServerMessage::SessionTerminated { .. } => "session_terminated",
+            ServerMessage::ChatMessagePosted { .. } => "chat_message_posted",
+            ServerMessage::ChatMessageUpdated { .. } => "chat_message_updated",
+            ServerMessage::ChatChannelUpdated { .. } => "chat_channel_updated",
         }
     }
 }
@@ -1722,6 +1871,30 @@ pub enum ServerResult {
     },
     FetchTerminalRows {
         response: FetchTerminalRowsResponse,
+    },
+    ChatMemberProfile {
+        profile: ChatMemberProfile,
+    },
+    ChatMembers {
+        members: Vec<ChatMemberProfile>,
+    },
+    ChatChannels {
+        channels: Vec<ChatChannel>,
+    },
+    ChatChannel {
+        channel: ChatChannel,
+    },
+    ChatSendMessage {
+        response: ChatSendMessageResponse,
+    },
+    ChatReadMessages {
+        response: ChatReadMessagesResponse,
+    },
+    ChatSignal {
+        response: ChatSignalResponse,
+    },
+    ChatMessages {
+        messages: Vec<ChatMessage>,
     },
 }
 
@@ -2090,6 +2263,8 @@ mod tests {
         set_custom_label_calls: SetCustomLabelCalls,
         terminal_seqno: Arc<Mutex<usize>>,
         hold_sync_update: Arc<Mutex<bool>>,
+        chat_requests: Arc<Mutex<Vec<ClientRequest>>>,
+        force_dm_error: bool,
     }
 
     impl SessionApi for FakeSessionApi {
@@ -2323,6 +2498,230 @@ mod tests {
                 compression: 1,
                 payload: vec![9, 8, 7, 6],
             })
+        }
+        fn chat_register_profile(
+            &self,
+            request: ChatRegisterProfileRequest,
+        ) -> Result<ChatMemberProfile> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ChatRegisterProfile {
+                    request: request.clone(),
+                });
+            Ok(ChatMemberProfile {
+                actor_id: request.actor.canonical_actor_id(),
+                kind: triage_core::chat::ChatAuthorKind::Human,
+                session_id: request.actor.session_id,
+                agent_kind: Some(triage_core::agent::AgentKind::Claude),
+                handle: request.handle.unwrap_or_else(|| "human".to_string()),
+                role: request.role,
+                presence: triage_core::chat::ChatPresence::Active,
+                joined_channels: vec![triage_core::chat::ChannelId::default()],
+                updated_at_ms: 1_700_000_000_000,
+            })
+        }
+
+        fn chat_list_members(&self) -> Result<Vec<ChatMemberProfile>> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ChatListMembers);
+            Ok(vec![ChatMemberProfile {
+                actor_id: "human".to_string(),
+                kind: triage_core::chat::ChatAuthorKind::Human,
+                session_id: None,
+                agent_kind: None,
+                handle: "human".to_string(),
+                role: Some("operator".to_string()),
+                presence: triage_core::chat::ChatPresence::Active,
+                joined_channels: vec![triage_core::chat::ChannelId::default()],
+                updated_at_ms: 1_700_000_000_000,
+            }])
+        }
+
+        fn chat_list_channels(&self, request: ChatListChannelsRequest) -> Result<Vec<ChatChannel>> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ChatListChannels {
+                    request: request.clone(),
+                });
+            Ok(vec![sample_chat_channel()])
+        }
+
+        fn chat_create_channel(&self, request: ChatCreateChannelRequest) -> Result<ChatChannel> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ChatCreateChannel {
+                    request: request.clone(),
+                });
+            let mut ch = sample_chat_channel();
+            ch.id = triage_core::chat::ChannelId::new(triage_core::chat::normalize_channel_slug(
+                &request.name,
+            )?)?;
+            ch.name = request.name;
+            ch.topic = request.topic;
+            Ok(ch)
+        }
+
+        fn chat_open_dm(&self, request: ChatOpenDmRequest) -> Result<ChatChannel> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ChatOpenDm {
+                    request: request.clone(),
+                });
+            if self.force_dm_error {
+                return Err(anyhow::anyhow!("root cause missing user")
+                    .context("outer chat_open_dm failure"));
+            }
+            let mut ch = sample_chat_channel();
+            ch.id = triage_core::chat::ChannelId::new("dm-human--session_s1")?;
+            ch.kind = triage_core::chat::ChannelKind::Direct;
+            ch.name = request.targets.join(", ");
+            Ok(ch)
+        }
+
+        fn chat_join_leave_channel(
+            &self,
+            request: ChatJoinLeaveChannelRequest,
+        ) -> Result<ChatChannel> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ChatJoinLeaveChannel {
+                    request: request.clone(),
+                });
+            let mut ch = sample_chat_channel();
+            ch.id = request.channel_id;
+            Ok(ch)
+        }
+
+        fn chat_send_message(
+            &self,
+            request: ChatSendMessageRequest,
+        ) -> Result<ChatSendMessageResponse> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ChatSendMessage {
+                    request: request.clone(),
+                });
+            let mut msg = sample_chat_message();
+            msg.channel_id = request.channel_id;
+            msg.thread_root_id = request.thread_root_id;
+            msg.also_broadcast_to_channel = request.also_broadcast_to_channel;
+            msg.body = request.body;
+            Ok(ChatSendMessageResponse {
+                message: msg,
+                woke_session_ids: vec![SessionId::new("session-2")?],
+            })
+        }
+
+        fn chat_read_messages(
+            &self,
+            request: ChatReadMessagesRequest,
+        ) -> Result<ChatReadMessagesResponse> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ChatReadMessages {
+                    request: request.clone(),
+                });
+            Ok(ChatReadMessagesResponse {
+                channel: sample_chat_channel(),
+                messages: vec![sample_chat_message()],
+                last_read_id: 42,
+                has_more: false,
+            })
+        }
+
+        fn chat_signal(&self, request: ChatSignalRequest) -> Result<ChatSignalResponse> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ChatSignal {
+                    request: request.clone(),
+                });
+            let mut msg = sample_chat_message();
+            msg.signals.push(triage_core::chat::ChatSignal {
+                kind: request.signal,
+                actor_id: request.actor.canonical_actor_id(),
+                actor_handle: "human".to_string(),
+                note: request.note,
+                updated_at_ms: 1_700_000_000_123,
+            });
+            Ok(ChatSignalResponse {
+                applied: true,
+                message: msg,
+                existing_claim_holder: None,
+            })
+        }
+
+        fn chat_mark_read(&self, request: ChatMarkReadRequest) -> Result<ChatChannel> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ChatMarkRead {
+                    request: request.clone(),
+                });
+            let mut ch = sample_chat_channel();
+            ch.id = request.channel_id;
+            Ok(ch)
+        }
+
+        fn chat_search(&self, request: ChatSearchRequest) -> Result<Vec<ChatMessage>> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ChatSearch { request });
+            Ok(vec![sample_chat_message()])
+        }
+    }
+
+    fn sample_chat_channel() -> ChatChannel {
+        ChatChannel {
+            id: triage_core::chat::ChannelId::default(),
+            name: "general".to_string(),
+            kind: triage_core::chat::ChannelKind::Public,
+            topic: Some("General chat".to_string()),
+            repo_root: Some("/repo".to_string()),
+            member_ids: vec!["human".to_string(), "session:s1".to_string()],
+            last_message_id: 42,
+            last_activity_ms: 1_700_000_000_500,
+            unread_count: 1,
+            unread_mention_count: 1,
+            archived: false,
+        }
+    }
+
+    fn sample_chat_message() -> ChatMessage {
+        ChatMessage {
+            id: 42,
+            channel_id: triage_core::chat::ChannelId::default(),
+            thread_root_id: Some(7),
+            also_broadcast_to_channel: true,
+            author_id: "session:s1".to_string(),
+            author_handle: "backend".to_string(),
+            author_kind: triage_core::chat::ChatAuthorKind::Agent,
+            author_session_id: Some(SessionId::new("s1").unwrap()),
+            body: "@human check PR".to_string(),
+            mentions: vec![triage_core::chat::ChatMention {
+                token: "human".to_string(),
+                actor_id: Some("human".to_string()),
+            }],
+            signals: vec![triage_core::chat::ChatSignal {
+                kind: triage_core::chat::ChatSignalKind::Custom("lgtm".to_string()),
+                actor_id: "human".to_string(),
+                actor_handle: "human".to_string(),
+                note: Some("looks good".to_string()),
+                updated_at_ms: 1_700_000_000_600,
+            }],
+            reply_count: 2,
+            latest_reply_at_ms: Some(1_700_000_000_700),
+            created_at_ms: 1_700_000_000_500,
         }
     }
 
@@ -3567,6 +3966,15 @@ mod tests {
                 last_input_ms: 0,
             },
             ServerMessage::SessionTerminated { session_id: sid },
+            ServerMessage::ChatMessagePosted {
+                message: sample_chat_message(),
+            },
+            ServerMessage::ChatMessageUpdated {
+                message: sample_chat_message(),
+            },
+            ServerMessage::ChatChannelUpdated {
+                channel: sample_chat_channel(),
+            },
         ];
         for msg in samples {
             let wire = serde_json::to_value(&msg).expect("serialize ServerMessage");
@@ -4369,5 +4777,1567 @@ mod tests {
                 "expected strictly increasing event_seq, got {seqs:?}"
             );
         }
+    }
+
+    #[test]
+    fn flatbuffers_and_json_chat_requests_and_pushes_roundtrip() {
+        let mut conn = WebSocketSessionConnection::new(FakeSessionApi::default());
+        let requests = [
+            (
+                "r-prof",
+                ClientRequest::ChatRegisterProfile {
+                    request: ChatRegisterProfileRequest {
+                        actor: triage_core::chat::ChatActorSpec::for_human(None),
+                        handle: Some("human".to_string()),
+                        role: Some("operator".to_string()),
+                    },
+                },
+            ),
+            ("r-mems", ClientRequest::ChatListMembers),
+            (
+                "r-chs",
+                ClientRequest::ChatListChannels {
+                    request: ChatListChannelsRequest::default(),
+                },
+            ),
+            (
+                "r-create",
+                ClientRequest::ChatCreateChannel {
+                    request: ChatCreateChannelRequest {
+                        name: "api-work".to_string(),
+                        kind: Some(triage_core::chat::ChannelKind::Public),
+                        topic: Some("API".to_string()),
+                        creator: triage_core::chat::ChatActorSpec::for_human(None),
+                        member_targets: vec!["@human".to_string()],
+                    },
+                },
+            ),
+            (
+                "r-dm",
+                ClientRequest::ChatOpenDm {
+                    request: ChatOpenDmRequest {
+                        requester: triage_core::chat::ChatActorSpec::for_human(None),
+                        targets: vec!["session-1".to_string()],
+                    },
+                },
+            ),
+            (
+                "r-join",
+                ClientRequest::ChatJoinLeaveChannel {
+                    request: ChatJoinLeaveChannelRequest {
+                        channel_id: triage_core::chat::ChannelId::default(),
+                        actor: triage_core::chat::ChatActorSpec::for_human(None),
+                        join: true,
+                    },
+                },
+            ),
+            (
+                "r-send",
+                ClientRequest::ChatSendMessage {
+                    request: ChatSendMessageRequest {
+                        channel_id: triage_core::chat::ChannelId::default(),
+                        thread_root_id: Some(7),
+                        also_broadcast_to_channel: true,
+                        sender: triage_core::chat::ChatActorSpec::for_human(None),
+                        body: "Hello @s1".to_string(),
+                        mentions: vec!["s1".to_string()],
+                        wake: Some(true),
+                    },
+                },
+            ),
+            (
+                "r-read",
+                ClientRequest::ChatReadMessages {
+                    request: ChatReadMessagesRequest {
+                        channel_id: triage_core::chat::ChannelId::default(),
+                        thread_root_id: None,
+                        viewer: triage_core::chat::ChatActorSpec::for_human(None),
+                        after_id: Some(1),
+                        before_id: None,
+                        unread_only: false,
+                        limit: Some(50),
+                        mark_read: true,
+                    },
+                },
+            ),
+            (
+                "r-sig",
+                ClientRequest::ChatSignal {
+                    request: ChatSignalRequest {
+                        channel_id: triage_core::chat::ChannelId::default(),
+                        message_id: 42,
+                        actor: triage_core::chat::ChatActorSpec::for_human(None),
+                        signal: triage_core::chat::ChatSignalKind::Claim,
+                        note: Some("taking it".to_string()),
+                        remove: false,
+                        exclusive_claim: true,
+                    },
+                },
+            ),
+            (
+                "r-mark",
+                ClientRequest::ChatMarkRead {
+                    request: ChatMarkReadRequest {
+                        channel_id: triage_core::chat::ChannelId::default(),
+                        viewer: triage_core::chat::ChatActorSpec::for_human(None),
+                        last_read_id: Some(42),
+                    },
+                },
+            ),
+            (
+                "r-search",
+                ClientRequest::ChatSearch {
+                    request: ChatSearchRequest {
+                        query: Some("PR".to_string()),
+                        ..Default::default()
+                    },
+                },
+            ),
+        ];
+
+        let expected_channel = sample_chat_channel();
+        let expected_message = sample_chat_message();
+        for (id, request) in requests {
+            let client_msg = ClientMessage {
+                id: Some(json!(id)),
+                request: request.clone(),
+            };
+            // FlatBuffers roundtrip: verify exact decoded ClientRequest AND ServerResult variants.
+            let fb_req = flatbuffers_proto::serialize_client_message(&client_msg);
+            let fb_resp = conn.handle_binary_message(&fb_req);
+            match flatbuffers_proto::parse_fb_server_message_borrowed(&fb_resp).unwrap() {
+                flatbuffers_proto::ServerMessageBorrowed::Response { id: got_id, result } => {
+                    assert_eq!(got_id, Some(id));
+                    match (&request, result) {
+                        (
+                            ClientRequest::ChatRegisterProfile { .. },
+                            flatbuffers_proto::ServerResultBorrowed::ChatMemberProfile(p),
+                        ) => {
+                            assert_eq!(p.actor_id, "human");
+                            assert_eq!(p.handle, "human");
+                            assert_eq!(p.role.as_deref(), Some("operator"));
+                        }
+                        (
+                            ClientRequest::ChatListMembers,
+                            flatbuffers_proto::ServerResultBorrowed::ChatMembers(ms),
+                        ) => {
+                            assert_eq!(ms.len(), 1);
+                            assert_eq!(ms[0].actor_id, "human");
+                        }
+                        (
+                            ClientRequest::ChatListChannels { .. },
+                            flatbuffers_proto::ServerResultBorrowed::ChatChannels(chs),
+                        ) => {
+                            assert_eq!(chs, vec![expected_channel.clone()]);
+                        }
+                        (
+                            ClientRequest::ChatCreateChannel { request },
+                            flatbuffers_proto::ServerResultBorrowed::ChatChannel(ch),
+                        ) => {
+                            assert_eq!(ch.name, request.name);
+                            assert_eq!(ch.topic, request.topic);
+                        }
+                        (
+                            ClientRequest::ChatOpenDm { .. },
+                            flatbuffers_proto::ServerResultBorrowed::ChatChannel(ch),
+                        ) => {
+                            assert_eq!(ch.kind, triage_core::chat::ChannelKind::Direct);
+                            assert_eq!(ch.name, "session-1");
+                        }
+                        (
+                            ClientRequest::ChatJoinLeaveChannel { request },
+                            flatbuffers_proto::ServerResultBorrowed::ChatChannel(ch),
+                        ) => {
+                            assert_eq!(ch.id, request.channel_id);
+                        }
+                        (
+                            ClientRequest::ChatSendMessage { request },
+                            flatbuffers_proto::ServerResultBorrowed::ChatSendMessage(resp),
+                        ) => {
+                            assert_eq!(resp.message.body, request.body);
+                            assert_eq!(resp.message.thread_root_id, request.thread_root_id);
+                            assert_eq!(resp.woke_session_ids.len(), 1);
+                        }
+                        (
+                            ClientRequest::ChatReadMessages { .. },
+                            flatbuffers_proto::ServerResultBorrowed::ChatReadMessages(resp),
+                        ) => {
+                            assert_eq!(resp.channel, expected_channel);
+                            assert_eq!(resp.messages, vec![expected_message.clone()]);
+                            assert_eq!(resp.last_read_id, 42);
+                            assert!(!resp.has_more);
+                        }
+                        (
+                            ClientRequest::ChatSignal { request },
+                            flatbuffers_proto::ServerResultBorrowed::ChatSignal(resp),
+                        ) => {
+                            assert!(resp.applied);
+                            assert_eq!(resp.message.signals.last().unwrap().kind, request.signal);
+                            assert_eq!(resp.message.signals.last().unwrap().note, request.note);
+                        }
+                        (
+                            ClientRequest::ChatMarkRead { request },
+                            flatbuffers_proto::ServerResultBorrowed::ChatChannel(ch),
+                        ) => {
+                            assert_eq!(ch.id, request.channel_id);
+                        }
+                        (
+                            ClientRequest::ChatSearch { .. },
+                            flatbuffers_proto::ServerResultBorrowed::ChatMessages(msgs),
+                        ) => {
+                            assert_eq!(msgs, vec![expected_message.clone()]);
+                        }
+                        (req, res) => panic!("mismatched FB result for {req:?}: {res:?}"),
+                    }
+                }
+                other => panic!("unexpected FB response for {id}: {other:?}"),
+            }
+
+            // JSON roundtrip: verify exact decoded ClientRequest & ServerResult match.
+            let json_req = serde_json::to_string(&client_msg).unwrap();
+            let json_resp = conn.handle_text_message(&json_req);
+            let parsed_json: ServerMessage = serde_json::from_str(&json_resp).unwrap();
+            match parsed_json {
+                ServerMessage::Response { id: got_id, .. } => {
+                    assert_eq!(got_id, Some(json!(id)));
+                }
+                other => panic!("unexpected JSON response for {id}: {other:?}"),
+            }
+
+            let recorded = conn.api.chat_requests.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0], request);
+            assert_eq!(recorded[1], request);
+            drop(recorded);
+            conn.api.chat_requests.lock().unwrap().clear();
+        }
+
+        // Push notifications FlatBuffers and JSON roundtrip (strict per-variant match).
+        let posted = ServerMessage::ChatMessagePosted {
+            message: expected_message.clone(),
+        };
+        let posted_fb = flatbuffers_proto::serialize_server_message(&posted);
+        assert_eq!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&posted_fb).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::ChatMessagePosted(expected_message.clone())
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&serde_json::to_string(&posted).unwrap())
+                .unwrap(),
+            posted
+        );
+
+        let updated = ServerMessage::ChatMessageUpdated {
+            message: expected_message.clone(),
+        };
+        let updated_fb = flatbuffers_proto::serialize_server_message(&updated);
+        assert_eq!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&updated_fb).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::ChatMessageUpdated(expected_message)
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&serde_json::to_string(&updated).unwrap())
+                .unwrap(),
+            updated
+        );
+
+        let ch_updated = ServerMessage::ChatChannelUpdated {
+            channel: expected_channel.clone(),
+        };
+        let ch_fb = flatbuffers_proto::serialize_server_message(&ch_updated);
+        assert_eq!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&ch_fb).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::ChatChannelUpdated(expected_channel)
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&serde_json::to_string(&ch_updated).unwrap())
+                .unwrap(),
+            ch_updated
+        );
+    }
+
+    #[test]
+    fn chat_wire_validation_boundaries_and_negative_paths() {
+        use flatbuffers::FlatBufferBuilder;
+        use triage_core::generated::triage::generated as fb;
+
+        let mut conn = WebSocketSessionConnection::new(FakeSessionApi::default());
+
+        // Plain-string custom/uppercase signal strings over JSON + FlatBuffers.
+        let json_signal_msg = r#"{
+            "type": "chat_signal",
+            "id": "sig-1",
+            "request": {
+                "channel_id": "general",
+                "message_id": 10,
+                "signal": "LGTM",
+                "remove": false,
+                "exclusive_claim": false
+            }
+        }"#;
+        let json_sig_resp: ServerMessage =
+            serde_json::from_str(&conn.handle_text_message(json_signal_msg)).unwrap();
+        assert!(matches!(json_sig_resp, ServerMessage::Response { .. }));
+        let last_req = conn.api.chat_requests.lock().unwrap().pop().unwrap();
+        assert!(matches!(
+            last_req,
+            ClientRequest::ChatSignal {
+                request: ChatSignalRequest {
+                    signal: triage_core::chat::ChatSignalKind::Custom(ref s),
+                    ..
+                }
+            } if s == "lgtm"
+        ));
+
+        // Omitted actor defaults cleanly on ChatRegisterProfile and ChatJoinLeaveChannel JSON.
+        let omitted_actor_prof = r#"{
+            "type": "chat_register_profile",
+            "id": "prof-omit",
+            "request": { "handle": "human" }
+        }"#;
+        let prof_resp: ServerMessage =
+            serde_json::from_str(&conn.handle_text_message(omitted_actor_prof)).unwrap();
+        assert!(matches!(prof_resp, ServerMessage::Response { .. }));
+
+        // Sentinel distinction: limit: Some(0) preserves Some(0) over FlatBuffers.
+        let mut builder = FlatBufferBuilder::new();
+        let ch_off = builder.create_string("general");
+        let id_off = builder.create_string("lim-0");
+        let req_off = fb::ChatReadMessagesRequestTable::create(
+            &mut builder,
+            &fb::ChatReadMessagesRequestTableArgs {
+                channel_id: Some(ch_off),
+                has_limit: true,
+                limit: 0,
+                ..Default::default()
+            },
+        );
+        let msg_off = fb::ClientMessage::create(
+            &mut builder,
+            &fb::ClientMessageArgs {
+                id: Some(id_off),
+                payload_type: fb::ClientRequestPayload::ChatReadMessagesRequestTable,
+                payload: Some(req_off.as_union_value()),
+            },
+        );
+        builder.finish(msg_off, None);
+        let fb_lim0 = builder.finished_data().to_vec();
+        let _ = conn.handle_binary_message(&fb_lim0);
+        let last_read = conn.api.chat_requests.lock().unwrap().pop().unwrap();
+        assert!(matches!(
+            last_read,
+            ClientRequest::ChatReadMessages {
+                request: ChatReadMessagesRequest { limit: Some(0), .. }
+            }
+        ));
+
+        // has_role: false ignores non-null role field over FlatBuffers.
+        let mut builder = FlatBufferBuilder::new();
+        let id_off = builder.create_string("role-false");
+        let role_off = builder.create_string("should-be-ignored");
+        let req_off = fb::ChatRegisterProfileRequestTable::create(
+            &mut builder,
+            &fb::ChatRegisterProfileRequestTableArgs {
+                has_role: false,
+                role: Some(role_off),
+                ..Default::default()
+            },
+        );
+        let msg_off = fb::ClientMessage::create(
+            &mut builder,
+            &fb::ClientMessageArgs {
+                id: Some(id_off),
+                payload_type: fb::ClientRequestPayload::ChatRegisterProfileRequestTable,
+                payload: Some(req_off.as_union_value()),
+            },
+        );
+        builder.finish(msg_off, None);
+        let _ = conn.handle_binary_message(builder.finished_data());
+        let last_prof = conn.api.chat_requests.lock().unwrap().pop().unwrap();
+        assert!(matches!(
+            last_prof,
+            ClientRequest::ChatRegisterProfile {
+                request: ChatRegisterProfileRequest { role: None, .. }
+            }
+        ));
+
+        // Whitespace-only session_id in ChatActorSpec must fail rather than coerce to human,
+        // and handle_binary_message preserves fb_msg.id() on error.
+        let mut builder = FlatBufferBuilder::new();
+        let id_off = builder.create_string("bad-actor-1");
+        let bad_sid = builder.create_string("   ");
+        let actor_off = fb::ChatActorSpecTable::create(
+            &mut builder,
+            &fb::ChatActorSpecTableArgs {
+                session_id: Some(bad_sid),
+                client_id: None,
+            },
+        );
+        let list_off = fb::ChatListChannelsRequestTable::create(
+            &mut builder,
+            &fb::ChatListChannelsRequestTableArgs {
+                viewer: Some(actor_off),
+                include_archived: false,
+            },
+        );
+        let msg_off = fb::ClientMessage::create(
+            &mut builder,
+            &fb::ClientMessageArgs {
+                id: Some(id_off),
+                payload_type: fb::ClientRequestPayload::ChatListChannelsRequestTable,
+                payload: Some(list_off.as_union_value()),
+            },
+        );
+        builder.finish(msg_off, None);
+        let err_bytes = conn.handle_binary_message(builder.finished_data());
+        match flatbuffers_proto::parse_fb_server_message_borrowed(&err_bytes).unwrap() {
+            flatbuffers_proto::ServerMessageBorrowed::Error { id, error } => {
+                assert_eq!(id, Some("bad-actor-1"));
+                assert_eq!(error.code, "invalid_session_id");
+            }
+            other => panic!("expected error preserving id, got {other:?}"),
+        }
+
+        // Reject invalid channel_id & invalid signal over JSON.
+        let bad_json = r#"{"type":"chat_signal","id":"j-bad","request":{"channel_id":"Bad Channel!","message_id":1,"signal":"ack"}}"#;
+        let bad_resp: ServerMessage =
+            serde_json::from_str(&conn.handle_text_message(bad_json)).unwrap();
+        assert!(matches!(
+            bad_resp,
+            ServerMessage::Error {
+                id: Some(_),
+                error
+            } if error.code == "invalid_request"
+        ));
+
+        // Authenticated guard rejects unauthenticated FlatBuffers chat frames with id preserved.
+        let mut unauth_conn = WebSocketSessionConnection::with_authenticator(
+            FakeSessionApi::default(),
+            FakeAuthenticator {
+                require_pairing: true,
+                pairing_code: "123456".to_string(),
+                paired_token: "secret".to_string(),
+                client_id: ClientId::new("c1").unwrap(),
+            },
+        );
+        let unauth_resp = unauth_conn.handle_binary_message(&fb_lim0);
+        match flatbuffers_proto::parse_fb_server_message_borrowed(&unauth_resp).unwrap() {
+            flatbuffers_proto::ServerMessageBorrowed::Error { id, error } => {
+                assert_eq!(id, Some("lim-0"));
+                assert_eq!(error.code, "unauthorized");
+            }
+            other => panic!("expected unauthorized error, got {other:?}"),
+        }
+
+        // Outer pre-parse FlatBuffers auth gate rejects malformed non-exempt payloads
+        // as unauthorized before parse_client_message validation runs.
+        {
+            use flatbuffers::FlatBufferBuilder;
+            use triage_core::generated::triage::generated as fb;
+
+            let mut b = FlatBufferBuilder::new();
+            let id_off = b.create_string("unauth-fb-bad");
+            let bad_ch = b.create_string("Bad Channel!");
+            let req_off = fb::ChatMarkReadRequestTable::create(
+                &mut b,
+                &fb::ChatMarkReadRequestTableArgs {
+                    channel_id: Some(bad_ch),
+                    viewer: None,
+                    last_read_id: 0,
+                    has_last_read_id: false,
+                },
+            );
+            let msg_off = fb::ClientMessage::create(
+                &mut b,
+                &fb::ClientMessageArgs {
+                    id: Some(id_off),
+                    payload_type: fb::ClientRequestPayload::ChatMarkReadRequestTable,
+                    payload: Some(req_off.as_union_value()),
+                },
+            );
+            b.finish(msg_off, None);
+            let bad_unauth = unauth_conn.handle_binary_message(b.finished_data());
+            match flatbuffers_proto::parse_fb_server_message_borrowed(&bad_unauth).unwrap() {
+                flatbuffers_proto::ServerMessageBorrowed::Error { id, error } => {
+                    assert_eq!(id, Some("unauth-fb-bad"));
+                    assert_eq!(error.code, "unauthorized");
+                }
+                other => panic!("expected unauthorized error, got {other:?}"),
+            }
+        }
+
+        // handle_message preserves full anyhow cause chain.
+        let mut err_conn = WebSocketSessionConnection::new(FakeSessionApi {
+            force_dm_error: true,
+            ..Default::default()
+        });
+        let dm_err_resp = err_conn.handle_message(ClientMessage {
+            id: Some(json!("dm-err")),
+            request: ClientRequest::ChatOpenDm {
+                request: ChatOpenDmRequest {
+                    requester: triage_core::chat::ChatActorSpec::for_human(None),
+                    targets: vec!["nobody".to_string()],
+                },
+            },
+        });
+        match dm_err_resp {
+            ServerMessage::Error { error, .. } => {
+                assert!(error.message.contains("outer chat_open_dm failure"));
+                assert!(error.message.contains("root cause missing user"));
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn json_auth_gate_and_flatbuffers_validation_boundaries() {
+        use flatbuffers::FlatBufferBuilder;
+        use triage_core::generated::triage::generated as fb;
+
+        // Unauthenticated JSON requests return unauthorized with id preserved
+        // before schema deserialization, while auth-exempt handshake requests pass.
+        let mut unauth_conn = WebSocketSessionConnection::with_authenticator(
+            FakeSessionApi::default(),
+            FakeAuthenticator {
+                require_pairing: true,
+                pairing_code: "123456".to_string(),
+                paired_token: "secret".to_string(),
+                client_id: ClientId::new("c1").unwrap(),
+            },
+        );
+        for raw_json in [
+            r#"{"type":"chat_list_channels","id":"unauth-list","request":{}}"#,
+            r#"{"type":"chat_signal","id":"unauth-malformed","request":"not-an-object"}"#,
+            r#"{"type":"unknown_msg_type","id":"unauth-unknown"}"#,
+        ] {
+            let expected_id = serde_json::from_str::<Value>(raw_json).unwrap()["id"].clone();
+            let resp: ServerMessage =
+                serde_json::from_str(&unauth_conn.handle_text_message(raw_json)).unwrap();
+            match resp {
+                ServerMessage::Error { id, error } => {
+                    assert_eq!(id, Some(expected_id));
+                    assert_eq!(error.code, "unauthorized");
+                }
+                other => panic!("expected unauthorized error for {raw_json}, got {other:?}"),
+            }
+        }
+
+        // Auth-exempt Hello and Pair frames over both JSON and FlatBuffers succeed while unpaired.
+        let json_hello = r#"{"type":"hello","id":"h-json"}"#;
+        let hello_resp: ServerMessage =
+            serde_json::from_str(&unauth_conn.handle_text_message(json_hello)).unwrap();
+        assert!(matches!(
+            hello_resp,
+            ServerMessage::Response {
+                id: Some(ref v),
+                result: ServerResult::Hello { .. }
+            } if v == "h-json"
+        ));
+
+        let fb_hello = flatbuffers_proto::serialize_client_message(&ClientMessage {
+            id: Some(json!("h-fb")),
+            request: ClientRequest::Hello {
+                token: None,
+                client_id: None,
+            },
+        });
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(
+                &unauth_conn.handle_binary_message(&fb_hello)
+            )
+            .unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Response {
+                id: Some("h-fb"),
+                result: flatbuffers_proto::ServerResultBorrowed::Hello { .. }
+            }
+        ));
+
+        let fb_pair = flatbuffers_proto::serialize_client_message(&ClientMessage {
+            id: Some(json!("p-fb")),
+            request: ClientRequest::Pair {
+                code: "123456".to_string(),
+                client_id: ClientId::new("c1").unwrap(),
+            },
+        });
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(
+                &unauth_conn.handle_binary_message(&fb_pair)
+            )
+            .unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Response {
+                id: Some("p-fb"),
+                result: flatbuffers_proto::ServerResultBorrowed::Paired { .. }
+            }
+        ));
+        assert!(unauth_conn.is_authenticated());
+
+        // Authenticated validation boundaries & FlatBuffers decode paths.
+        let mut conn = WebSocketSessionConnection::new(FakeSessionApi::default());
+
+        // JSON ChatJoinLeaveChannel with omitted actor defaults to human; invalid signals rejected.
+        let join_omitted_actor = r#"{
+            "type": "chat_join_leave_channel",
+            "id": "jl-omit",
+            "request": { "channel_id": "general", "join": false }
+        }"#;
+        let jl_resp: ServerMessage =
+            serde_json::from_str(&conn.handle_text_message(join_omitted_actor)).unwrap();
+        assert!(matches!(jl_resp, ServerMessage::Response { .. }));
+        assert!(matches!(
+            conn.api.chat_requests.lock().unwrap().pop(),
+            Some(ClientRequest::ChatJoinLeaveChannel {
+                request: ChatJoinLeaveChannelRequest { actor, join: false, .. }
+            }) if actor == triage_core::chat::ChatActorSpec::for_human(None)
+        ));
+
+        for bad_signal_json in [
+            r#"{"type":"chat_signal","id":"s-nl","request":{"channel_id":"general","message_id":1,"signal":"ack\nnext"}}"#,
+            r#"{"type":"chat_signal","id":"s-empty","request":{"channel_id":"general","message_id":1,"signal":{"custom":""}}}"#,
+        ] {
+            let expected_id = serde_json::from_str::<Value>(bad_signal_json).unwrap()["id"].clone();
+            let err: ServerMessage =
+                serde_json::from_str(&conn.handle_text_message(bad_signal_json)).unwrap();
+            assert!(matches!(
+                err,
+                ServerMessage::Error { id: Some(ref got_id), ref error }
+                    if got_id == &expected_id && error.code == "invalid_request"
+            ));
+        }
+
+        // FlatBuffers custom & uppercase ChatSignal decode.
+        let mut builder = FlatBufferBuilder::new();
+        let id_off = builder.create_string("fb-sig-custom");
+        let ch_off = builder.create_string("general");
+        let sig_off = builder.create_string("LGTM");
+        let req_off = fb::ChatSignalRequestTable::create(
+            &mut builder,
+            &fb::ChatSignalRequestTableArgs {
+                channel_id: Some(ch_off),
+                message_id: 7,
+                actor: None,
+                signal: Some(sig_off),
+                note: None,
+                remove: false,
+                exclusive_claim: false,
+            },
+        );
+        let msg_off = fb::ClientMessage::create(
+            &mut builder,
+            &fb::ClientMessageArgs {
+                id: Some(id_off),
+                payload_type: fb::ClientRequestPayload::ChatSignalRequestTable,
+                payload: Some(req_off.as_union_value()),
+            },
+        );
+        builder.finish(msg_off, None);
+        let fb_sig_resp = conn.handle_binary_message(builder.finished_data());
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&fb_sig_resp).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Response { .. }
+        ));
+        assert!(matches!(
+            conn.api.chat_requests.lock().unwrap().pop(),
+            Some(ClientRequest::ChatSignal {
+                request: ChatSignalRequest {
+                    signal: triage_core::chat::ChatSignalKind::Custom(ref tag),
+                    ..
+                }
+            }) if tag == "lgtm"
+        ));
+
+        // FlatBuffers check_fb_str_len (name/query at exact limit vs +1) and parse_fb_string_vec bounds.
+        let build_create_fb = |id_s: &str,
+                               name_s: &str,
+                               has_kind: bool,
+                               kind: fb::ChatChannelKind,
+                               members: &[&str]| {
+            let mut b = FlatBufferBuilder::new();
+            let id_o = b.create_string(id_s);
+            let name_o = b.create_string(name_s);
+            let member_offs: Vec<_> = members.iter().map(|s| b.create_string(s)).collect();
+            let mem_vec = b.create_vector(&member_offs);
+            let r_off = fb::ChatCreateChannelRequestTable::create(
+                &mut b,
+                &fb::ChatCreateChannelRequestTableArgs {
+                    name: Some(name_o),
+                    has_kind,
+                    kind,
+                    topic: None,
+                    creator: None,
+                    member_targets: Some(mem_vec),
+                },
+            );
+            let m_off = fb::ClientMessage::create(
+                &mut b,
+                &fb::ClientMessageArgs {
+                    id: Some(id_o),
+                    payload_type: fb::ClientRequestPayload::ChatCreateChannelRequestTable,
+                    payload: Some(r_off.as_union_value()),
+                },
+            );
+            b.finish(m_off, None);
+            b.finished_data().to_vec()
+        };
+
+        // has_kind: false -> kind: None; Direct -> ChannelKind::Direct; unknown discriminant -> Err.
+        let no_kind_resp = conn.handle_binary_message(&build_create_fb(
+            "k-none",
+            "room-a",
+            false,
+            fb::ChatChannelKind::Public,
+            &[],
+        ));
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&no_kind_resp).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Response { .. }
+        ));
+        assert!(matches!(
+            conn.api.chat_requests.lock().unwrap().pop(),
+            Some(ClientRequest::ChatCreateChannel {
+                request: ChatCreateChannelRequest { kind: None, .. }
+            })
+        ));
+
+        let repo_kind_resp = conn.handle_binary_message(&build_create_fb(
+            "k-repo",
+            "room-r",
+            true,
+            fb::ChatChannelKind::Repo,
+            &[],
+        ));
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&repo_kind_resp).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Response { .. }
+        ));
+        assert!(matches!(
+            conn.api.chat_requests.lock().unwrap().pop(),
+            Some(ClientRequest::ChatCreateChannel {
+                request: ChatCreateChannelRequest {
+                    kind: Some(triage_core::chat::ChannelKind::Repo),
+                    ..
+                }
+            })
+        ));
+
+        let direct_kind_resp = conn.handle_binary_message(&build_create_fb(
+            "k-direct",
+            "room-b",
+            true,
+            fb::ChatChannelKind::Direct,
+            &[],
+        ));
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&direct_kind_resp).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Response { .. }
+        ));
+        assert!(matches!(
+            conn.api.chat_requests.lock().unwrap().pop(),
+            Some(ClientRequest::ChatCreateChannel {
+                request: ChatCreateChannelRequest {
+                    kind: Some(triage_core::chat::ChannelKind::Direct),
+                    ..
+                }
+            })
+        ));
+
+        let bad_kind_resp = conn.handle_binary_message(&build_create_fb(
+            "k-bad",
+            "room-c",
+            true,
+            fb::ChatChannelKind(99),
+            &[],
+        ));
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&bad_kind_resp).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Error { id: Some("k-bad"), error }
+                if error.code == "invalid_channel_kind"
+        ));
+
+        // Exact limit vs limit+1 on string length & string vec item count.
+        let exact_name = "a".repeat(256);
+        let over_name = "a".repeat(257);
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&conn.handle_binary_message(
+                &build_create_fb(
+                    "len-ok",
+                    &exact_name,
+                    false,
+                    fb::ChatChannelKind::Public,
+                    &[]
+                )
+            ))
+            .unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Response { .. }
+        ));
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(
+                &conn.handle_binary_message(&build_create_fb(
+                    "len-err",
+                    &over_name,
+                    false,
+                    fb::ChatChannelKind::Public,
+                    &[]
+                ))
+            )
+            .unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Error { id: Some("len-err"), error }
+                if error.code == "invalid_request"
+        ));
+
+        let many_512 = vec!["x"; 512];
+        let many_513 = vec!["x"; 513];
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&conn.handle_binary_message(
+                &build_create_fb(
+                    "vec-ok",
+                    "room-v1",
+                    false,
+                    fb::ChatChannelKind::Public,
+                    &many_512
+                )
+            ))
+            .unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Response { .. }
+        ));
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(
+                &conn.handle_binary_message(&build_create_fb(
+                    "vec-err",
+                    "room-v2",
+                    false,
+                    fb::ChatChannelKind::Public,
+                    &many_513
+                ))
+            )
+            .unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Error { id: Some("vec-err"), error }
+                if error.code == "invalid_request"
+        ));
+
+        // Server-side FlatBuffers decoder rejects invalid IDs inside ChatChannelTable & ChatMemberProfileTable.
+        let mut srv_b = FlatBufferBuilder::new();
+        let bad_ch_id = srv_b.create_string("Invalid Channel!");
+        let ch_name = srv_b.create_string("bad");
+        let ch_tbl = fb::ChatChannelTable::create(
+            &mut srv_b,
+            &fb::ChatChannelTableArgs {
+                id: Some(bad_ch_id),
+                name: Some(ch_name),
+                kind: fb::ChatChannelKind::Public,
+                ..Default::default()
+            },
+        );
+        let ch_res = fb::ChatChannelResult::create(
+            &mut srv_b,
+            &fb::ChatChannelResultArgs {
+                channel: Some(ch_tbl),
+            },
+        );
+        let resp_off = fb::ResponsePayload::create(
+            &mut srv_b,
+            &fb::ResponsePayloadArgs {
+                result_type: fb::ServerResultPayload::ChatChannelResult,
+                result: Some(ch_res.as_union_value()),
+                ..Default::default()
+            },
+        );
+        let sm_off = fb::ServerMessage::create(
+            &mut srv_b,
+            &fb::ServerMessageArgs {
+                payload_type: fb::ServerMessagePayload::ResponsePayload,
+                payload: Some(resp_off.as_union_value()),
+            },
+        );
+        srv_b.finish(sm_off, None);
+        assert!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(srv_b.finished_data()).is_err()
+        );
+
+        let mut prof_b = FlatBufferBuilder::new();
+        let bad_sid = prof_b.create_string("   ");
+        let actor_id = prof_b.create_string("session:bad");
+        let handle = prof_b.create_string("agent");
+        let prof_tbl = fb::ChatMemberProfileTable::create(
+            &mut prof_b,
+            &fb::ChatMemberProfileTableArgs {
+                actor_id: Some(actor_id),
+                kind: fb::ChatAuthorKind::Agent,
+                session_id: Some(bad_sid),
+                handle: Some(handle),
+                ..Default::default()
+            },
+        );
+        let prof_res = fb::ChatMemberProfileResult::create(
+            &mut prof_b,
+            &fb::ChatMemberProfileResultArgs {
+                profile: Some(prof_tbl),
+            },
+        );
+        let p_resp = fb::ResponsePayload::create(
+            &mut prof_b,
+            &fb::ResponsePayloadArgs {
+                result_type: fb::ServerResultPayload::ChatMemberProfileResult,
+                result: Some(prof_res.as_union_value()),
+                ..Default::default()
+            },
+        );
+        let p_sm = fb::ServerMessage::create(
+            &mut prof_b,
+            &fb::ServerMessageArgs {
+                payload_type: fb::ServerMessagePayload::ResponsePayload,
+                payload: Some(p_resp.as_union_value()),
+            },
+        );
+        prof_b.finish(p_sm, None);
+        assert!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(prof_b.finished_data()).is_err()
+        );
+
+        // Additional validation boundaries: parse_fb_channel_id missing/invalid on request tables,
+        // parse_chat_actor_spec invalid client_id, ChatSignalKind::parse rejection over FB,
+        // and invalid channel_id in ChatSendMessageResult.
+        let mut req_b = FlatBufferBuilder::new();
+        let req_id = req_b.create_string("missing-ch");
+        let body_off = req_b.create_string("hi");
+        let send_no_ch = fb::ChatSendMessageRequestTable::create(
+            &mut req_b,
+            &fb::ChatSendMessageRequestTableArgs {
+                channel_id: None,
+                body: Some(body_off),
+                ..Default::default()
+            },
+        );
+        let msg_no_ch = fb::ClientMessage::create(
+            &mut req_b,
+            &fb::ClientMessageArgs {
+                id: Some(req_id),
+                payload_type: fb::ClientRequestPayload::ChatSendMessageRequestTable,
+                payload: Some(send_no_ch.as_union_value()),
+            },
+        );
+        req_b.finish(msg_no_ch, None);
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(
+                &conn.handle_binary_message(req_b.finished_data())
+            )
+            .unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Error {
+                id: Some("missing-ch"),
+                error
+            } if error.code == "missing_field"
+        ));
+
+        let mut req_b2 = FlatBufferBuilder::new();
+        let req_id2 = req_b2.create_string("bad-ch");
+        let bad_ch = req_b2.create_string("Bad Channel!");
+        let mark_bad = fb::ChatMarkReadRequestTable::create(
+            &mut req_b2,
+            &fb::ChatMarkReadRequestTableArgs {
+                channel_id: Some(bad_ch),
+                ..Default::default()
+            },
+        );
+        let msg_bad_ch = fb::ClientMessage::create(
+            &mut req_b2,
+            &fb::ClientMessageArgs {
+                id: Some(req_id2),
+                payload_type: fb::ClientRequestPayload::ChatMarkReadRequestTable,
+                payload: Some(mark_bad.as_union_value()),
+            },
+        );
+        req_b2.finish(msg_bad_ch, None);
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(
+                &conn.handle_binary_message(req_b2.finished_data())
+            )
+            .unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Error {
+                id: Some("bad-ch"),
+                error
+            } if error.code == "invalid_channel_id"
+        ));
+
+        let mut req_b3 = FlatBufferBuilder::new();
+        let req_id3 = req_b3.create_string("bad-cid");
+        let bad_cid = req_b3.create_string("bad\nclient");
+        let actor_bad = fb::ChatActorSpecTable::create(
+            &mut req_b3,
+            &fb::ChatActorSpecTableArgs {
+                client_id: Some(bad_cid),
+                ..Default::default()
+            },
+        );
+        let prof_bad = fb::ChatRegisterProfileRequestTable::create(
+            &mut req_b3,
+            &fb::ChatRegisterProfileRequestTableArgs {
+                actor: Some(actor_bad),
+                ..Default::default()
+            },
+        );
+        let msg_bad_cid = fb::ClientMessage::create(
+            &mut req_b3,
+            &fb::ClientMessageArgs {
+                id: Some(req_id3),
+                payload_type: fb::ClientRequestPayload::ChatRegisterProfileRequestTable,
+                payload: Some(prof_bad.as_union_value()),
+            },
+        );
+        req_b3.finish(msg_bad_cid, None);
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(
+                &conn.handle_binary_message(req_b3.finished_data())
+            )
+            .unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Error {
+                id: Some("bad-cid"),
+                error
+            } if error.code == "invalid_client_id"
+        ));
+
+        let mut req_b4 = FlatBufferBuilder::new();
+        let req_id4 = req_b4.create_string("bad-sig-fb");
+        let ch_g = req_b4.create_string("general");
+        let sig_bad = req_b4.create_string("ack\nnext");
+        let sig_tbl = fb::ChatSignalRequestTable::create(
+            &mut req_b4,
+            &fb::ChatSignalRequestTableArgs {
+                channel_id: Some(ch_g),
+                message_id: 1,
+                signal: Some(sig_bad),
+                ..Default::default()
+            },
+        );
+        let msg_bad_sig = fb::ClientMessage::create(
+            &mut req_b4,
+            &fb::ClientMessageArgs {
+                id: Some(req_id4),
+                payload_type: fb::ClientRequestPayload::ChatSignalRequestTable,
+                payload: Some(sig_tbl.as_union_value()),
+            },
+        );
+        req_b4.finish(msg_bad_sig, None);
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(
+                &conn.handle_binary_message(req_b4.finished_data())
+            )
+            .unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Error {
+                id: Some("bad-sig-fb"),
+                error
+            } if error.code == "invalid_signal"
+        ));
+
+        let mut srv_b2 = FlatBufferBuilder::new();
+        let bad_msg_ch = srv_b2.create_string("bad channel!");
+        let msg_tbl = fb::ChatMessageTable::create(
+            &mut srv_b2,
+            &fb::ChatMessageTableArgs {
+                id: 1,
+                channel_id: Some(bad_msg_ch),
+                ..Default::default()
+            },
+        );
+        let send_res = fb::ChatSendMessageResult::create(
+            &mut srv_b2,
+            &fb::ChatSendMessageResultArgs {
+                message: Some(msg_tbl),
+                woke_session_ids: None,
+            },
+        );
+        let s_resp = fb::ResponsePayload::create(
+            &mut srv_b2,
+            &fb::ResponsePayloadArgs {
+                result_type: fb::ServerResultPayload::ChatSendMessageResult,
+                result: Some(send_res.as_union_value()),
+                ..Default::default()
+            },
+        );
+        let s_sm = fb::ServerMessage::create(
+            &mut srv_b2,
+            &fb::ServerMessageArgs {
+                payload_type: fb::ServerMessagePayload::ResponsePayload,
+                payload: Some(s_resp.as_union_value()),
+            },
+        );
+        srv_b2.finish(s_sm, None);
+        assert!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(srv_b2.finished_data()).is_err()
+        );
+
+        let mut srv_b3 = FlatBufferBuilder::new();
+        let ok_msg_ch = srv_b3.create_string("general");
+        let msg_tbl3 = fb::ChatMessageTable::create(
+            &mut srv_b3,
+            &fb::ChatMessageTableArgs {
+                id: 1,
+                channel_id: Some(ok_msg_ch),
+                ..Default::default()
+            },
+        );
+        let bad_woke_sid = srv_b3.create_string("   ");
+        let woke_vec = srv_b3.create_vector(&[bad_woke_sid]);
+        let send_res3 = fb::ChatSendMessageResult::create(
+            &mut srv_b3,
+            &fb::ChatSendMessageResultArgs {
+                message: Some(msg_tbl3),
+                woke_session_ids: Some(woke_vec),
+            },
+        );
+        let s_resp3 = fb::ResponsePayload::create(
+            &mut srv_b3,
+            &fb::ResponsePayloadArgs {
+                result_type: fb::ServerResultPayload::ChatSendMessageResult,
+                result: Some(send_res3.as_union_value()),
+                ..Default::default()
+            },
+        );
+        let s_sm3 = fb::ServerMessage::create(
+            &mut srv_b3,
+            &fb::ServerMessageArgs {
+                payload_type: fb::ServerMessagePayload::ResponsePayload,
+                payload: Some(s_resp3.as_union_value()),
+            },
+        );
+        srv_b3.finish(s_sm3, None);
+        assert!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(srv_b3.finished_data()).is_err()
+        );
+    }
+
+    #[test]
+    fn json_chat_requests_enforce_flatbuffers_bounds_and_channel_member_ids_uncapped() {
+        use flatbuffers::FlatBufferBuilder;
+        use triage_core::generated::triage::generated as fb;
+
+        let mut conn = WebSocketSessionConnection::new(FakeSessionApi::default());
+
+        let assert_json_ok = |conn: &mut WebSocketSessionConnection<FakeSessionApi>,
+                              payload: Value| {
+            let resp: ServerMessage =
+                serde_json::from_str(&conn.handle_text_message(&payload.to_string())).unwrap();
+            assert!(
+                matches!(resp, ServerMessage::Response { .. }),
+                "expected Response, got {resp:?}"
+            );
+        };
+        let assert_json_invalid_request =
+            |conn: &mut WebSocketSessionConnection<FakeSessionApi>,
+             expected_id: &str,
+             payload: Value| {
+                let resp: ServerMessage =
+                    serde_json::from_str(&conn.handle_text_message(&payload.to_string())).unwrap();
+                match resp {
+                    ServerMessage::Error { id, error } => {
+                        assert_eq!(id, Some(json!(expected_id)));
+                        assert_eq!(error.code, "invalid_request");
+                    }
+                    other => panic!("expected invalid_request error, got {other:?}"),
+                }
+            };
+
+        // Vector item count caps: 512 ok vs 513 invalid_request across create/dm/send.
+        let items_512 = vec!["x"; 512];
+        let items_513 = vec!["x"; 513];
+        assert_json_ok(
+            &mut conn,
+            json!({
+                "type": "chat_create_channel",
+                "id": "vec-create-ok",
+                "request": { "name": "room", "member_targets": items_512 }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "vec-create-err",
+            json!({
+                "type": "chat_create_channel",
+                "id": "vec-create-err",
+                "request": { "name": "room", "member_targets": items_513 }
+            }),
+        );
+        assert_json_ok(
+            &mut conn,
+            json!({
+                "type": "chat_open_dm",
+                "id": "vec-dm-ok",
+                "request": { "targets": items_512 }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "vec-dm-err",
+            json!({
+                "type": "chat_open_dm",
+                "id": "vec-dm-err",
+                "request": { "targets": items_513 }
+            }),
+        );
+        assert_json_ok(
+            &mut conn,
+            json!({
+                "type": "chat_send_message",
+                "id": "vec-send-ok",
+                "request": { "channel_id": "general", "body": "hi", "mentions": items_512 }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "vec-send-err",
+            json!({
+                "type": "chat_send_message",
+                "id": "vec-send-err",
+                "request": { "channel_id": "general", "body": "hi", "mentions": items_513 }
+            }),
+        );
+
+        // Vector total bytes cap: exact 64 KiB ok vs 64 KiB + 1 invalid_request.
+        let bytes_64k_ok = vec!["a".repeat(1024); 64];
+        let mut bytes_64k_over = bytes_64k_ok.clone();
+        bytes_64k_over.push("b".to_string());
+        assert_json_ok(
+            &mut conn,
+            json!({
+                "type": "chat_create_channel",
+                "id": "bytes-create-ok",
+                "request": { "name": "room", "member_targets": bytes_64k_ok }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "bytes-create-err",
+            json!({
+                "type": "chat_create_channel",
+                "id": "bytes-create-err",
+                "request": { "name": "room", "member_targets": bytes_64k_over }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "bytes-dm-err",
+            json!({
+                "type": "chat_open_dm",
+                "id": "bytes-dm-err",
+                "request": { "targets": bytes_64k_over }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "bytes-send-err",
+            json!({
+                "type": "chat_send_message",
+                "id": "bytes-send-err",
+                "request": { "channel_id": "general", "body": "hi", "mentions": bytes_64k_over }
+            }),
+        );
+
+        // String field bounds matching flatbuffers_proto.rs (exact vs +1 byte).
+        assert_json_ok(
+            &mut conn,
+            json!({
+                "type": "chat_create_channel",
+                "id": "str-name-ok",
+                "request": { "name": "a".repeat(256), "topic": "t".repeat(1024) }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "str-name-err",
+            json!({
+                "type": "chat_create_channel",
+                "id": "str-name-err",
+                "request": { "name": "a".repeat(257) }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "str-topic-err",
+            json!({
+                "type": "chat_create_channel",
+                "id": "str-topic-err",
+                "request": { "name": "room", "topic": "t".repeat(1025) }
+            }),
+        );
+        assert_json_ok(
+            &mut conn,
+            json!({
+                "type": "chat_register_profile",
+                "id": "str-prof-ok",
+                "request": { "handle": "h".repeat(192), "role": "r".repeat(384) }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "str-handle-err",
+            json!({
+                "type": "chat_register_profile",
+                "id": "str-handle-err",
+                "request": { "handle": "h".repeat(193) }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "str-role-err",
+            json!({
+                "type": "chat_register_profile",
+                "id": "str-role-err",
+                "request": { "role": "r".repeat(385) }
+            }),
+        );
+        assert_json_ok(
+            &mut conn,
+            json!({
+                "type": "chat_send_message",
+                "id": "str-body-ok",
+                "request": { "channel_id": "general", "body": "b".repeat(65_536) }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "str-body-err",
+            json!({
+                "type": "chat_send_message",
+                "id": "str-body-err",
+                "request": { "channel_id": "general", "body": "b".repeat(65_537) }
+            }),
+        );
+        assert_json_ok(
+            &mut conn,
+            json!({
+                "type": "chat_signal",
+                "id": "str-note-ok",
+                "request": { "channel_id": "general", "message_id": 1, "signal": "ack", "note": "n".repeat(2048) }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "str-note-err",
+            json!({
+                "type": "chat_signal",
+                "id": "str-note-err",
+                "request": { "channel_id": "general", "message_id": 1, "signal": "ack", "note": "n".repeat(2049) }
+            }),
+        );
+        assert_json_ok(
+            &mut conn,
+            json!({
+                "type": "chat_search",
+                "id": "str-search-ok",
+                "request": {
+                    "query": "q".repeat(1024),
+                    "author": "a".repeat(256),
+                    "mention": "m".repeat(256)
+                }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "str-query-err",
+            json!({
+                "type": "chat_search",
+                "id": "str-query-err",
+                "request": { "query": "q".repeat(1025) }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "str-author-err",
+            json!({
+                "type": "chat_search",
+                "id": "str-author-err",
+                "request": { "author": "a".repeat(257) }
+            }),
+        );
+        assert_json_invalid_request(
+            &mut conn,
+            "str-mention-err",
+            json!({
+                "type": "chat_search",
+                "id": "str-mention-err",
+                "request": { "mention": "m".repeat(257) }
+            }),
+        );
+
+        // Server response ChatChannelTable with >512 member_ids decodes cleanly without client cap.
+        let mut srv_b = FlatBufferBuilder::new();
+        let ch_id = srv_b.create_string("general");
+        let ch_name = srv_b.create_string("general");
+        let member_offs: Vec<_> = (0..600)
+            .map(|i| srv_b.create_string(&format!("session:worker-{i}")))
+            .collect();
+        let member_vec = srv_b.create_vector(&member_offs);
+        let ch_tbl = fb::ChatChannelTable::create(
+            &mut srv_b,
+            &fb::ChatChannelTableArgs {
+                id: Some(ch_id),
+                name: Some(ch_name),
+                kind: fb::ChatChannelKind::Public,
+                member_ids: Some(member_vec),
+                ..Default::default()
+            },
+        );
+        let ch_res = fb::ChatChannelResult::create(
+            &mut srv_b,
+            &fb::ChatChannelResultArgs {
+                channel: Some(ch_tbl),
+            },
+        );
+        let resp_off = fb::ResponsePayload::create(
+            &mut srv_b,
+            &fb::ResponsePayloadArgs {
+                result_type: fb::ServerResultPayload::ChatChannelResult,
+                result: Some(ch_res.as_union_value()),
+                ..Default::default()
+            },
+        );
+        let sm_off = fb::ServerMessage::create(
+            &mut srv_b,
+            &fb::ServerMessageArgs {
+                payload_type: fb::ServerMessagePayload::ResponsePayload,
+                payload: Some(resp_off.as_union_value()),
+            },
+        );
+        srv_b.finish(sm_off, None);
+        match flatbuffers_proto::parse_fb_server_message_borrowed(srv_b.finished_data()).unwrap() {
+            flatbuffers_proto::ServerMessageBorrowed::Response {
+                result: flatbuffers_proto::ServerResultBorrowed::ChatChannel(ch),
+                ..
+            } => {
+                assert_eq!(ch.id.as_str(), "general");
+                assert_eq!(ch.member_ids.len(), 600);
+                assert_eq!(ch.member_ids[0], "session:worker-0");
+                assert_eq!(ch.member_ids[599], "session:worker-599");
+            }
+            other => panic!("expected ChatChannel response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handle_text_message_optional_enforces_pre_parse_auth_and_chat_bounds() {
+        let auth = FakeAuthenticator {
+            require_pairing: true,
+            pairing_code: "123456".to_string(),
+            paired_token: "secret-token".to_string(),
+            client_id: ClientId::new("c1").unwrap(),
+        };
+        let mut conn =
+            WebSocketSessionConnection::with_authenticator(FakeSessionApi::default(), auth);
+
+        let unauth_raw = conn
+            .handle_text_message_optional(
+                r#"{"type":"chat_send_message","id":"unauth-1","request":"not-an-object"}"#,
+            )
+            .expect("unauth error response");
+        let unauth: ServerMessage = serde_json::from_str(&unauth_raw).unwrap();
+        match unauth {
+            ServerMessage::Error { id, error } => {
+                assert_eq!(id, Some(json!("unauth-1")));
+                assert_eq!(error.code, "unauthorized");
+            }
+            other => panic!("expected unauthorized error, got {other:?}"),
+        }
+
+        let hello_raw = conn
+            .handle_text_message_optional(
+                r#"{"type":"hello","id":"h1","client_id":"c1","token":"secret-token"}"#,
+            )
+            .expect("hello response");
+        let hello: ServerMessage = serde_json::from_str(&hello_raw).unwrap();
+        assert!(matches!(hello, ServerMessage::Response { .. }));
+
+        let ack = conn.handle_text_message_optional(
+            r#"{"type":"ack_terminal_sync","subscription_id":"sub-1","frame_seq":1}"#,
+        );
+        assert!(
+            ack.is_none(),
+            "fire-and-forget ack should suppress response"
+        );
+
+        let oversized_query = conn
+            .handle_text_message_optional(
+                &json!({
+                    "type": "chat_search",
+                    "id": "q-err",
+                    "request": { "query": "x".repeat(1025) }
+                })
+                .to_string(),
+            )
+            .expect("search bounds error");
+        let parsed_q: ServerMessage = serde_json::from_str(&oversized_query).unwrap();
+        assert!(matches!(
+            parsed_q,
+            ServerMessage::Error { error, .. } if error.code == "invalid_request"
+        ));
+
+        let too_many_members = conn
+            .handle_text_message_optional(
+                &json!({
+                    "type": "chat_create_channel",
+                    "id": "m-err",
+                    "request": {
+                        "name": "ops",
+                        "member_targets": (0..513).map(|i| format!("w-{i}")).collect::<Vec<_>>()
+                    }
+                })
+                .to_string(),
+            )
+            .expect("member_targets bounds error");
+        let parsed_m: ServerMessage = serde_json::from_str(&too_many_members).unwrap();
+        assert!(matches!(
+            parsed_m,
+            ServerMessage::Error { error, .. } if error.code == "invalid_request"
+        ));
+    }
+
+    #[test]
+    fn failed_reauth_hello_clears_global_receiver_and_drops_stale_pushes() {
+        let auth = FakeAuthenticator {
+            require_pairing: true,
+            pairing_code: "123456".to_string(),
+            paired_token: "secret-token".to_string(),
+            client_id: ClientId::new("c1").unwrap(),
+        };
+        let mut conn =
+            WebSocketSessionConnection::with_authenticator(FakeSessionApi::default(), auth);
+        let (tx1, rx1) = mpsc::channel();
+        conn.set_global_receiver(rx1);
+        assert!(conn.has_global_receiver());
+
+        let hello_ok = conn.handle_message(ClientMessage {
+            id: Some(json!("h-ok")),
+            request: ClientRequest::Hello {
+                client_id: Some(ClientId::new("c1").unwrap()),
+                token: Some("secret-token".to_string()),
+            },
+        });
+        assert!(matches!(hello_ok, ServerMessage::Response { .. }));
+        assert!(conn.has_global_receiver());
+
+        // Failed re-auth must detach the global receiver so stale pushes cannot queue.
+        let hello_bad = conn.handle_message(ClientMessage {
+            id: Some(json!("h-bad")),
+            request: ClientRequest::Hello {
+                client_id: Some(ClientId::new("c1").unwrap()),
+                token: Some("wrong-token".to_string()),
+            },
+        });
+        assert!(matches!(hello_bad, ServerMessage::Response { .. }));
+        assert!(!conn.has_global_receiver());
+
+        let _ = tx1.send(ServerMessage::Error {
+            id: None,
+            error: ProtocolError::new("stale", "should not be delivered"),
+        });
+
+        // Fresh auth with a fresh receiver observes zero stale messages from tx1.
+        let (_tx2, rx2) = mpsc::channel();
+        conn.handle_message(ClientMessage {
+            id: Some(json!("h-reauth")),
+            request: ClientRequest::Hello {
+                client_id: Some(ClientId::new("c1").unwrap()),
+                token: Some("secret-token".to_string()),
+            },
+        });
+        conn.set_global_receiver(rx2);
+        assert!(conn.drain_events().is_empty());
     }
 }

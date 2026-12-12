@@ -1,11 +1,25 @@
 use crate::{ClientMessage, ClientRequest, ServerMessage, ServerResult, SubscriptionId};
 use flatbuffers::FlatBufferBuilder;
+use triage_core::agent::AgentKind;
+use triage_core::chat::{
+    CHAT_HANDLE_MAX_LEN, CHAT_MESSAGE_MAX_BODY_LEN, CHAT_ROLE_MAX_LEN, CHAT_SEARCH_QUERY_MAX_LEN,
+    CHAT_SIGNAL_NOTE_MAX_LEN, CHAT_STRING_VEC_MAX_ITEMS as MAX_FB_STRING_VEC_ITEMS,
+    CHAT_STRING_VEC_MAX_TOTAL_BYTES as MAX_FB_STRING_VEC_TOTAL_BYTES, CHAT_TARGET_MAX_LEN,
+    CHAT_TOPIC_MAX_LEN, ChannelId, ChannelKind, ChatActorSpec, ChatAuthorKind, ChatChannel,
+    ChatCreateChannelRequest, ChatJoinLeaveChannelRequest, ChatListChannelsRequest,
+    ChatMarkReadRequest, ChatMemberProfile, ChatMention, ChatMessage, ChatOpenDmRequest,
+    ChatPresence, ChatReadMessagesRequest, ChatRegisterProfileRequest, ChatSearchRequest,
+    ChatSendMessageRequest, ChatSignal, ChatSignalKind, ChatSignalRequest, validate_str_byte_len,
+    validate_string_vec_bounds,
+};
 use triage_core::generated::triage::generated as fb;
 use triage_core::session::{
     AttachMode, AttachSessionRequest, ClientId, FetchTerminalRowsRequest, InputControllerKind,
     InputLeaseRequest, ResizeSessionRequest, RestoreSessionRequest, SessionEvent, SessionId,
     StartSessionRequest, StyledRowsRequest, SyncTerminalRequest, WriteInputRequest,
 };
+
+const CHAT_CHANNEL_NAME_MAX_LEN: usize = CHAT_TARGET_MAX_LEN;
 
 /// Host percent to the wire: unknown encodes as -1 (0 is a valid reading).
 fn percent_to_wire(percent: Option<u8>) -> i16 {
@@ -113,20 +127,16 @@ pub fn parse_client_message(
                         "StartSessionRequestTable payload is missing",
                     )
                 })?;
-            let command = req
+            let command_str = req
                 .command()
-                .ok_or_else(|| crate::ProtocolError::new("missing_field", "command is missing"))?
-                .to_string();
-            let mut args = Vec::new();
-            if let Some(fb_args) = req.args() {
-                for i in 0..fb_args.len() {
-                    args.push(fb_args.get(i).to_string());
-                }
-            }
-            let cwd = if req.cwd().unwrap_or("").is_empty() {
-                None
-            } else {
-                Some(std::path::PathBuf::from(req.cwd().unwrap()))
+                .ok_or_else(|| crate::ProtocolError::new("missing_field", "command is missing"))?;
+            let command = check_fb_str_len(command_str, 4096, "command")?;
+            let args = parse_fb_string_vec(req.args(), "args")?;
+            let cwd = match req.cwd() {
+                Some(raw) if !raw.is_empty() => Some(std::path::PathBuf::from(check_fb_str_len(
+                    raw, 4096, "cwd",
+                )?)),
+                _ => None,
             };
             let fb_size = req
                 .size()
@@ -565,26 +575,8 @@ pub fn parse_client_message(
                     "SetRailPinsRequest payload is missing",
                 )
             })?;
-            let group_keys = req
-                .group_keys()
-                .map(|v| {
-                    let mut vec = Vec::with_capacity(v.len());
-                    for s in v.iter() {
-                        vec.push(s.to_string());
-                    }
-                    vec
-                })
-                .unwrap_or_default();
-            let session_ids = req
-                .session_ids()
-                .map(|v| {
-                    let mut vec = Vec::with_capacity(v.len());
-                    for s in v.iter() {
-                        vec.push(s.to_string());
-                    }
-                    vec
-                })
-                .unwrap_or_default();
+            let group_keys = parse_fb_string_vec(req.group_keys(), "group_keys")?;
+            let session_ids = parse_fb_string_vec(req.session_ids(), "session_ids")?;
             ClientRequest::SetRailPins {
                 group_keys,
                 session_ids,
@@ -599,11 +591,7 @@ pub fn parse_client_message(
                         "SetSessionCustomLabelRequest payload is missing",
                     )
                 })?;
-            let session_id_str = req.session_id().ok_or_else(|| {
-                crate::ProtocolError::new("missing_field", "session_id is missing")
-            })?;
-            let session_id = SessionId::new(session_id_str)
-                .map_err(|e| crate::ProtocolError::new("invalid_session_id", e.to_string()))?;
+            let session_id = parse_fb_session_id(req.session_id(), "session_id")?;
             let label = if req.has_label() {
                 req.label().map(|s| s.to_string())
             } else {
@@ -709,6 +697,252 @@ pub fn parse_client_message(
                 frame_seq: req.frame_seq(),
             }
         }
+        fb::ClientRequestPayload::ChatRegisterProfileRequestTable => {
+            let req = msg
+                .payload_as_chat_register_profile_request_table()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "ChatRegisterProfileRequestTable payload is missing",
+                    )
+                })?;
+            let actor = parse_chat_actor_spec(req.actor())?;
+            let handle = req
+                .handle()
+                .map(|s| check_fb_str_len(s, CHAT_HANDLE_MAX_LEN * 4, "handle"))
+                .transpose()?;
+            let role = if req.has_role() {
+                req.role()
+                    .map(|s| check_fb_str_len(s, CHAT_ROLE_MAX_LEN * 4, "role"))
+                    .transpose()?
+            } else {
+                None
+            };
+            ClientRequest::ChatRegisterProfile {
+                request: ChatRegisterProfileRequest {
+                    actor,
+                    handle,
+                    role,
+                },
+            }
+        }
+        fb::ClientRequestPayload::ChatListMembersRequestTable => ClientRequest::ChatListMembers,
+        fb::ClientRequestPayload::ChatListChannelsRequestTable => {
+            let req = msg
+                .payload_as_chat_list_channels_request_table()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "ChatListChannelsRequestTable payload is missing",
+                    )
+                })?;
+            ClientRequest::ChatListChannels {
+                request: ChatListChannelsRequest {
+                    viewer: parse_chat_actor_spec(req.viewer())?,
+                    include_archived: req.include_archived(),
+                },
+            }
+        }
+        fb::ClientRequestPayload::ChatCreateChannelRequestTable => {
+            let req = msg
+                .payload_as_chat_create_channel_request_table()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "ChatCreateChannelRequestTable payload is missing",
+                    )
+                })?;
+            let raw_name = req
+                .name()
+                .ok_or_else(|| crate::ProtocolError::new("missing_field", "name is missing"))?;
+            let name = check_fb_str_len(raw_name, CHAT_CHANNEL_NAME_MAX_LEN, "name")?;
+            let kind = if req.has_kind() {
+                Some(try_channel_kind_from_fb(req.kind())?)
+            } else {
+                None
+            };
+            let topic = req
+                .topic()
+                .map(|s| check_fb_str_len(s, CHAT_TOPIC_MAX_LEN * 4, "topic"))
+                .transpose()?;
+            ClientRequest::ChatCreateChannel {
+                request: ChatCreateChannelRequest {
+                    name,
+                    kind,
+                    topic,
+                    creator: parse_chat_actor_spec(req.creator())?,
+                    member_targets: parse_fb_string_vec(req.member_targets(), "member_targets")?,
+                },
+            }
+        }
+        fb::ClientRequestPayload::ChatOpenDmRequestTable => {
+            let req = msg.payload_as_chat_open_dm_request_table().ok_or_else(|| {
+                crate::ProtocolError::new(
+                    "invalid_flatbuffer",
+                    "ChatOpenDmRequestTable payload is missing",
+                )
+            })?;
+            ClientRequest::ChatOpenDm {
+                request: ChatOpenDmRequest {
+                    requester: parse_chat_actor_spec(req.requester())?,
+                    targets: parse_fb_string_vec(req.targets(), "targets")?,
+                },
+            }
+        }
+        fb::ClientRequestPayload::ChatJoinLeaveChannelRequestTable => {
+            let req = msg
+                .payload_as_chat_join_leave_channel_request_table()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "ChatJoinLeaveChannelRequestTable payload is missing",
+                    )
+                })?;
+            let channel_id = parse_fb_channel_id(req.channel_id(), "channel_id")?;
+            ClientRequest::ChatJoinLeaveChannel {
+                request: ChatJoinLeaveChannelRequest {
+                    channel_id,
+                    actor: parse_chat_actor_spec(req.actor())?,
+                    join: req.join(),
+                },
+            }
+        }
+        fb::ClientRequestPayload::ChatSendMessageRequestTable => {
+            let req = msg
+                .payload_as_chat_send_message_request_table()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "ChatSendMessageRequestTable payload is missing",
+                    )
+                })?;
+            let channel_id = parse_fb_channel_id(req.channel_id(), "channel_id")?;
+            let raw_body = req
+                .body()
+                .ok_or_else(|| crate::ProtocolError::new("missing_field", "body is missing"))?;
+            let body = check_fb_str_len(raw_body, CHAT_MESSAGE_MAX_BODY_LEN, "body")?;
+            ClientRequest::ChatSendMessage {
+                request: ChatSendMessageRequest {
+                    channel_id,
+                    thread_root_id: req.has_thread_root_id().then(|| req.thread_root_id()),
+                    also_broadcast_to_channel: req.also_broadcast_to_channel(),
+                    sender: parse_chat_actor_spec(req.sender())?,
+                    body,
+                    mentions: parse_fb_string_vec(req.mentions(), "mentions")?,
+                    wake: req.has_wake().then(|| req.wake()),
+                },
+            }
+        }
+        fb::ClientRequestPayload::ChatReadMessagesRequestTable => {
+            let req = msg
+                .payload_as_chat_read_messages_request_table()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "ChatReadMessagesRequestTable payload is missing",
+                    )
+                })?;
+            let channel_id = parse_fb_channel_id(req.channel_id(), "channel_id")?;
+            ClientRequest::ChatReadMessages {
+                request: ChatReadMessagesRequest {
+                    channel_id,
+                    thread_root_id: req.has_thread_root_id().then(|| req.thread_root_id()),
+                    viewer: parse_chat_actor_spec(req.viewer())?,
+                    after_id: req.has_after_id().then(|| req.after_id()),
+                    before_id: req.has_before_id().then(|| req.before_id()),
+                    unread_only: req.unread_only(),
+                    limit: req.has_limit().then(|| req.limit() as usize),
+                    mark_read: req.mark_read(),
+                },
+            }
+        }
+        fb::ClientRequestPayload::ChatSignalRequestTable => {
+            let req = msg.payload_as_chat_signal_request_table().ok_or_else(|| {
+                crate::ProtocolError::new(
+                    "invalid_flatbuffer",
+                    "ChatSignalRequestTable payload is missing",
+                )
+            })?;
+            let channel_id = parse_fb_channel_id(req.channel_id(), "channel_id")?;
+            let sig_str = req
+                .signal()
+                .ok_or_else(|| crate::ProtocolError::new("missing_field", "signal is missing"))?;
+            let signal = ChatSignalKind::parse(sig_str)
+                .map_err(|e| crate::ProtocolError::new("invalid_signal", e.to_string()))?;
+            let note = req
+                .note()
+                .map(|s| check_fb_str_len(s, CHAT_SIGNAL_NOTE_MAX_LEN * 4, "note"))
+                .transpose()?;
+            ClientRequest::ChatSignal {
+                request: ChatSignalRequest {
+                    channel_id,
+                    message_id: req.message_id(),
+                    actor: parse_chat_actor_spec(req.actor())?,
+                    signal,
+                    note,
+                    remove: req.remove(),
+                    exclusive_claim: req.exclusive_claim(),
+                },
+            }
+        }
+        fb::ClientRequestPayload::ChatMarkReadRequestTable => {
+            let req = msg
+                .payload_as_chat_mark_read_request_table()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "ChatMarkReadRequestTable payload is missing",
+                    )
+                })?;
+            let channel_id = parse_fb_channel_id(req.channel_id(), "channel_id")?;
+            ClientRequest::ChatMarkRead {
+                request: ChatMarkReadRequest {
+                    channel_id,
+                    viewer: parse_chat_actor_spec(req.viewer())?,
+                    last_read_id: req.has_last_read_id().then(|| req.last_read_id()),
+                },
+            }
+        }
+        fb::ClientRequestPayload::ChatSearchRequestTable => {
+            let req = msg.payload_as_chat_search_request_table().ok_or_else(|| {
+                crate::ProtocolError::new(
+                    "invalid_flatbuffer",
+                    "ChatSearchRequestTable payload is missing",
+                )
+            })?;
+            let channel_id = req
+                .channel_id()
+                .map(|ch| parse_fb_channel_id(Some(ch), "channel_id"))
+                .transpose()?;
+            let signal = req
+                .signal()
+                .map(|raw| {
+                    ChatSignalKind::parse(raw)
+                        .map_err(|e| crate::ProtocolError::new("invalid_signal", e.to_string()))
+                })
+                .transpose()?;
+            ClientRequest::ChatSearch {
+                request: ChatSearchRequest {
+                    viewer: parse_chat_actor_spec(req.viewer())?,
+                    query: req
+                        .query()
+                        .map(|s| check_fb_str_len(s, CHAT_SEARCH_QUERY_MAX_LEN, "query"))
+                        .transpose()?,
+                    channel_id,
+                    author: req
+                        .author()
+                        .map(|s| check_fb_str_len(s, CHAT_TARGET_MAX_LEN, "author"))
+                        .transpose()?,
+                    mention: req
+                        .mention()
+                        .map(|s| check_fb_str_len(s, CHAT_TARGET_MAX_LEN, "mention"))
+                        .transpose()?,
+                    signal,
+                    since_ms: req.has_since_ms().then(|| req.since_ms()),
+                    limit: req.has_limit().then(|| req.limit() as usize),
+                },
+            }
+        }
         _ => {
             return Err(crate::ProtocolError::new(
                 "unsupported_payload",
@@ -798,11 +1032,7 @@ pub fn build_client_message<'a>(
         }
         ClientRequest::StartSession { request } => {
             let cmd_str = builder.create_string(&request.command);
-            let mut args_vec = Vec::new();
-            for arg in &request.args {
-                args_vec.push(builder.create_string(arg));
-            }
-            let args_offset = builder.create_vector(&args_vec);
+            let args_offset = build_fb_string_vec(builder, &request.args);
             let cwd_str = request
                 .cwd
                 .as_ref()
@@ -1184,16 +1414,8 @@ pub fn build_client_message<'a>(
             group_keys,
             session_ids,
         } => {
-            let gk_offsets: Vec<_> = group_keys
-                .iter()
-                .map(|s| builder.create_string(s))
-                .collect();
-            let gk_vec = builder.create_vector(&gk_offsets);
-            let sid_offsets: Vec<_> = session_ids
-                .iter()
-                .map(|s| builder.create_string(s))
-                .collect();
-            let sid_vec = builder.create_vector(&sid_offsets);
+            let gk_vec = build_fb_string_vec(builder, group_keys);
+            let sid_vec = build_fb_string_vec(builder, session_ids);
             let req = fb::SetRailPinsRequest::create(
                 builder,
                 &fb::SetRailPinsRequestArgs {
@@ -1287,6 +1509,224 @@ pub fn build_client_message<'a>(
             );
             (
                 fb::ClientRequestPayload::AckTerminalSyncRequestTable,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ChatRegisterProfile { request } => {
+            let actor = build_chat_actor_spec(builder, &request.actor);
+            let handle = request.handle.as_ref().map(|s| builder.create_string(s));
+            let role = request.role.as_ref().map(|s| builder.create_string(s));
+            let req = fb::ChatRegisterProfileRequestTable::create(
+                builder,
+                &fb::ChatRegisterProfileRequestTableArgs {
+                    actor: Some(actor),
+                    handle,
+                    role,
+                    has_role: request.role.is_some(),
+                },
+            );
+            (
+                fb::ClientRequestPayload::ChatRegisterProfileRequestTable,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ChatListMembers => {
+            let req = fb::ChatListMembersRequestTable::create(
+                builder,
+                &fb::ChatListMembersRequestTableArgs {},
+            );
+            (
+                fb::ClientRequestPayload::ChatListMembersRequestTable,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ChatListChannels { request } => {
+            let viewer = build_chat_actor_spec(builder, &request.viewer);
+            let req = fb::ChatListChannelsRequestTable::create(
+                builder,
+                &fb::ChatListChannelsRequestTableArgs {
+                    viewer: Some(viewer),
+                    include_archived: request.include_archived,
+                },
+            );
+            (
+                fb::ClientRequestPayload::ChatListChannelsRequestTable,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ChatCreateChannel { request } => {
+            let name = builder.create_string(&request.name);
+            let topic = request.topic.as_ref().map(|s| builder.create_string(s));
+            let creator = build_chat_actor_spec(builder, &request.creator);
+            let member_targets = build_fb_string_vec(builder, &request.member_targets);
+            let req = fb::ChatCreateChannelRequestTable::create(
+                builder,
+                &fb::ChatCreateChannelRequestTableArgs {
+                    name: Some(name),
+                    has_kind: request.kind.is_some(),
+                    kind: request
+                        .kind
+                        .map(channel_kind_to_fb)
+                        .unwrap_or(fb::ChatChannelKind::Public),
+                    topic,
+                    creator: Some(creator),
+                    member_targets: Some(member_targets),
+                },
+            );
+            (
+                fb::ClientRequestPayload::ChatCreateChannelRequestTable,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ChatOpenDm { request } => {
+            let requester = build_chat_actor_spec(builder, &request.requester);
+            let targets = build_fb_string_vec(builder, &request.targets);
+            let req = fb::ChatOpenDmRequestTable::create(
+                builder,
+                &fb::ChatOpenDmRequestTableArgs {
+                    requester: Some(requester),
+                    targets: Some(targets),
+                },
+            );
+            (
+                fb::ClientRequestPayload::ChatOpenDmRequestTable,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ChatJoinLeaveChannel { request } => {
+            let channel_id = builder.create_string(request.channel_id.as_str());
+            let actor = build_chat_actor_spec(builder, &request.actor);
+            let req = fb::ChatJoinLeaveChannelRequestTable::create(
+                builder,
+                &fb::ChatJoinLeaveChannelRequestTableArgs {
+                    channel_id: Some(channel_id),
+                    actor: Some(actor),
+                    join: request.join,
+                },
+            );
+            (
+                fb::ClientRequestPayload::ChatJoinLeaveChannelRequestTable,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ChatSendMessage { request } => {
+            let channel_id = builder.create_string(request.channel_id.as_str());
+            let sender = build_chat_actor_spec(builder, &request.sender);
+            let body = builder.create_string(&request.body);
+            let mentions = build_fb_string_vec(builder, &request.mentions);
+            let req = fb::ChatSendMessageRequestTable::create(
+                builder,
+                &fb::ChatSendMessageRequestTableArgs {
+                    channel_id: Some(channel_id),
+                    has_thread_root_id: request.thread_root_id.is_some(),
+                    thread_root_id: request.thread_root_id.unwrap_or(0),
+                    also_broadcast_to_channel: request.also_broadcast_to_channel,
+                    sender: Some(sender),
+                    body: Some(body),
+                    mentions: Some(mentions),
+                    has_wake: request.wake.is_some(),
+                    wake: request.wake.unwrap_or(false),
+                },
+            );
+            (
+                fb::ClientRequestPayload::ChatSendMessageRequestTable,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ChatReadMessages { request } => {
+            let channel_id = builder.create_string(request.channel_id.as_str());
+            let viewer = build_chat_actor_spec(builder, &request.viewer);
+            let req = fb::ChatReadMessagesRequestTable::create(
+                builder,
+                &fb::ChatReadMessagesRequestTableArgs {
+                    channel_id: Some(channel_id),
+                    has_thread_root_id: request.thread_root_id.is_some(),
+                    thread_root_id: request.thread_root_id.unwrap_or(0),
+                    viewer: Some(viewer),
+                    has_after_id: request.after_id.is_some(),
+                    after_id: request.after_id.unwrap_or(0),
+                    has_before_id: request.before_id.is_some(),
+                    before_id: request.before_id.unwrap_or(0),
+                    unread_only: request.unread_only,
+                    has_limit: request.limit.is_some(),
+                    limit: request.limit.unwrap_or(0).min(u32::MAX as usize) as u32,
+                    mark_read: request.mark_read,
+                },
+            );
+            (
+                fb::ClientRequestPayload::ChatReadMessagesRequestTable,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ChatSignal { request } => {
+            let channel_id = builder.create_string(request.channel_id.as_str());
+            let actor = build_chat_actor_spec(builder, &request.actor);
+            let signal = builder.create_string(request.signal.as_str());
+            let note = request.note.as_ref().map(|s| builder.create_string(s));
+            let req = fb::ChatSignalRequestTable::create(
+                builder,
+                &fb::ChatSignalRequestTableArgs {
+                    channel_id: Some(channel_id),
+                    message_id: request.message_id,
+                    actor: Some(actor),
+                    signal: Some(signal),
+                    note,
+                    remove: request.remove,
+                    exclusive_claim: request.exclusive_claim,
+                },
+            );
+            (
+                fb::ClientRequestPayload::ChatSignalRequestTable,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ChatMarkRead { request } => {
+            let channel_id = builder.create_string(request.channel_id.as_str());
+            let viewer = build_chat_actor_spec(builder, &request.viewer);
+            let req = fb::ChatMarkReadRequestTable::create(
+                builder,
+                &fb::ChatMarkReadRequestTableArgs {
+                    channel_id: Some(channel_id),
+                    viewer: Some(viewer),
+                    has_last_read_id: request.last_read_id.is_some(),
+                    last_read_id: request.last_read_id.unwrap_or(0),
+                },
+            );
+            (
+                fb::ClientRequestPayload::ChatMarkReadRequestTable,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ChatSearch { request } => {
+            let query = request.query.as_ref().map(|s| builder.create_string(s));
+            let channel_id = request
+                .channel_id
+                .as_ref()
+                .map(|c| builder.create_string(c.as_str()));
+            let author = request.author.as_ref().map(|s| builder.create_string(s));
+            let mention = request.mention.as_ref().map(|s| builder.create_string(s));
+            let signal = request
+                .signal
+                .as_ref()
+                .map(|s| builder.create_string(s.as_str()));
+            let viewer = build_chat_actor_spec(builder, &request.viewer);
+            let req = fb::ChatSearchRequestTable::create(
+                builder,
+                &fb::ChatSearchRequestTableArgs {
+                    query,
+                    channel_id,
+                    author,
+                    mention,
+                    signal,
+                    has_since_ms: request.since_ms.is_some(),
+                    since_ms: request.since_ms.unwrap_or(0),
+                    has_limit: request.limit.is_some(),
+                    limit: request.limit.unwrap_or(0).min(u32::MAX as usize) as u32,
+                    viewer: Some(viewer),
+                },
+            );
+            (
+                fb::ClientRequestPayload::ChatSearchRequestTable,
                 req.as_union_value(),
             )
         }
@@ -1777,6 +2217,142 @@ pub fn build_server_message<'a>(
                         r.as_union_value(),
                     )
                 }
+                ServerResult::ChatMemberProfile { profile } => {
+                    let profile = build_chat_member_profile(builder, profile);
+                    let r = fb::ChatMemberProfileResult::create(
+                        builder,
+                        &fb::ChatMemberProfileResultArgs {
+                            profile: Some(profile),
+                        },
+                    );
+                    (
+                        fb::ServerResultPayload::ChatMemberProfileResult,
+                        r.as_union_value(),
+                    )
+                }
+                ServerResult::ChatMembers { members } => {
+                    let offsets: Vec<_> = members
+                        .iter()
+                        .map(|m| build_chat_member_profile(builder, m))
+                        .collect();
+                    let vec = builder.create_vector(&offsets);
+                    let r = fb::ChatMembersResult::create(
+                        builder,
+                        &fb::ChatMembersResultArgs { members: Some(vec) },
+                    );
+                    (
+                        fb::ServerResultPayload::ChatMembersResult,
+                        r.as_union_value(),
+                    )
+                }
+                ServerResult::ChatChannels { channels } => {
+                    let offsets: Vec<_> = channels
+                        .iter()
+                        .map(|c| build_chat_channel(builder, c))
+                        .collect();
+                    let vec = builder.create_vector(&offsets);
+                    let r = fb::ChatChannelsResult::create(
+                        builder,
+                        &fb::ChatChannelsResultArgs {
+                            channels: Some(vec),
+                        },
+                    );
+                    (
+                        fb::ServerResultPayload::ChatChannelsResult,
+                        r.as_union_value(),
+                    )
+                }
+                ServerResult::ChatChannel { channel } => {
+                    let channel = build_chat_channel(builder, channel);
+                    let r = fb::ChatChannelResult::create(
+                        builder,
+                        &fb::ChatChannelResultArgs {
+                            channel: Some(channel),
+                        },
+                    );
+                    (
+                        fb::ServerResultPayload::ChatChannelResult,
+                        r.as_union_value(),
+                    )
+                }
+                ServerResult::ChatSendMessage { response } => {
+                    let message = build_chat_message(builder, &response.message);
+                    let woke_strings: Vec<String> = response
+                        .woke_session_ids
+                        .iter()
+                        .map(|s| s.as_str().to_string())
+                        .collect();
+                    let woke = build_fb_string_vec(builder, &woke_strings);
+                    let r = fb::ChatSendMessageResult::create(
+                        builder,
+                        &fb::ChatSendMessageResultArgs {
+                            message: Some(message),
+                            woke_session_ids: Some(woke),
+                        },
+                    );
+                    (
+                        fb::ServerResultPayload::ChatSendMessageResult,
+                        r.as_union_value(),
+                    )
+                }
+                ServerResult::ChatReadMessages { response } => {
+                    let channel = build_chat_channel(builder, &response.channel);
+                    let msg_offsets: Vec<_> = response
+                        .messages
+                        .iter()
+                        .map(|m| build_chat_message(builder, m))
+                        .collect();
+                    let msgs = builder.create_vector(&msg_offsets);
+                    let r = fb::ChatReadMessagesResult::create(
+                        builder,
+                        &fb::ChatReadMessagesResultArgs {
+                            channel: Some(channel),
+                            messages: Some(msgs),
+                            last_read_id: response.last_read_id,
+                            has_more: response.has_more,
+                        },
+                    );
+                    (
+                        fb::ServerResultPayload::ChatReadMessagesResult,
+                        r.as_union_value(),
+                    )
+                }
+                ServerResult::ChatSignal { response } => {
+                    let message = build_chat_message(builder, &response.message);
+                    let holder = response
+                        .existing_claim_holder
+                        .as_ref()
+                        .map(|s| builder.create_string(s));
+                    let r = fb::ChatSignalResult::create(
+                        builder,
+                        &fb::ChatSignalResultArgs {
+                            applied: response.applied,
+                            message: Some(message),
+                            existing_claim_holder: holder,
+                        },
+                    );
+                    (
+                        fb::ServerResultPayload::ChatSignalResult,
+                        r.as_union_value(),
+                    )
+                }
+                ServerResult::ChatMessages { messages } => {
+                    let msg_offsets: Vec<_> = messages
+                        .iter()
+                        .map(|m| build_chat_message(builder, m))
+                        .collect();
+                    let msgs = builder.create_vector(&msg_offsets);
+                    let r = fb::ChatMessagesResult::create(
+                        builder,
+                        &fb::ChatMessagesResultArgs {
+                            messages: Some(msgs),
+                        },
+                    );
+                    (
+                        fb::ServerResultPayload::ChatMessagesResult,
+                        r.as_union_value(),
+                    )
+                }
             };
 
             let res_payload = fb::ResponsePayload::create(
@@ -2041,16 +2617,8 @@ pub fn build_server_message<'a>(
             group_keys,
             session_ids,
         } => {
-            let gk_offsets: Vec<_> = group_keys
-                .iter()
-                .map(|s| builder.create_string(s))
-                .collect();
-            let gk_vec = builder.create_vector(&gk_offsets);
-            let sid_offsets: Vec<_> = session_ids
-                .iter()
-                .map(|s| builder.create_string(s))
-                .collect();
-            let sid_vec = builder.create_vector(&sid_offsets);
+            let gk_vec = build_fb_string_vec(builder, group_keys);
+            let sid_vec = build_fb_string_vec(builder, session_ids);
             let payload = fb::RailPinsUpdatedPayload::create(
                 builder,
                 &fb::RailPinsUpdatedPayloadArgs {
@@ -2125,6 +2693,45 @@ pub fn build_server_message<'a>(
             );
             (
                 fb::ServerMessagePayload::SessionTerminatedPayload,
+                payload.as_union_value(),
+            )
+        }
+        ServerMessage::ChatMessagePosted { message } => {
+            let message = build_chat_message(builder, message);
+            let payload = fb::ChatMessagePostedPayload::create(
+                builder,
+                &fb::ChatMessagePostedPayloadArgs {
+                    message: Some(message),
+                },
+            );
+            (
+                fb::ServerMessagePayload::ChatMessagePostedPayload,
+                payload.as_union_value(),
+            )
+        }
+        ServerMessage::ChatMessageUpdated { message } => {
+            let message = build_chat_message(builder, message);
+            let payload = fb::ChatMessageUpdatedPayload::create(
+                builder,
+                &fb::ChatMessageUpdatedPayloadArgs {
+                    message: Some(message),
+                },
+            );
+            (
+                fb::ServerMessagePayload::ChatMessageUpdatedPayload,
+                payload.as_union_value(),
+            )
+        }
+        ServerMessage::ChatChannelUpdated { channel } => {
+            let channel = build_chat_channel(builder, channel);
+            let payload = fb::ChatChannelUpdatedPayload::create(
+                builder,
+                &fb::ChatChannelUpdatedPayloadArgs {
+                    channel: Some(channel),
+                },
+            );
+            (
+                fb::ServerMessagePayload::ChatChannelUpdatedPayload,
                 payload.as_union_value(),
             )
         }
@@ -2224,6 +2831,14 @@ pub enum ServerResultBorrowed<'a> {
         compression: u8,
         payload: &'a [u8],
     },
+    ChatMemberProfile(ChatMemberProfile),
+    ChatMembers(Vec<ChatMemberProfile>),
+    ChatChannels(Vec<ChatChannel>),
+    ChatChannel(ChatChannel),
+    ChatSendMessage(triage_core::chat::ChatSendMessageResponse),
+    ChatReadMessages(triage_core::chat::ChatReadMessagesResponse),
+    ChatSignal(triage_core::chat::ChatSignalResponse),
+    ChatMessages(Vec<ChatMessage>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2318,6 +2933,9 @@ pub enum ServerMessageBorrowed<'a> {
     SessionTerminated {
         session_id: &'a str,
     },
+    ChatMessagePosted(ChatMessage),
+    ChatMessageUpdated(ChatMessage),
+    ChatChannelUpdated(ChatChannel),
 }
 
 pub fn parse_fb_server_message_borrowed<'a>(
@@ -2537,6 +3155,141 @@ pub fn parse_fb_server_message_borrowed<'a>(
                     ServerResultBorrowed::Paired {
                         token: paired.token().unwrap_or(""),
                     }
+                }
+                fb::ServerResultPayload::ChatMemberProfileResult => {
+                    let r = resp.result_as_chat_member_profile_result().ok_or_else(|| {
+                        crate::ProtocolError::new(
+                            "invalid_flatbuffer",
+                            "missing chat member profile result",
+                        )
+                    })?;
+                    let profile = r.profile().ok_or_else(|| {
+                        crate::ProtocolError::new("invalid_flatbuffer", "missing profile")
+                    })?;
+                    ServerResultBorrowed::ChatMemberProfile(parse_fb_chat_member_profile(profile)?)
+                }
+                fb::ServerResultPayload::ChatMembersResult => {
+                    let r = resp.result_as_chat_members_result().ok_or_else(|| {
+                        crate::ProtocolError::new(
+                            "invalid_flatbuffer",
+                            "missing chat members result",
+                        )
+                    })?;
+                    let mut out = Vec::new();
+                    if let Some(members) = r.members() {
+                        for m in members.iter() {
+                            out.push(parse_fb_chat_member_profile(m)?);
+                        }
+                    }
+                    ServerResultBorrowed::ChatMembers(out)
+                }
+                fb::ServerResultPayload::ChatChannelsResult => {
+                    let r = resp.result_as_chat_channels_result().ok_or_else(|| {
+                        crate::ProtocolError::new(
+                            "invalid_flatbuffer",
+                            "missing chat channels result",
+                        )
+                    })?;
+                    let mut out = Vec::new();
+                    if let Some(channels) = r.channels() {
+                        for c in channels.iter() {
+                            out.push(parse_fb_chat_channel(c)?);
+                        }
+                    }
+                    ServerResultBorrowed::ChatChannels(out)
+                }
+                fb::ServerResultPayload::ChatChannelResult => {
+                    let r = resp.result_as_chat_channel_result().ok_or_else(|| {
+                        crate::ProtocolError::new(
+                            "invalid_flatbuffer",
+                            "missing chat channel result",
+                        )
+                    })?;
+                    let channel = r.channel().ok_or_else(|| {
+                        crate::ProtocolError::new("invalid_flatbuffer", "missing channel")
+                    })?;
+                    ServerResultBorrowed::ChatChannel(parse_fb_chat_channel(channel)?)
+                }
+                fb::ServerResultPayload::ChatSendMessageResult => {
+                    let r = resp.result_as_chat_send_message_result().ok_or_else(|| {
+                        crate::ProtocolError::new(
+                            "invalid_flatbuffer",
+                            "missing chat send message result",
+                        )
+                    })?;
+                    let message = r.message().ok_or_else(|| {
+                        crate::ProtocolError::new("invalid_flatbuffer", "missing message")
+                    })?;
+                    let mut woke_session_ids = Vec::new();
+                    if let Some(sids) = r.woke_session_ids() {
+                        for s in sids.iter() {
+                            woke_session_ids.push(SessionId::new(s).map_err(|e| {
+                                crate::ProtocolError::new("invalid_session_id", e.to_string())
+                            })?);
+                        }
+                    }
+                    ServerResultBorrowed::ChatSendMessage(
+                        triage_core::chat::ChatSendMessageResponse {
+                            message: parse_fb_chat_message(message)?,
+                            woke_session_ids,
+                        },
+                    )
+                }
+                fb::ServerResultPayload::ChatReadMessagesResult => {
+                    let r = resp.result_as_chat_read_messages_result().ok_or_else(|| {
+                        crate::ProtocolError::new(
+                            "invalid_flatbuffer",
+                            "missing chat read messages result",
+                        )
+                    })?;
+                    let channel = r.channel().ok_or_else(|| {
+                        crate::ProtocolError::new("invalid_flatbuffer", "missing channel")
+                    })?;
+                    let mut messages = Vec::new();
+                    if let Some(vec) = r.messages() {
+                        for m in vec.iter() {
+                            messages.push(parse_fb_chat_message(m)?);
+                        }
+                    }
+                    ServerResultBorrowed::ChatReadMessages(
+                        triage_core::chat::ChatReadMessagesResponse {
+                            channel: parse_fb_chat_channel(channel)?,
+                            messages,
+                            last_read_id: r.last_read_id(),
+                            has_more: r.has_more(),
+                        },
+                    )
+                }
+                fb::ServerResultPayload::ChatSignalResult => {
+                    let r = resp.result_as_chat_signal_result().ok_or_else(|| {
+                        crate::ProtocolError::new(
+                            "invalid_flatbuffer",
+                            "missing chat signal result",
+                        )
+                    })?;
+                    let message = r.message().ok_or_else(|| {
+                        crate::ProtocolError::new("invalid_flatbuffer", "missing message")
+                    })?;
+                    ServerResultBorrowed::ChatSignal(triage_core::chat::ChatSignalResponse {
+                        applied: r.applied(),
+                        message: parse_fb_chat_message(message)?,
+                        existing_claim_holder: r.existing_claim_holder().map(str::to_string),
+                    })
+                }
+                fb::ServerResultPayload::ChatMessagesResult => {
+                    let r = resp.result_as_chat_messages_result().ok_or_else(|| {
+                        crate::ProtocolError::new(
+                            "invalid_flatbuffer",
+                            "missing chat messages result",
+                        )
+                    })?;
+                    let mut messages = Vec::new();
+                    if let Some(vec) = r.messages() {
+                        for m in vec.iter() {
+                            messages.push(parse_fb_chat_message(m)?);
+                        }
+                    }
+                    ServerResultBorrowed::ChatMessages(messages)
                 }
                 _ => {
                     return Err(crate::ProtocolError::new(
@@ -2791,9 +3544,600 @@ pub fn parse_fb_server_message_borrowed<'a>(
             })?;
             Ok(ServerMessageBorrowed::SessionTerminated { session_id })
         }
+        fb::ServerMessagePayload::ChatMessagePostedPayload => {
+            let payload = root
+                .payload_as_chat_message_posted_payload()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "missing chat message posted payload",
+                    )
+                })?;
+            let msg = payload.message().ok_or_else(|| {
+                crate::ProtocolError::new("invalid_flatbuffer", "missing message")
+            })?;
+            Ok(ServerMessageBorrowed::ChatMessagePosted(
+                parse_fb_chat_message(msg)?,
+            ))
+        }
+        fb::ServerMessagePayload::ChatMessageUpdatedPayload => {
+            let payload = root
+                .payload_as_chat_message_updated_payload()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "missing chat message updated payload",
+                    )
+                })?;
+            let msg = payload.message().ok_or_else(|| {
+                crate::ProtocolError::new("invalid_flatbuffer", "missing message")
+            })?;
+            Ok(ServerMessageBorrowed::ChatMessageUpdated(
+                parse_fb_chat_message(msg)?,
+            ))
+        }
+        fb::ServerMessagePayload::ChatChannelUpdatedPayload => {
+            let payload = root
+                .payload_as_chat_channel_updated_payload()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "missing chat channel updated payload",
+                    )
+                })?;
+            let ch = payload.channel().ok_or_else(|| {
+                crate::ProtocolError::new("invalid_flatbuffer", "missing channel")
+            })?;
+            Ok(ServerMessageBorrowed::ChatChannelUpdated(
+                parse_fb_chat_channel(ch)?,
+            ))
+        }
         _ => Err(crate::ProtocolError::new(
             "invalid_flatbuffer",
             "unknown server message payload type",
         )),
     }
+}
+
+fn check_str_len(s: &str, max_bytes: usize, field: &str) -> Result<(), crate::ProtocolError> {
+    validate_str_byte_len(s, max_bytes, field)
+        .map_err(|err| crate::ProtocolError::new("invalid_request", err.to_string()))
+}
+
+fn check_fb_str_len(
+    s: &str,
+    max_bytes: usize,
+    field: &str,
+) -> Result<String, crate::ProtocolError> {
+    check_str_len(s, max_bytes, field)?;
+    Ok(s.to_string())
+}
+
+fn check_string_vec_item_count(
+    len: usize,
+    field: &str,
+    max_items: usize,
+) -> Result<(), crate::ProtocolError> {
+    if len > max_items {
+        return Err(crate::ProtocolError::new(
+            "invalid_request",
+            format!("{field} exceeds maximum item count of {max_items}"),
+        ));
+    }
+    Ok(())
+}
+
+fn accumulate_string_vec_bytes(
+    total_bytes: usize,
+    s: &str,
+    field: &str,
+    max_total_bytes: usize,
+) -> Result<usize, crate::ProtocolError> {
+    total_bytes
+        .checked_add(s.len())
+        .filter(|&n| n <= max_total_bytes)
+        .ok_or_else(|| {
+            crate::ProtocolError::new(
+                "invalid_request",
+                format!("{field} exceeds maximum total size of {max_total_bytes} bytes"),
+            )
+        })
+}
+
+fn validate_string_vec(strings: &[String], field: &str) -> Result<(), crate::ProtocolError> {
+    validate_string_vec_bounds(strings, field)
+        .map_err(|err| crate::ProtocolError::new("invalid_request", err.to_string()))
+}
+
+/// Enforce the same string and vector bounds on JSON-decoded chat client requests
+/// that FlatBuffers decoding enforces on binary frames.
+pub(crate) fn validate_chat_client_request(
+    request: &ClientRequest,
+) -> Result<(), crate::ProtocolError> {
+    match request {
+        ClientRequest::ChatRegisterProfile { request } => {
+            if let Some(handle) = &request.handle {
+                check_str_len(handle, CHAT_HANDLE_MAX_LEN * 4, "handle")?;
+            }
+            if let Some(role) = &request.role {
+                check_str_len(role, CHAT_ROLE_MAX_LEN * 4, "role")?;
+            }
+        }
+        ClientRequest::ChatCreateChannel { request } => {
+            check_str_len(&request.name, CHAT_CHANNEL_NAME_MAX_LEN, "name")?;
+            if let Some(topic) = &request.topic {
+                check_str_len(topic, CHAT_TOPIC_MAX_LEN * 4, "topic")?;
+            }
+            validate_string_vec(&request.member_targets, "member_targets")?;
+        }
+        ClientRequest::ChatOpenDm { request } => {
+            validate_string_vec(&request.targets, "targets")?;
+        }
+        ClientRequest::ChatSendMessage { request } => {
+            check_str_len(&request.body, CHAT_MESSAGE_MAX_BODY_LEN, "body")?;
+            validate_string_vec(&request.mentions, "mentions")?;
+        }
+        ClientRequest::ChatSignal { request } => {
+            if let Some(note) = &request.note {
+                check_str_len(note, CHAT_SIGNAL_NOTE_MAX_LEN * 4, "note")?;
+            }
+        }
+        ClientRequest::ChatSearch { request } => {
+            if let Some(query) = &request.query {
+                check_str_len(query, CHAT_SEARCH_QUERY_MAX_LEN, "query")?;
+            }
+            if let Some(author) = &request.author {
+                check_str_len(author, CHAT_TARGET_MAX_LEN, "author")?;
+            }
+            if let Some(mention) = &request.mention {
+                check_str_len(mention, CHAT_TARGET_MAX_LEN, "mention")?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_fb_channel_id(raw: Option<&str>, field: &str) -> Result<ChannelId, crate::ProtocolError> {
+    let value = raw
+        .ok_or_else(|| crate::ProtocolError::new("missing_field", format!("{field} is missing")))?;
+    ChannelId::new(value)
+        .map_err(|e| crate::ProtocolError::new("invalid_channel_id", e.to_string()))
+}
+
+fn parse_fb_session_id(raw: Option<&str>, field: &str) -> Result<SessionId, crate::ProtocolError> {
+    let value = raw
+        .ok_or_else(|| crate::ProtocolError::new("missing_field", format!("{field} is missing")))?;
+    SessionId::new(value)
+        .map_err(|e| crate::ProtocolError::new("invalid_session_id", e.to_string()))
+}
+
+fn parse_fb_string_vec(
+    vec: Option<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<&str>>>,
+    field: &str,
+) -> Result<Vec<String>, crate::ProtocolError> {
+    parse_fb_string_vec_with_limits(
+        vec,
+        field,
+        MAX_FB_STRING_VEC_ITEMS,
+        MAX_FB_STRING_VEC_TOTAL_BYTES,
+    )
+}
+
+fn parse_fb_string_vec_with_limits(
+    vec: Option<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<&str>>>,
+    field: &str,
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Result<Vec<String>, crate::ProtocolError> {
+    let Some(v) = vec else {
+        return Ok(Vec::new());
+    };
+    check_string_vec_item_count(v.len(), field, max_items)?;
+    let mut out = Vec::with_capacity(v.len());
+    let mut total_bytes = 0usize;
+    for s in v.iter() {
+        total_bytes = accumulate_string_vec_bytes(total_bytes, s, field, max_total_bytes)?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn build_fb_string_vec<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    strings: &[String],
+) -> flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<&'a str>>> {
+    let offsets: Vec<_> = strings.iter().map(|s| builder.create_string(s)).collect();
+    builder.create_vector(&offsets)
+}
+
+fn build_chat_actor_spec<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    actor: &ChatActorSpec,
+) -> flatbuffers::WIPOffset<fb::ChatActorSpecTable<'a>> {
+    let session_id = actor
+        .session_id
+        .as_ref()
+        .map(|s| builder.create_string(s.as_str()));
+    let client_id = actor
+        .client_id
+        .as_ref()
+        .map(|c| builder.create_string(c.as_str()));
+    fb::ChatActorSpecTable::create(
+        builder,
+        &fb::ChatActorSpecTableArgs {
+            session_id,
+            client_id,
+        },
+    )
+}
+
+fn parse_chat_actor_spec(
+    table: Option<fb::ChatActorSpecTable<'_>>,
+) -> Result<ChatActorSpec, crate::ProtocolError> {
+    let Some(table) = table else {
+        return Ok(ChatActorSpec::default());
+    };
+    let session_id = match table.session_id() {
+        Some(raw) => Some(
+            SessionId::new(raw)
+                .map_err(|e| crate::ProtocolError::new("invalid_session_id", e.to_string()))?,
+        ),
+        None => None,
+    };
+    let client_id = match table.client_id() {
+        Some(raw) => Some(
+            ClientId::new(raw)
+                .map_err(|e| crate::ProtocolError::new("invalid_client_id", e.to_string()))?,
+        ),
+        None => None,
+    };
+    Ok(ChatActorSpec {
+        session_id,
+        client_id,
+    })
+}
+
+fn channel_kind_to_fb(kind: ChannelKind) -> fb::ChatChannelKind {
+    match kind {
+        ChannelKind::Public => fb::ChatChannelKind::Public,
+        ChannelKind::Repo => fb::ChatChannelKind::Repo,
+        ChannelKind::Direct => fb::ChatChannelKind::Direct,
+    }
+}
+
+fn try_channel_kind_from_fb(
+    kind: fb::ChatChannelKind,
+) -> Result<ChannelKind, crate::ProtocolError> {
+    match kind {
+        fb::ChatChannelKind::Public => Ok(ChannelKind::Public),
+        fb::ChatChannelKind::Repo => Ok(ChannelKind::Repo),
+        fb::ChatChannelKind::Direct => Ok(ChannelKind::Direct),
+        other => Err(crate::ProtocolError::new(
+            "invalid_channel_kind",
+            format!("unsupported channel kind discriminant {}", other.0),
+        )),
+    }
+}
+
+fn channel_kind_from_fb(kind: fb::ChatChannelKind) -> ChannelKind {
+    try_channel_kind_from_fb(kind).unwrap_or(ChannelKind::Public)
+}
+
+fn chat_author_kind_to_fb(kind: ChatAuthorKind) -> fb::ChatAuthorKind {
+    match kind {
+        ChatAuthorKind::Human => fb::ChatAuthorKind::Human,
+        ChatAuthorKind::Agent => fb::ChatAuthorKind::Agent,
+        ChatAuthorKind::Shell => fb::ChatAuthorKind::Shell,
+        ChatAuthorKind::System => fb::ChatAuthorKind::System,
+    }
+}
+
+fn chat_author_kind_from_fb(kind: fb::ChatAuthorKind) -> ChatAuthorKind {
+    match kind {
+        fb::ChatAuthorKind::Agent => ChatAuthorKind::Agent,
+        fb::ChatAuthorKind::Shell => ChatAuthorKind::Shell,
+        fb::ChatAuthorKind::System => ChatAuthorKind::System,
+        _ => ChatAuthorKind::Human,
+    }
+}
+
+fn chat_presence_to_fb(p: ChatPresence) -> fb::ChatPresence {
+    match p {
+        ChatPresence::Waiting => fb::ChatPresence::Waiting,
+        ChatPresence::Active => fb::ChatPresence::Active,
+        ChatPresence::IdleReady => fb::ChatPresence::IdleReady,
+        ChatPresence::Offline => fb::ChatPresence::Offline,
+    }
+}
+
+fn chat_presence_from_fb(p: fb::ChatPresence) -> ChatPresence {
+    match p {
+        fb::ChatPresence::Waiting => ChatPresence::Waiting,
+        fb::ChatPresence::Active => ChatPresence::Active,
+        fb::ChatPresence::IdleReady => ChatPresence::IdleReady,
+        _ => ChatPresence::Offline,
+    }
+}
+
+fn agent_kind_to_fb(kind: AgentKind) -> fb::AgentKind {
+    match kind {
+        AgentKind::Claude => fb::AgentKind::Claude,
+        AgentKind::Codex => fb::AgentKind::Codex,
+        AgentKind::Antigravity => fb::AgentKind::Antigravity,
+        AgentKind::Muse => fb::AgentKind::Muse,
+        AgentKind::Grok => fb::AgentKind::Grok,
+    }
+}
+
+fn agent_kind_from_fb(kind: fb::AgentKind) -> Option<AgentKind> {
+    match kind {
+        fb::AgentKind::Claude => Some(AgentKind::Claude),
+        fb::AgentKind::Codex => Some(AgentKind::Codex),
+        fb::AgentKind::Antigravity => Some(AgentKind::Antigravity),
+        fb::AgentKind::Muse => Some(AgentKind::Muse),
+        fb::AgentKind::Grok => Some(AgentKind::Grok),
+        _ => None,
+    }
+}
+
+fn build_chat_member_profile<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    profile: &ChatMemberProfile,
+) -> flatbuffers::WIPOffset<fb::ChatMemberProfileTable<'a>> {
+    let actor_id = builder.create_string(&profile.actor_id);
+    let session_id = profile
+        .session_id
+        .as_ref()
+        .map(|s| builder.create_string(s.as_str()));
+    let handle = builder.create_string(&profile.handle);
+    let role = profile.role.as_ref().map(|r| builder.create_string(r));
+    let joined_strings: Vec<String> = profile
+        .joined_channels
+        .iter()
+        .map(|c| c.as_str().to_string())
+        .collect();
+    let joined_channels = build_fb_string_vec(builder, &joined_strings);
+    fb::ChatMemberProfileTable::create(
+        builder,
+        &fb::ChatMemberProfileTableArgs {
+            actor_id: Some(actor_id),
+            kind: chat_author_kind_to_fb(profile.kind),
+            session_id,
+            has_agent_kind: profile.agent_kind.is_some(),
+            agent_kind: profile
+                .agent_kind
+                .map(agent_kind_to_fb)
+                .unwrap_or(fb::AgentKind::Claude),
+            handle: Some(handle),
+            role,
+            presence: chat_presence_to_fb(profile.presence),
+            joined_channels: Some(joined_channels),
+            updated_at_ms: profile.updated_at_ms,
+        },
+    )
+}
+
+fn parse_fb_chat_member_profile(
+    table: fb::ChatMemberProfileTable<'_>,
+) -> Result<ChatMemberProfile, crate::ProtocolError> {
+    let session_id = match table.session_id() {
+        Some(raw) if !raw.is_empty() => Some(
+            SessionId::new(raw)
+                .map_err(|e| crate::ProtocolError::new("invalid_session_id", e.to_string()))?,
+        ),
+        _ => None,
+    };
+    let mut joined_channels = Vec::new();
+    if let Some(chs) = table.joined_channels() {
+        for c in chs.iter() {
+            joined_channels.push(
+                ChannelId::new(c)
+                    .map_err(|e| crate::ProtocolError::new("invalid_channel_id", e.to_string()))?,
+            );
+        }
+    }
+    Ok(ChatMemberProfile {
+        actor_id: table.actor_id().unwrap_or("").to_string(),
+        kind: chat_author_kind_from_fb(table.kind()),
+        session_id,
+        agent_kind: if table.has_agent_kind() {
+            agent_kind_from_fb(table.agent_kind())
+        } else {
+            None
+        },
+        handle: table.handle().unwrap_or("").to_string(),
+        role: table.role().map(str::to_string),
+        presence: chat_presence_from_fb(table.presence()),
+        joined_channels,
+        updated_at_ms: table.updated_at_ms(),
+    })
+}
+
+fn build_chat_channel<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    ch: &ChatChannel,
+) -> flatbuffers::WIPOffset<fb::ChatChannelTable<'a>> {
+    let id = builder.create_string(ch.id.as_str());
+    let name = builder.create_string(&ch.name);
+    let topic = ch.topic.as_ref().map(|t| builder.create_string(t));
+    let repo_root = ch.repo_root.as_ref().map(|r| builder.create_string(r));
+    let member_ids = build_fb_string_vec(builder, &ch.member_ids);
+    fb::ChatChannelTable::create(
+        builder,
+        &fb::ChatChannelTableArgs {
+            id: Some(id),
+            name: Some(name),
+            kind: channel_kind_to_fb(ch.kind),
+            topic,
+            repo_root,
+            member_ids: Some(member_ids),
+            last_message_id: ch.last_message_id,
+            last_activity_ms: ch.last_activity_ms,
+            unread_count: ch.unread_count,
+            unread_mention_count: ch.unread_mention_count,
+            archived: ch.archived,
+        },
+    )
+}
+
+fn parse_fb_chat_channel(
+    table: fb::ChatChannelTable<'_>,
+) -> Result<ChatChannel, crate::ProtocolError> {
+    let raw_id = table
+        .id()
+        .ok_or_else(|| crate::ProtocolError::new("missing_field", "channel id is missing"))?;
+    let id = ChannelId::new(raw_id)
+        .map_err(|e| crate::ProtocolError::new("invalid_channel_id", e.to_string()))?;
+    Ok(ChatChannel {
+        id,
+        name: table.name().unwrap_or("").to_string(),
+        kind: channel_kind_from_fb(table.kind()),
+        topic: table.topic().map(str::to_string),
+        repo_root: table.repo_root().map(str::to_string),
+        member_ids: table
+            .member_ids()
+            .map(|v| v.iter().map(str::to_string).collect())
+            .unwrap_or_default(),
+        last_message_id: table.last_message_id(),
+        last_activity_ms: table.last_activity_ms(),
+        unread_count: table.unread_count(),
+        unread_mention_count: table.unread_mention_count(),
+        archived: table.archived(),
+    })
+}
+
+fn build_chat_message<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    msg: &ChatMessage,
+) -> flatbuffers::WIPOffset<fb::ChatMessageTable<'a>> {
+    let channel_id = builder.create_string(msg.channel_id.as_str());
+    let author_id = builder.create_string(&msg.author_id);
+    let author_handle = builder.create_string(&msg.author_handle);
+    let author_session_id = msg
+        .author_session_id
+        .as_ref()
+        .map(|s| builder.create_string(s.as_str()));
+    let body = builder.create_string(&msg.body);
+    let mention_offsets: Vec<_> = msg
+        .mentions
+        .iter()
+        .map(|m| {
+            let token = builder.create_string(&m.token);
+            let actor_id = m.actor_id.as_ref().map(|a| builder.create_string(a));
+            fb::ChatMentionTable::create(
+                builder,
+                &fb::ChatMentionTableArgs {
+                    token: Some(token),
+                    actor_id,
+                },
+            )
+        })
+        .collect();
+    let mentions = builder.create_vector(&mention_offsets);
+    let signal_offsets: Vec<_> = msg
+        .signals
+        .iter()
+        .map(|s| {
+            let kind = builder.create_string(s.kind.as_str());
+            let actor_id = builder.create_string(&s.actor_id);
+            let actor_handle = builder.create_string(&s.actor_handle);
+            let note = s.note.as_ref().map(|n| builder.create_string(n));
+            fb::ChatSignalTable::create(
+                builder,
+                &fb::ChatSignalTableArgs {
+                    kind: Some(kind),
+                    actor_id: Some(actor_id),
+                    actor_handle: Some(actor_handle),
+                    note,
+                    updated_at_ms: s.updated_at_ms,
+                },
+            )
+        })
+        .collect();
+    let signals = builder.create_vector(&signal_offsets);
+    fb::ChatMessageTable::create(
+        builder,
+        &fb::ChatMessageTableArgs {
+            id: msg.id,
+            channel_id: Some(channel_id),
+            has_thread_root_id: msg.thread_root_id.is_some(),
+            thread_root_id: msg.thread_root_id.unwrap_or(0),
+            also_broadcast_to_channel: msg.also_broadcast_to_channel,
+            author_id: Some(author_id),
+            author_handle: Some(author_handle),
+            author_kind: chat_author_kind_to_fb(msg.author_kind),
+            author_session_id,
+            body: Some(body),
+            mentions: Some(mentions),
+            signals: Some(signals),
+            reply_count: msg.reply_count,
+            has_latest_reply_at_ms: msg.latest_reply_at_ms.is_some(),
+            latest_reply_at_ms: msg.latest_reply_at_ms.unwrap_or(0),
+            created_at_ms: msg.created_at_ms,
+        },
+    )
+}
+
+fn parse_fb_chat_message(
+    table: fb::ChatMessageTable<'_>,
+) -> Result<ChatMessage, crate::ProtocolError> {
+    let raw_ch = table
+        .channel_id()
+        .ok_or_else(|| crate::ProtocolError::new("missing_field", "channel_id is missing"))?;
+    let channel_id = ChannelId::new(raw_ch)
+        .map_err(|e| crate::ProtocolError::new("invalid_channel_id", e.to_string()))?;
+    let author_session_id = match table.author_session_id() {
+        Some(raw) if !raw.is_empty() => Some(
+            SessionId::new(raw)
+                .map_err(|e| crate::ProtocolError::new("invalid_session_id", e.to_string()))?,
+        ),
+        _ => None,
+    };
+    let mut mentions = Vec::new();
+    if let Some(vec) = table.mentions() {
+        for m in vec.iter() {
+            mentions.push(ChatMention {
+                token: m.token().unwrap_or("").to_string(),
+                actor_id: m.actor_id().map(str::to_string),
+            });
+        }
+    }
+    let mut signals = table
+        .signals()
+        .map_or_else(Vec::new, |v| Vec::with_capacity(v.len()));
+    if let Some(vec) = table.signals() {
+        for s in vec.iter() {
+            let kind_str = s.kind().ok_or_else(|| {
+                crate::ProtocolError::new("missing_field", "signal kind is missing")
+            })?;
+            let kind = ChatSignalKind::parse(kind_str)
+                .map_err(|e| crate::ProtocolError::new("invalid_signal", e.to_string()))?;
+            signals.push(ChatSignal {
+                kind,
+                actor_id: s.actor_id().unwrap_or("").to_string(),
+                actor_handle: s.actor_handle().unwrap_or("").to_string(),
+                note: s.note().map(str::to_string),
+                updated_at_ms: s.updated_at_ms(),
+            });
+        }
+    }
+    Ok(ChatMessage {
+        id: table.id(),
+        channel_id,
+        thread_root_id: table.has_thread_root_id().then(|| table.thread_root_id()),
+        also_broadcast_to_channel: table.also_broadcast_to_channel(),
+        author_id: table.author_id().unwrap_or("").to_string(),
+        author_handle: table.author_handle().unwrap_or("").to_string(),
+        author_kind: chat_author_kind_from_fb(table.author_kind()),
+        author_session_id,
+        body: table.body().unwrap_or("").to_string(),
+        mentions,
+        signals,
+        reply_count: table.reply_count(),
+        latest_reply_at_ms: table
+            .has_latest_reply_at_ms()
+            .then(|| table.latest_reply_at_ms()),
+        created_at_ms: table.created_at_ms(),
+    })
 }

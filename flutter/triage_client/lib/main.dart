@@ -17,8 +17,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:triage_client/daemon_disk_stats.dart';
 import 'package:triage_client/daemon_host_stats.dart';
 import 'package:triage_client/services/triage_websocket_client.dart';
+import 'package:triage_client/models/chat_models.dart';
 import 'package:triage_client/models/terminal_models.dart';
 import 'package:triage_client/models/daemon_server.dart';
+import 'package:triage_client/widgets/chat_workspace.dart';
 import 'package:triage_client/widgets/terminal_pane.dart';
 import 'package:triage_client/services/generation_claims.dart';
 import 'package:triage_client/services/server_store.dart';
@@ -300,6 +302,9 @@ bool showNewSessionShellMenuForPlatform(TargetPlatform platform) {
 
 @visibleForTesting
 bool debugForceMobileLayoutForTest = false;
+
+@visibleForTesting
+bool debugForceMockModeForTest = false;
 
 @visibleForTesting
 Future<void>? debugInitialAttachFrameFutureForTest;
@@ -1526,6 +1531,30 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
   int _createdSessionCount = 0;
   late NewSessionShell _newSessionShell;
 
+  bool _chatOpen = false;
+  List<ChatChannelVm> _chatChannels = const [];
+  List<ChatMemberVm> _chatMembers = const [];
+  String _chatSelectedChannelId = 'general';
+  List<ChatMessageVm> _chatMessages = const [];
+  int? _chatThreadRootId;
+  List<ChatMessageVm> _chatThreadMessages = const [];
+  List<ChatMessageVm>? _chatSearchResults;
+  String? _chatSearchQuery;
+  bool _chatLoading = false;
+  String? _chatError;
+  String _chatComposerDraft = '';
+  int _chatSeedSeq = 0;
+  int _chatMembersSeq = 0;
+  int _chatLoadSeq = 0;
+  int _chatSearchSeq = 0;
+  static const int _maxChatPushSeqEntries = 500;
+  int _chatPushSeq = 0;
+  final Map<int, int> _chatMessagePushSeq = {};
+  final Map<String, int> _chatChannelPushSeq = {};
+  final Map<String, int> _chatMarkedReadIds = {};
+
+  bool get _isClientConnected => _clientInitialized && _client.isConnected;
+
   SessionVm get _selectedSession => _sessions[_selectedIndex];
 
   /// The daemon we are pointed at, or null when none is configured (first run)
@@ -1687,7 +1716,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     for (final s in _sessions) {
       _setupSessionInputListener(s);
     }
-    final isMockMode = Uri.base.queryParameters['mock'] == 'true';
+    final isMockMode =
+        debugForceMockModeForTest || Uri.base.queryParameters['mock'] == 'true';
     if (!isMockMode && widget.client == null && kIsWeb) {
       // A server entry adopted from an earlier page origin (before this client
       // moved behind a reverse proxy, say) is still selected and would
@@ -1859,6 +1889,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       }
       _sessions.clear();
       _selectedIndex = 0;
+      _resetChatState();
     });
     _pendingEvents.clear();
     _websocketEventQueue.clear();
@@ -2018,7 +2049,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     await showDialog<void>(
       context: context,
       builder: (context) => SettingsDialog(
-        client: _client,
+        client: _clientInitialized ? _client : null,
         workspacePath: workspacePath,
         servers: _servers,
         selectedId: _selectedServerId,
@@ -2594,7 +2625,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
   /// the daemon's to flush (it parked them), other failures keep the
   /// client copy buffered for the next acquire.
   Future<void> _flushPendingInput(SessionVm session, String sessionId) async {
-    if (!_client.isConnected || session.isExited) return;
+    if (!_isClientConnected || session.isExited) return;
     final outcome = await _pendingSender.flush(
       sessionId,
       send: (bytes) => _client.writeInput(
@@ -2911,6 +2942,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       // empty daemon), a non-null `getRailLayout` response is authoritative for
       // both label updates and label clears. A null return means the RPC failed
       // or the daemon predates layouts, so skip label changes on that tick.
+      if (_chatOpen && !stale()) {
+        unawaited(_refreshChatMembers(generation));
+      }
       final RailLayoutRecord? layout;
       try {
         layout = await _client.getRailLayout();
@@ -3083,6 +3117,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       // The hello handshake re-seeds this; until then the previous daemon's
       // reading (if any) must not linger under the new status.
       _daemonStats = null;
+      _chatLoading = false;
     });
 
     try {
@@ -3686,9 +3721,11 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       // Git context is already applied: it was fetched before the rail was
       // built so grouping and titles land on the first frame. Only snippets
       // and judge policies remain, and they are purely additive: a row renders fine without one.
+      if (_isStale(generation)) return;
       await Future.wait([
         _seedSessionSnippets(generation),
         _seedSessionJudgePolicies(generation),
+        _seedChatState(generation),
       ]);
 
       // The active session re-syncs to its real width on its first view fit
@@ -3702,6 +3739,599 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       rethrow;
     } catch (_) {
       // Fallback
+    }
+  }
+
+  void _resetChatState() {
+    _chatSeedSeq++;
+    _chatMembersSeq++;
+    _chatLoadSeq++;
+    _chatSearchSeq++;
+    _chatPushSeq++;
+    _chatMessagePushSeq.clear();
+    _chatChannelPushSeq.clear();
+    _chatMarkedReadIds.clear();
+    _chatOpen = false;
+    _chatChannels = const [];
+    _chatMembers = const [];
+    _chatSelectedChannelId = 'general';
+    _chatMessages = const [];
+    _chatThreadRootId = null;
+    _chatThreadMessages = const [];
+    _chatSearchResults = null;
+    _chatSearchQuery = null;
+    _chatComposerDraft = '';
+    _chatLoading = false;
+    _chatError = null;
+  }
+
+  Future<bool> _seedChatState(
+    int generation, {
+    bool loadSelectedChannel = true,
+  }) async {
+    if (_disposed ||
+        generation != _connectGeneration ||
+        !_isClientConnected ||
+        _needsPairing) {
+      return false;
+    }
+    final seedSeq = ++_chatSeedSeq;
+    final membersSeq = ++_chatMembersSeq;
+    final pushSeqAtStart = _chatPushSeq;
+    try {
+      final results = await Future.wait([
+        _client.chatListChannels(),
+        _client.chatListMembers(),
+      ]);
+      if (_disposed ||
+          !mounted ||
+          generation != _connectGeneration ||
+          seedSeq != _chatSeedSeq) {
+        return false;
+      }
+      final rawChannels = results[0];
+      final rawMembers = results[1];
+      var channels = rawChannels.map(ChatChannelVm.fromJson).toList();
+      final members = rawMembers.map(ChatMemberVm.fromJson).toList();
+      setState(() {
+        if (_chatPushSeq != pushSeqAtStart) {
+          final newerById = <String, ChatChannelVm>{
+            for (final live in _chatChannels)
+              if ((_chatChannelPushSeq[live.id] ?? 0) > pushSeqAtStart)
+                live.id: live,
+          };
+          if (newerById.isNotEmpty) {
+            channels = [
+              for (final ch in channels) newerById.remove(ch.id) ?? ch,
+              ...newerById.values,
+            ];
+          }
+        }
+        if (_chatError?.startsWith('Failed to load chat:') == true) {
+          _chatError = null;
+        }
+        _chatChannels = channels;
+        if (membersSeq == _chatMembersSeq) {
+          _chatMembers = members;
+        }
+        _pruneChatChannelPushSeq(force: true);
+        if (!channels.any((c) => c.id == _chatSelectedChannelId) &&
+            channels.isNotEmpty) {
+          _switchSelectedChatChannel(channels.first.id);
+        }
+      });
+      if (loadSelectedChannel && _chatOpen) {
+        await _loadSelectedChatChannel(markRead: true);
+      }
+      return true;
+    } on TriageAuthException {
+      if (_disposed || !mounted) {
+        return false;
+      }
+      if (_chatLoading) {
+        setState(() => _chatLoading = false);
+      }
+      _routeStaleAuthFailure(generation);
+      return false;
+    } catch (error, stack) {
+      if (_disposed ||
+          !mounted ||
+          generation != _connectGeneration ||
+          seedSeq != _chatSeedSeq) {
+        return false;
+      }
+      debugPrint(
+        'Chat seed failed (pre-chat daemon or transient): $error\n$stack',
+      );
+      setState(() {
+        _chatLoading = false;
+        _chatError = 'Failed to load chat: $error';
+      });
+      return false;
+    }
+  }
+
+  Future<void> _refreshChatMembers(int generation) async {
+    if (_disposed ||
+        !mounted ||
+        generation != _connectGeneration ||
+        !_isClientConnected ||
+        _needsPairing) {
+      return;
+    }
+    final membersSeq = ++_chatMembersSeq;
+    try {
+      final rawMembers = await _client.chatListMembers();
+      if (_disposed ||
+          !mounted ||
+          generation != _connectGeneration ||
+          membersSeq != _chatMembersSeq ||
+          _needsPairing) {
+        return;
+      }
+      final members = rawMembers.map(ChatMemberVm.fromJson).toList();
+      setState(() {
+        _chatMembers = members;
+      });
+    } on TriageAuthException {
+      if (_disposed || !mounted) return;
+      _routeStaleAuthFailure(generation);
+    } catch (error, stack) {
+      debugPrint('Chat members refresh failed: $error\n$stack');
+    }
+  }
+
+  void _openChatWorkspace() {
+    setState(() {
+      _chatOpen = true;
+      _chatError = null;
+    });
+    if (!_isClientConnected) return;
+    unawaited(_openAndSeedChat(_connectGeneration));
+  }
+
+  Future<void> _openAndSeedChat(int generation) async {
+    final seeded = await _seedChatState(generation, loadSelectedChannel: false);
+    if (!seeded ||
+        _disposed ||
+        !mounted ||
+        generation != _connectGeneration ||
+        !_chatOpen) {
+      return;
+    }
+    await _loadSelectedChatChannel(markRead: true);
+  }
+
+  Future<void> _runChatAction(
+    Future<void> Function(int generation) action,
+  ) async {
+    if (!_isClientConnected) {
+      throw StateError('Not connected to daemon');
+    }
+    final generation = _connectGeneration;
+    try {
+      await action(generation);
+    } on TriageAuthException {
+      if (!_disposed && mounted) {
+        _routeStaleAuthFailure(generation);
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _activateReturnedChatChannel(
+    Map<String, dynamic> raw,
+    int generation,
+  ) async {
+    if (_disposed || !mounted || generation != _connectGeneration) {
+      return;
+    }
+    final vm = ChatChannelVm.fromJson(raw);
+    if (vm.id.isEmpty) {
+      throw StateError('Daemon returned an empty channel id');
+    }
+    setState(() {
+      _upsertChatChannel(vm);
+      _switchSelectedChatChannel(vm.id);
+    });
+    final seeded = await _seedChatState(generation, loadSelectedChannel: false);
+    if (!seeded ||
+        _disposed ||
+        !mounted ||
+        generation != _connectGeneration ||
+        _chatSelectedChannelId != vm.id) {
+      return;
+    }
+    await _loadSelectedChatChannel(markRead: true);
+  }
+
+  List<ChatMessageVm> _decodeChatMessages(Map<String, dynamic> resp) {
+    final raw = resp['messages'] as List<dynamic>? ?? const [];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(ChatMessageVm.fromJson)
+        .toList();
+  }
+
+  List<ChatMessageVm> _mergeNewerPushedMessages(
+    List<ChatMessageVm> snapshot,
+    List<ChatMessageVm> liveList,
+    int pushSeqAtStart,
+  ) {
+    final maxId = snapshot.fold<int>(0, (prev, m) => m.id > prev ? m.id : prev);
+    final newerById = <int, ChatMessageVm>{};
+    for (final m in liveList) {
+      final msgSeq = _chatMessagePushSeq[m.id] ?? 0;
+      if (m.id > maxId || msgSeq > pushSeqAtStart) {
+        newerById[m.id] = m;
+      }
+    }
+    if (newerById.isEmpty) return snapshot;
+    final merged = <ChatMessageVm>[
+      for (final m in snapshot) newerById.remove(m.id) ?? m,
+    ];
+    merged.addAll(newerById.values);
+    return merged;
+  }
+
+  Future<void> _loadSelectedChatChannel({required bool markRead}) async {
+    if (!_isClientConnected || _needsPairing) return;
+    final generation = _connectGeneration;
+    final seq = ++_chatLoadSeq;
+    final pushSeqAtStart = _chatPushSeq;
+    final targetChannelId = _chatSelectedChannelId;
+    final threadRoot = _chatThreadRootId;
+    if (mounted) {
+      setState(() {
+        _chatLoading = true;
+        if (_chatError?.startsWith('Failed to load channel:') == true) {
+          _chatError = null;
+        }
+      });
+    }
+    try {
+      final futures = <Future<Map<String, dynamic>>>[
+        _client.chatReadMessages(
+          channelId: targetChannelId,
+          limit: 100,
+          markRead: markRead,
+        ),
+        if (threadRoot != null)
+          _client.chatReadMessages(
+            channelId: targetChannelId,
+            threadRootId: threadRoot,
+            limit: 100,
+            markRead: markRead,
+          ),
+      ];
+      final responses = await Future.wait(futures);
+      if (_disposed ||
+          !mounted ||
+          generation != _connectGeneration ||
+          seq != _chatLoadSeq ||
+          targetChannelId != _chatSelectedChannelId) {
+        return;
+      }
+      final resp = responses[0];
+      var msgs = _decodeChatMessages(resp);
+      final applyThread =
+          threadRoot != null &&
+          threadRoot == _chatThreadRootId &&
+          responses.length > 1;
+      var threadMsgs = applyThread
+          ? _decodeChatMessages(responses[1])
+          : _chatThreadMessages;
+      if (_chatPushSeq != pushSeqAtStart) {
+        msgs = _mergeNewerPushedMessages(msgs, _chatMessages, pushSeqAtStart);
+        if (applyThread) {
+          threadMsgs = _mergeNewerPushedMessages(
+            threadMsgs,
+            _chatThreadMessages,
+            pushSeqAtStart,
+          );
+        }
+      }
+      final channelMap = resp['channel'] as Map<String, dynamic>?;
+      setState(() {
+        if (_chatError?.startsWith('Failed to load channel:') == true) {
+          _chatError = null;
+        }
+        _chatMessages = msgs;
+        if (applyThread) {
+          _chatThreadMessages = threadMsgs;
+        }
+        _pruneChatMessagePushSeq();
+        if (channelMap != null && channelMap.isNotEmpty) {
+          final updated = ChatChannelVm.fromJson(channelMap);
+          if (updated.id.isNotEmpty) {
+            if (markRead) {
+              final rawLastRead = (resp['last_read_id'] as num?)?.toInt() ?? 0;
+              final maxThreadSeen = applyThread && threadMsgs.isNotEmpty
+                  ? threadMsgs.map((m) => m.id).reduce((a, b) => a > b ? a : b)
+                  : 0;
+              if (maxThreadSeen > rawLastRead && _isClientConnected) {
+                unawaited(
+                  _client.chatMarkRead(
+                    channelId: updated.id,
+                    lastReadId: maxThreadSeen,
+                  ),
+                );
+              }
+              final readUpTo = rawLastRead > maxThreadSeen
+                  ? rawLastRead
+                  : maxThreadSeen;
+              final prev = _chatMarkedReadIds[updated.id] ?? 0;
+              if (readUpTo > prev) {
+                _chatMarkedReadIds[updated.id] = readUpTo;
+              }
+            }
+            if ((_chatChannelPushSeq[updated.id] ?? 0) <= pushSeqAtStart) {
+              _upsertChatChannel(updated);
+            }
+          }
+        }
+      });
+    } on TriageAuthException {
+      if (_disposed || !mounted) return;
+      _routeStaleAuthFailure(generation);
+    } catch (error, stack) {
+      debugPrint('Chat channel load failed ($targetChannelId): $error\n$stack');
+      if (!_disposed &&
+          mounted &&
+          generation == _connectGeneration &&
+          seq == _chatLoadSeq &&
+          targetChannelId == _chatSelectedChannelId &&
+          _chatError?.startsWith('Failed to load chat:') != true) {
+        setState(() => _chatError = 'Failed to load channel: $error');
+      }
+    } finally {
+      if (!_disposed && mounted && seq == _chatLoadSeq) {
+        setState(() => _chatLoading = false);
+      }
+    }
+  }
+
+  void _pruneChatChannelPushSeq({bool force = false}) {
+    if (!force && _chatChannelPushSeq.length <= _maxChatPushSeqEntries) {
+      return;
+    }
+    final channelIds = {for (final ch in _chatChannels) ch.id};
+    _chatChannelPushSeq.removeWhere((id, _) => !channelIds.contains(id));
+    if (_chatChannelPushSeq.length > _maxChatPushSeqEntries) {
+      final entries = _chatChannelPushSeq.entries.toList()
+        ..sort((a, b) => a.value.compareTo(b.value));
+      final excess = entries.length - _maxChatPushSeqEntries;
+      for (var i = 0; i < excess; i++) {
+        _chatChannelPushSeq.remove(entries[i].key);
+      }
+    }
+  }
+
+  void _pruneChatMessagePushSeq() {
+    if (_chatMessagePushSeq.length <= _maxChatPushSeqEntries) return;
+    final activeIds = <int>{
+      for (final m in _chatMessages) m.id,
+      for (final m in _chatThreadMessages) m.id,
+    };
+    _chatMessagePushSeq.removeWhere((id, _) => !activeIds.contains(id));
+    if (_chatMessagePushSeq.length > _maxChatPushSeqEntries) {
+      final entries = _chatMessagePushSeq.entries.toList()
+        ..sort((a, b) => a.value.compareTo(b.value));
+      final excess = entries.length - _maxChatPushSeqEntries;
+      for (var i = 0; i < excess; i++) {
+        _chatMessagePushSeq.remove(entries[i].key);
+      }
+    }
+  }
+
+  ChatChannelVm _channelWithUnread(
+    ChatChannelVm base, {
+    required int unreadCount,
+    required int unreadMentionCount,
+  }) {
+    return ChatChannelVm(
+      id: base.id,
+      name: base.name,
+      kind: base.kind,
+      topic: base.topic,
+      repoRoot: base.repoRoot,
+      memberIds: base.memberIds,
+      lastMessageId: base.lastMessageId,
+      lastActivityMs: base.lastActivityMs,
+      unreadCount: unreadCount,
+      unreadMentionCount: unreadMentionCount,
+      archived: base.archived,
+    );
+  }
+
+  void _upsertChatChannel(ChatChannelVm updated) {
+    final idx = _chatChannels.indexWhere((c) => c.id == updated.id);
+    if (idx == -1) {
+      _chatChannels = [..._chatChannels, updated];
+    } else {
+      final next = [..._chatChannels];
+      next[idx] = updated;
+      _chatChannels = next;
+    }
+  }
+
+  void _switchSelectedChatChannel(String channelId) {
+    _chatSearchSeq++;
+    _chatSelectedChannelId = channelId;
+    _chatMessages = const [];
+    _chatThreadRootId = null;
+    _chatThreadMessages = const [];
+    _chatSearchResults = null;
+    _chatSearchQuery = null;
+    _chatError = null;
+    _pruneChatMessagePushSeq();
+  }
+
+  void _applyChatPush(String type, Map<String, dynamic> payload) {
+    if (!mounted) return;
+    _chatPushSeq++;
+    if (type == 'chat_channel_updated') {
+      final chMap = payload['channel'] as Map<String, dynamic>?;
+      if (chMap == null) return;
+      var ch = ChatChannelVm.fromJson(chMap);
+      if (ch.id.isNotEmpty) {
+        _chatChannelPushSeq[ch.id] = _chatPushSeq;
+        if (_chatOpen &&
+            ch.id == _chatSelectedChannelId &&
+            (ch.unreadCount > 0 || ch.unreadMentionCount > 0) &&
+            ch.lastMessageId <= (_chatMarkedReadIds[ch.id] ?? 0)) {
+          ch = _channelWithUnread(ch, unreadCount: 0, unreadMentionCount: 0);
+        }
+      }
+      final hasUnknownMember = ch.memberIds.any(
+        (id) => !_chatMembers.any((m) => m.actorId == id),
+      );
+      setState(() {
+        _upsertChatChannel(ch);
+        _pruneChatChannelPushSeq();
+      });
+      if (_chatOpen &&
+          hasUnknownMember &&
+          _isClientConnected &&
+          !_disposed &&
+          !_needsPairing) {
+        unawaited(_refreshChatMembers(_connectGeneration));
+      }
+      return;
+    }
+
+    if (type != 'chat_message_posted' && type != 'chat_message_updated') {
+      return;
+    }
+    final isNewPost = type == 'chat_message_posted';
+    final msgMap = payload['message'] as Map<String, dynamic>?;
+    if (msgMap == null) return;
+    final msg = ChatMessageVm.fromJson(msgMap);
+    _chatMessagePushSeq[msg.id] = _chatPushSeq;
+
+    setState(() {
+      if (_chatSearchResults != null) {
+        final sIdx = _chatSearchResults!.indexWhere(
+          (m) => m.id == msg.id && m.channelId == msg.channelId,
+        );
+        if (sIdx != -1) {
+          final nextSearch = [..._chatSearchResults!];
+          nextSearch[sIdx] = msg;
+          _chatSearchResults = nextSearch;
+        }
+      }
+      if (msg.channelId == _chatSelectedChannelId) {
+        if (msg.threadRootId == null || msg.alsoBroadcastToChannel) {
+          final idx = _chatMessages.indexWhere((m) => m.id == msg.id);
+          if (idx != -1) {
+            final next = [..._chatMessages];
+            next[idx] = msg;
+            _chatMessages = next;
+          } else if (isNewPost) {
+            _chatMessages = [..._chatMessages, msg];
+          }
+        }
+        if (_chatThreadRootId != null &&
+            (msg.id == _chatThreadRootId ||
+                msg.threadRootId == _chatThreadRootId)) {
+          final idx = _chatThreadMessages.indexWhere((m) => m.id == msg.id);
+          if (idx != -1) {
+            final next = [..._chatThreadMessages];
+            next[idx] = msg;
+            _chatThreadMessages = next;
+          } else if (isNewPost) {
+            _chatThreadMessages = [..._chatThreadMessages, msg];
+          }
+        }
+      }
+      _pruneChatMessagePushSeq();
+    });
+
+    if (isNewPost && _isClientConnected && !_disposed && !_needsPairing) {
+      final authorKnownWithCurrentHandle =
+          msg.authorId.isEmpty ||
+          _chatMembers.any(
+            (m) => m.actorId == msg.authorId && m.handle == msg.authorHandle,
+          );
+      if (!authorKnownWithCurrentHandle && _chatOpen) {
+        unawaited(_refreshChatMembers(_connectGeneration));
+      }
+    }
+
+    final visibleInCurrentView =
+        _chatSearchResults == null &&
+        (msg.threadRootId == null ||
+            msg.alsoBroadcastToChannel ||
+            msg.threadRootId == _chatThreadRootId);
+    if (isNewPost &&
+        visibleInCurrentView &&
+        msg.channelId == _chatSelectedChannelId &&
+        _chatOpen &&
+        _isClientConnected) {
+      final generation = _connectGeneration;
+      final channelId = msg.channelId;
+      final messageId = msg.id;
+      unawaited(
+        _client
+            .chatMarkRead(channelId: channelId, lastReadId: messageId)
+            .then<void>(
+              (rawChannel) {
+                if (_disposed ||
+                    !mounted ||
+                    generation != _connectGeneration ||
+                    !_chatOpen ||
+                    _chatSelectedChannelId != channelId) {
+                  return;
+                }
+                final ch = ChatChannelVm.fromJson(rawChannel);
+                if (ch.id.isEmpty) return;
+                final ackedId = messageId > ch.lastMessageId
+                    ? messageId
+                    : ch.lastMessageId;
+                final prevMarked = _chatMarkedReadIds[ch.id] ?? 0;
+                if (ackedId > prevMarked) {
+                  _chatMarkedReadIds[ch.id] = ackedId;
+                }
+                setState(() {
+                  final idx = _chatChannels.indexWhere((c) => c.id == ch.id);
+                  if (idx != -1) {
+                    final existing = _chatChannels[idx];
+                    if (existing.lastMessageId > messageId) {
+                      return;
+                    }
+                    if (existing.lastMessageId > ch.lastMessageId) {
+                      _upsertChatChannel(
+                        _channelWithUnread(
+                          existing,
+                          unreadCount: ch.unreadCount,
+                          unreadMentionCount: ch.unreadMentionCount,
+                        ),
+                      );
+                      return;
+                    }
+                  }
+                  _upsertChatChannel(ch);
+                });
+              },
+              onError: (Object error, StackTrace stack) {
+                if (error is TriageAuthException && !_disposed && mounted) {
+                  _routeStaleAuthFailure(generation);
+                } else {
+                  debugPrint('chatMarkRead failed: $error\n$stack');
+                }
+              },
+            ),
+      );
+    }
+  }
+
+  void _jumpToChatSession(String sessionId) {
+    final idx = _sessions.indexWhere(
+      (s) => s.remoteSessionId == sessionId || s.sessionId == sessionId,
+    );
+    if (idx != -1) {
+      setState(() => _chatOpen = false);
+      _selectSession(idx);
     }
   }
 
@@ -4898,6 +5528,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     if (wasEmpty && !_disposed) {
       _loadSessionWithPairingFallback(sessionId);
     }
+    if (_chatOpen && _isClientConnected && !_disposed && !_needsPairing) {
+      unawaited(_refreshChatMembers(_connectGeneration));
+    }
   }
 
   /// Drops the rail row for a removed session (from a `session_terminated`
@@ -4950,6 +5583,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           _loadSessionWithPairingFallback(sid);
         }
       }
+    }
+    if (_chatOpen && _isClientConnected && !_disposed && !_needsPairing) {
+      unawaited(_refreshChatMembers(_connectGeneration));
     }
   }
 
@@ -5239,6 +5875,14 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       return;
     }
 
+    if (type is String &&
+        (type == 'chat_message_posted' ||
+            type == 'chat_message_updated' ||
+            type == 'chat_channel_updated')) {
+      _applyChatPush(type, message);
+      return;
+    }
+
     if (type == 'event') {
       final envelope = message['envelope'] as Map<String, dynamic>?;
       final event = envelope?['event'] as Map<String, dynamic>?;
@@ -5467,6 +6111,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       _connectionStatus = 'Connection Closed';
       _connectionStatusColor = const Color(0xff7f8b8d);
       _daemonStats = null;
+      _chatLoading = false;
       if (_needsPairing) {
         _pairingChallengeLoading = false;
         _pairingChallengeError =
@@ -5521,11 +6166,10 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     session.noteViewFit(cols, rows);
     if (!session.hasFitted) {
       session.hasFitted = true;
-      if (_clientInitialized &&
+      if (_isClientConnected &&
           session.loaded &&
           session.isRemote &&
-          !session.unsupportedSyncDaemon &&
-          _client.isConnected) {
+          !session.unsupportedSyncDaemon) {
         unawaited(
           _refreshSessionSnapshot(
             session,
@@ -5545,11 +6189,12 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     // at the real fitted size; refreshing here too would race it (and use an
     // estimated size). Only refresh on re-select of an already-fitted session.
     final canRefresh =
-        _client.isConnected &&
+        _isClientConnected &&
         session.isRemote &&
         _sessionIdFor(session) != null;
     setState(() {
-      if (_client.isConnected &&
+      _chatOpen = false;
+      if (_isClientConnected &&
           session.isRemote &&
           !session.unsupportedSyncDaemon &&
           session.status != 'exited') {
@@ -5651,8 +6296,12 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
             _selectedIndex >= 0 &&
             _selectedIndex < _sessions.length &&
             identical(_sessions[_selectedIndex], session) &&
-            _client.isConnected) {
-          session.terminalController.fit();
+            _isClientConnected) {
+          if (kIsWeb) {
+            _fitOrReclaimActiveSessionOnWeb();
+          } else {
+            session.terminalController.fit();
+          }
         }
       });
     } else if (sid == null || subscribed) {
@@ -5667,7 +6316,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
             _selectedIndex >= 0 &&
             _selectedIndex < _sessions.length &&
             identical(_sessions[_selectedIndex], session) &&
-            _client.isConnected) {
+            _isClientConnected) {
           unawaited(
             _refreshSessionSnapshot(
               session,
@@ -5685,8 +6334,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
   /// `false` once virtual row `0` is present (or scrollback is empty) so
   /// [TerminalPane] surfaces [NoOlderScrollbackPill].
   bool _onSessionNearTop(SessionVm session) {
-    if (!_clientInitialized ||
-        !_client.isConnected ||
+    if (!_isClientConnected ||
         !session.isRemote ||
         !session.loaded ||
         session.isUsingAltBuffer ||
@@ -5866,8 +6514,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     bool allowRestore = true,
     required int owningGeneration,
   }) async {
-    if (!_clientInitialized ||
-        !_client.isConnected ||
+    if (!_isClientConnected ||
         !session.isRemote ||
         session.unsupportedSyncDaemon) {
       return;
@@ -6189,7 +6836,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     // from a daemon we left) must preserve a flag the current generation
     // set, so the in-flight refresh that owns it still runs the follow-up.
     if (!_refreshHistoryFollowUp.contains(sessionId) ||
-        !_client.isConnected ||
+        !_isClientConnected ||
         !_sessions.contains(session)) {
       return;
     }
@@ -6264,7 +6911,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     // reconnect mid-creation must not subscribe, attach, or plant a tile on
     // the new daemon under the old daemon's session id.
     final createGeneration = _connectGeneration;
-    if (_client.isConnected) {
+    if (_isClientConnected) {
       setState(() {
         _newSessionShell = preferredShell;
         _connectionStatus = 'Creating session...';
@@ -6272,6 +6919,16 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       });
       String sessionId = '';
       String? subId;
+      void rollbackPartialCreate() {
+        if (_isStale(createGeneration)) return;
+        if (subId != null && subId.isNotEmpty) {
+          _subscriptionIds.remove(subId);
+        }
+        if (sessionId.isNotEmpty) {
+          _pendingEvents.remove(sessionId);
+        }
+      }
+
       try {
         Object? lastSpawnError;
         var spawned = false;
@@ -6424,6 +7081,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
               _sessions[existingIndex].dispose();
               _sessions[existingIndex] = session;
               _selectedIndex = existingIndex;
+              _chatOpen = false;
               // Same controller swap as the load path: a pane mounted for the
               // placeholder keeps listening to its controller otherwise.
               TerminalPane.rebindSessionController(
@@ -6433,6 +7091,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
             } else {
               _sessions.insert(0, session);
               _selectedIndex = 0;
+              _chatOpen = false;
             }
             _connectionStatus = 'Connected to Daemon';
             _connectionStatusColor = const Color(0xff7fd1c7);
@@ -6454,6 +7113,10 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           // (_onSessionViewFit); doing it here would use an estimated size,
           // since the terminal view has not laid out yet.
         }
+      } on TriageAuthException {
+        rollbackPartialCreate();
+        _routeStaleAuthFailure(createGeneration);
+        return;
       } catch (e, stackTrace) {
         // A superseded attempt is not a failure of the new daemon: it bails
         // silently, touching neither map (both now belong to the new
@@ -6461,12 +7124,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         if (_isStale(createGeneration)) return;
         // Roll back partial state so a failed create doesn't strand a subscription
         // id or accumulate buffered events for a session that will never appear.
-        if (subId != null && subId.isNotEmpty) {
-          _subscriptionIds.remove(subId);
-        }
-        if (sessionId.isNotEmpty) {
-          _pendingEvents.remove(sessionId);
-        }
+        rollbackPartialCreate();
         // The daemon's reason (e.g. "spawning PTY child") is the only clue the
         // user gets; swallowing it left the rail showing a bare failure with
         // nothing to act on. The trace distinguishes a spawn failure from a
@@ -6513,6 +7171,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     _setupSessionInputListener(session);
 
     setState(() {
+      _chatOpen = false;
       _createdSessionCount = scratchId;
       _sessions.insert(0, session);
       _selectedIndex = 0;
@@ -6529,10 +7188,14 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     }
 
     final sessionId = session.remoteSessionId;
+    final closeGeneration = _connectGeneration;
 
-    if (_client.isConnected && sessionId != null) {
+    if (_isClientConnected && sessionId != null) {
       try {
         await _client.shutdownSession(sessionId: sessionId);
+      } on TriageAuthException {
+        _routeStaleAuthFailure(closeGeneration);
+        return;
       } catch (e) {
         debugPrint('Failed to shutdown session: ${e.toString()}');
       }
@@ -6588,7 +7251,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
 
   Future<void> _toggleSessionJudgePolicy(SessionVm session) async {
     final sessionId = session.remoteSessionId;
-    if (!_client.isConnected || sessionId == null) return;
+    if (!_isClientConnected || sessionId == null) return;
+    final judgeGeneration = _connectGeneration;
     final nextState = !session.judgePolicyEffective;
     try {
       final updated = await _client.setSessionJudgePolicy(sessionId, nextState);
@@ -6600,6 +7264,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           );
         });
       }
+    } on TriageAuthException {
+      _routeStaleAuthFailure(judgeGeneration);
     } catch (e) {
       debugPrint('Failed to set judge policy for $sessionId: $e');
     }
@@ -6985,7 +7651,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         ),
         connectionStatus: _connectionStatus,
         connectionStatusColor: _connectionStatusColor,
-        connected: _client.isConnected,
+        connected: _isClientConnected,
         serverLabel: _activeServer?.label,
         diskStatus: _daemonStats == null
             ? null
@@ -7002,6 +7668,19 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
               ),
         onOpenSettings: _openConnectionSettings,
         onToggleJudgePolicy: _toggleSessionJudgePolicy,
+        chatOpen: _chatOpen,
+        chatUnreadCount: _chatChannels.fold<int>(
+          0,
+          (sum, c) => sum + c.unreadCount,
+        ),
+        onToggleChat: () {
+          if (_chatOpen) {
+            setState(() => _chatOpen = false);
+          } else {
+            _openChatWorkspace();
+          }
+          if (isMobile) collapseRail();
+        },
         isCollapsed: isMobile ? false : _sidebarCollapsed,
         onToggleCollapse: isMobile
             ? collapseRail
@@ -7043,11 +7722,176 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           (!isMobile || _sidebarCollapsed) && !_railDragging;
       final currentSession = _sessions.isEmpty ? null : _selectedSession;
       final isWorkspaceObscured = isMobile && !_sidebarCollapsed;
-      final workspace = currentSession == null
+      final Widget workspace = _chatOpen
+          ? ChatWorkspace(
+              connected: _isClientConnected,
+              channels: _chatChannels,
+              members: _chatMembers,
+              selectedChannelId: _chatSelectedChannelId,
+              messages: _chatMessages,
+              threadRootId: _chatThreadRootId,
+              threadMessages: _chatThreadMessages,
+              searchResults: _chatSearchResults,
+              searchQuery: _chatSearchQuery,
+              loading: _chatLoading,
+              errorMessage: _chatError,
+              draftText: _chatComposerDraft,
+              onDraftChanged: (value) => _chatComposerDraft = value,
+              onRetry: () {
+                if (!_isClientConnected) return;
+                if (_chatChannels.isEmpty ||
+                    _chatError?.startsWith('Failed to load chat:') == true) {
+                  unawaited(_seedChatState(_connectGeneration));
+                } else {
+                  unawaited(_loadSelectedChatChannel(markRead: true));
+                }
+              },
+              onBackToTerminal: () => setState(() => _chatOpen = false),
+              onOpenRail: isMobile ? openRail : null,
+              onSelectChannel: (channelId) {
+                setState(() => _switchSelectedChatChannel(channelId));
+                if (_isClientConnected) {
+                  unawaited(_loadSelectedChatChannel(markRead: true));
+                }
+              },
+              onCreateChannel: (name, topic) =>
+                  _runChatAction((generation) async {
+                    final created = await _client.chatCreateChannel(
+                      name: name,
+                      topic: topic,
+                    );
+                    await _activateReturnedChatChannel(created, generation);
+                  }),
+              onOpenDm: (targetActor) => _runChatAction((generation) async {
+                final opened = await _client.chatOpenDm(targets: [targetActor]);
+                await _activateReturnedChatChannel(opened, generation);
+              }),
+              onSendMessage:
+                  (
+                    body, {
+                    threadRootId,
+                    alsoBroadcastToChannel = false,
+                    wake,
+                  }) => _runChatAction((generation) async {
+                    await _client.chatSendMessage(
+                      channelId: _chatSelectedChannelId,
+                      threadRootId: threadRootId,
+                      alsoBroadcastToChannel: alsoBroadcastToChannel,
+                      body: body,
+                      wake: wake,
+                    );
+                    if (_disposed ||
+                        !mounted ||
+                        generation != _connectGeneration) {
+                      return;
+                    }
+                    await _loadSelectedChatChannel(markRead: true);
+                  }),
+              onOpenThread: (message) {
+                final rootId = message.threadRootId ?? message.id;
+                setState(() {
+                  if (message.channelId.isNotEmpty &&
+                      message.channelId != _chatSelectedChannelId) {
+                    _switchSelectedChatChannel(message.channelId);
+                  }
+                  _chatThreadRootId = rootId;
+                  _chatThreadMessages = const [];
+                });
+                if (_isClientConnected) {
+                  unawaited(_loadSelectedChatChannel(markRead: true));
+                }
+              },
+              onCloseThread: () {
+                setState(() {
+                  _chatThreadRootId = null;
+                  _chatThreadMessages = const [];
+                });
+              },
+              onApplySignal: (message, signal, {exclusiveClaim = false}) =>
+                  _runChatAction((generation) async {
+                    final messenger = ScaffoldMessenger.maybeOf(context);
+                    final alreadySet = message.signals.any(
+                      (s) => s.actorId == 'human' && s.kind == signal,
+                    );
+                    final res = await _client.chatSignal(
+                      channelId: message.channelId,
+                      messageId: message.id,
+                      signal: signal,
+                      remove: alreadySet,
+                      exclusiveClaim: !alreadySet && exclusiveClaim,
+                    );
+                    if (_disposed ||
+                        !mounted ||
+                        generation != _connectGeneration) {
+                      return;
+                    }
+                    final updatedMap = res['message'] as Map<String, dynamic>?;
+                    if (updatedMap != null && _chatSearchResults != null) {
+                      final updatedMsg = ChatMessageVm.fromJson(updatedMap);
+                      setState(() {
+                        _chatSearchResults = [
+                          for (final m in _chatSearchResults!)
+                            if (m.id == updatedMsg.id &&
+                                m.channelId == updatedMsg.channelId)
+                              updatedMsg
+                            else
+                              m,
+                        ];
+                      });
+                    }
+                    if (res['applied'] == false) {
+                      final holder = res['existing_claim_holder'] as String?;
+                      final notice = holder != null && holder.isNotEmpty
+                          ? 'Already claimed by @$holder'
+                          : 'Signal unchanged';
+                      messenger?.showSnackBar(SnackBar(content: Text(notice)));
+                    }
+                    await _loadSelectedChatChannel(markRead: false);
+                  }),
+              onSearch: (query) => _runChatAction((generation) async {
+                final searchSeq = ++_chatSearchSeq;
+                final trimmed = query.trim();
+                if (trimmed.isEmpty) {
+                  setState(() {
+                    _chatSearchResults = null;
+                    _chatSearchQuery = null;
+                  });
+                  if (_isClientConnected) {
+                    await _loadSelectedChatChannel(markRead: true);
+                  }
+                  return;
+                }
+                final hits = await _client.chatSearch(query: trimmed);
+                if (_disposed ||
+                    !mounted ||
+                    generation != _connectGeneration ||
+                    searchSeq != _chatSearchSeq) {
+                  return;
+                }
+                setState(() {
+                  _chatSearchQuery = trimmed;
+                  _chatSearchResults = hits
+                      .map(ChatMessageVm.fromJson)
+                      .toList();
+                });
+              }),
+              onClearSearch: () {
+                setState(() {
+                  _chatSearchSeq++;
+                  _chatSearchResults = null;
+                  _chatSearchQuery = null;
+                });
+                if (_isClientConnected && _chatOpen) {
+                  unawaited(_loadSelectedChatChannel(markRead: true));
+                }
+              },
+              onJumpToSession: _jumpToChatSession,
+            )
+          : currentSession == null
           ? emptyWorkspace
           : SessionWorkspace(
               session: currentSession,
-              connected: _client.isConnected,
+              connected: _isClientConnected,
               interactionEnabled: workspaceInteractive,
               onCloseSession: () => _closeSession(currentSession),
               onViewFit: (cols, rows) =>
@@ -7226,7 +8070,14 @@ class SessionRail extends StatefulWidget {
     this.onSessionContextMenu,
     this.serverLabel,
     this.selectedTileKey,
+    this.chatOpen = false,
+    this.chatUnreadCount = 0,
+    this.onToggleChat,
   });
+
+  final bool chatOpen;
+  final int chatUnreadCount;
+  final VoidCallback? onToggleChat;
 
   final List<SessionVm> sessions;
   // Repository grouping for [sessions], in the same order. Empty only before the
@@ -7456,6 +8307,24 @@ class _SessionRailState extends State<SessionRail> {
         ),
         const SizedBox(height: 8),
         IconButton(
+          onPressed: widget.onToggleChat,
+          tooltip: widget.chatUnreadCount > 0
+              ? 'Agent Chat (${widget.chatUnreadCount} unread)'
+              : 'Agent Chat',
+          icon: Badge.count(
+            count: widget.chatUnreadCount,
+            isLabelVisible: widget.chatUnreadCount > 0,
+            child: Icon(
+              Icons.forum_outlined,
+              color: widget.chatOpen
+                  ? const Color(0xff7fd1c7)
+                  : const Color(0xff7f8b8d),
+              size: 20,
+            ),
+          ),
+        ),
+        const SizedBox(height: 4),
+        IconButton(
           onPressed: widget.onOpenSettings,
           tooltip: 'Daemons',
           icon: const Icon(Icons.settings, color: Color(0xff7f8b8d), size: 20),
@@ -7597,6 +8466,26 @@ class _SessionRailState extends State<SessionRail> {
                       ? const Color(0xff7fd1c7)
                       : const Color(0xff7f8b8d),
                   size: 20,
+                ),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(),
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                onPressed: widget.onToggleChat,
+                tooltip: widget.chatUnreadCount > 0
+                    ? 'Agent Chat (${widget.chatUnreadCount} unread)'
+                    : 'Agent Chat',
+                icon: Badge.count(
+                  count: widget.chatUnreadCount,
+                  isLabelVisible: widget.chatUnreadCount > 0,
+                  child: Icon(
+                    Icons.forum_outlined,
+                    color: widget.chatOpen
+                        ? const Color(0xff7fd1c7)
+                        : const Color(0xff7f8b8d),
+                    size: 20,
+                  ),
                 ),
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(),
@@ -11458,6 +12347,14 @@ String? formatRelativeActivity(DateTime? at, DateTime now) {
   if (elapsed.inHours < 24) return '${elapsed.inHours}h';
   return '${elapsed.inDays}d';
 }
+
+@visibleForTesting
+bool debugHasSessionSubscription(State<TriageHome> state, String sessionId) =>
+    (state as _TriageHomeState)._subscriptionIds.containsValue(sessionId);
+
+@visibleForTesting
+int debugPendingEventCount(State<TriageHome> state, String sessionId) =>
+    (state as _TriageHomeState)._pendingEvents[sessionId]?.length ?? 0;
 
 /// A rail row's identity: the daemon's session id, or a local-only fallback for
 /// a scratch session that has none.

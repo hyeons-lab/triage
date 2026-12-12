@@ -343,6 +343,183 @@ table AckTerminalSyncRequestTable {
     frame_seq: uint64;
 }
 
+// --- AGENT CHAT TABLES & REQUESTS ---
+
+enum ChatAuthorKind : byte {
+    Human = 0,
+    Agent = 1,
+    Shell = 2,
+    System = 3
+}
+
+enum ChatPresence : byte {
+    Waiting = 0,
+    Active = 1,
+    IdleReady = 2,
+    Offline = 3
+}
+
+enum ChatChannelKind : byte {
+    Public = 0,
+    Repo = 1,
+    Direct = 2
+}
+
+table ChatActorSpecTable {
+    session_id: string;
+    client_id: string;
+}
+
+table ChatMemberProfileTable {
+    actor_id: string;
+    kind: ChatAuthorKind;
+    session_id: string;
+    has_agent_kind: bool;
+    agent_kind: AgentKind;
+    handle: string;
+    role: string;
+    presence: ChatPresence;
+    joined_channels: [string];
+    updated_at_ms: uint64;
+}
+
+table ChatChannelTable {
+    id: string;
+    name: string;
+    kind: ChatChannelKind;
+    topic: string;
+    repo_root: string;
+    member_ids: [string];
+    last_message_id: uint64;
+    last_activity_ms: uint64;
+    unread_count: uint32;
+    unread_mention_count: uint32;
+    archived: bool;
+}
+
+table ChatMentionTable {
+    token: string;
+    actor_id: string;
+}
+
+table ChatSignalTable {
+    kind: string;
+    actor_id: string;
+    actor_handle: string;
+    note: string;
+    updated_at_ms: uint64;
+}
+
+table ChatMessageTable {
+    id: uint64;
+    channel_id: string;
+    has_thread_root_id: bool;
+    thread_root_id: uint64;
+    also_broadcast_to_channel: bool;
+    author_id: string;
+    author_handle: string;
+    author_kind: ChatAuthorKind;
+    author_session_id: string;
+    body: string;
+    mentions: [ChatMentionTable];
+    signals: [ChatSignalTable];
+    reply_count: uint32;
+    has_latest_reply_at_ms: bool;
+    latest_reply_at_ms: uint64;
+    created_at_ms: uint64;
+}
+
+table ChatRegisterProfileRequestTable {
+    actor: ChatActorSpecTable;
+    handle: string;
+    role: string;
+    has_role: bool;
+}
+
+table ChatListMembersRequestTable {}
+
+table ChatListChannelsRequestTable {
+    viewer: ChatActorSpecTable;
+    include_archived: bool;
+}
+
+table ChatCreateChannelRequestTable {
+    name: string;
+    has_kind: bool;
+    kind: ChatChannelKind;
+    topic: string;
+    creator: ChatActorSpecTable;
+    member_targets: [string];
+}
+
+table ChatOpenDmRequestTable {
+    requester: ChatActorSpecTable;
+    targets: [string];
+}
+
+table ChatJoinLeaveChannelRequestTable {
+    channel_id: string;
+    actor: ChatActorSpecTable;
+    join: bool;
+}
+
+table ChatSendMessageRequestTable {
+    channel_id: string;
+    has_thread_root_id: bool;
+    thread_root_id: uint64;
+    also_broadcast_to_channel: bool;
+    sender: ChatActorSpecTable;
+    body: string;
+    mentions: [string];
+    has_wake: bool;
+    wake: bool;
+}
+
+table ChatReadMessagesRequestTable {
+    channel_id: string;
+    has_thread_root_id: bool;
+    thread_root_id: uint64;
+    viewer: ChatActorSpecTable;
+    has_after_id: bool;
+    after_id: uint64;
+    has_before_id: bool;
+    before_id: uint64;
+    unread_only: bool;
+    limit: uint32;
+    mark_read: bool;
+    has_limit: bool;
+}
+
+table ChatSignalRequestTable {
+    channel_id: string;
+    message_id: uint64;
+    actor: ChatActorSpecTable;
+    signal: string;
+    note: string;
+    remove: bool;
+    exclusive_claim: bool;
+}
+
+table ChatMarkReadRequestTable {
+    channel_id: string;
+    viewer: ChatActorSpecTable;
+    has_last_read_id: bool;
+    last_read_id: uint64;
+}
+
+table ChatSearchRequestTable {
+    query: string;
+    channel_id: string;
+    author: string;
+    mention: string;
+    signal: string;
+    has_since_ms: bool;
+    since_ms: uint64;
+    limit: uint32;
+    viewer: ChatActorSpecTable;
+    has_limit: bool;
+}
+
 union ClientRequestPayload {
     HelloRequest,
     PairRequest,
@@ -379,7 +556,18 @@ union ClientRequestPayload {
     PairViaTailscaleRequest,
     SyncTerminalRequestTable,
     FetchTerminalRowsRequestTable,
-    AckTerminalSyncRequestTable
+    AckTerminalSyncRequestTable,
+    ChatRegisterProfileRequestTable,
+    ChatListMembersRequestTable,
+    ChatListChannelsRequestTable,
+    ChatCreateChannelRequestTable,
+    ChatOpenDmRequestTable,
+    ChatJoinLeaveChannelRequestTable,
+    ChatSendMessageRequestTable,
+    ChatReadMessagesRequestTable,
+    ChatSignalRequestTable,
+    ChatMarkReadRequestTable,
+    ChatSearchRequestTable
 }
 
 table ClientMessage {
@@ -599,6 +787,44 @@ table FetchTerminalRowsResult {
     payload: [ubyte];
 }
 
+table ChatMemberProfileResult {
+    profile: ChatMemberProfileTable;
+}
+
+table ChatMembersResult {
+    members: [ChatMemberProfileTable];
+}
+
+table ChatChannelsResult {
+    channels: [ChatChannelTable];
+}
+
+table ChatChannelResult {
+    channel: ChatChannelTable;
+}
+
+table ChatSendMessageResult {
+    message: ChatMessageTable;
+    woke_session_ids: [string];
+}
+
+table ChatReadMessagesResult {
+    channel: ChatChannelTable;
+    messages: [ChatMessageTable];
+    last_read_id: uint64;
+    has_more: bool;
+}
+
+table ChatSignalResult {
+    applied: bool;
+    message: ChatMessageTable;
+    existing_claim_holder: string;
+}
+
+table ChatMessagesResult {
+    messages: [ChatMessageTable];
+}
+
 union ServerResultPayload {
     UnitResult,
     HelloResult,
@@ -622,7 +848,15 @@ union ServerResultPayload {
     RailLayoutResult,
     DaemonStatsResult,
     SyncTerminalResult,
-    FetchTerminalRowsResult
+    FetchTerminalRowsResult,
+    ChatMemberProfileResult,
+    ChatMembersResult,
+    ChatChannelsResult,
+    ChatChannelResult,
+    ChatSendMessageResult,
+    ChatReadMessagesResult,
+    ChatSignalResult,
+    ChatMessagesResult
 }
 
 table ResponsePayload {
@@ -761,6 +995,18 @@ table SessionTerminatedPayload {
     session_id: string;
 }
 
+table ChatMessagePostedPayload {
+    message: ChatMessageTable;
+}
+
+table ChatMessageUpdatedPayload {
+    message: ChatMessageTable;
+}
+
+table ChatChannelUpdatedPayload {
+    channel: ChatChannelTable;
+}
+
 union ServerMessagePayload {
     ResponsePayload,
     ErrorPayload,
@@ -773,7 +1019,10 @@ union ServerMessagePayload {
     RailPinsUpdatedPayload,
     SessionCustomLabelUpdatedPayload,
     SessionStartedPayload,
-    SessionTerminatedPayload
+    SessionTerminatedPayload,
+    ChatMessagePostedPayload,
+    ChatMessageUpdatedPayload,
+    ChatChannelUpdatedPayload
 }
 
 table ServerMessage {
