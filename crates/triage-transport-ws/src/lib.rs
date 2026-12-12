@@ -275,6 +275,20 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
     }
 
     pub fn handle_text_message(&mut self, message: &str) -> String {
+        let response = self
+            .process_text_message(message, false)
+            .expect("non-optional text message handler must always return a response");
+        serialize_server_message(&response)
+    }
+
+    /// Handles a JSON text message, returning `None` for fire-and-forget
+    /// `AckTerminalSync` frames that omit `id` and succeed cleanly.
+    pub fn handle_text_message_optional(&mut self, message: &str) -> Option<String> {
+        self.process_text_message(message, true)
+            .map(|response| serialize_server_message(&response))
+    }
+
+    fn process_text_message(&mut self, message: &str, suppress_ack: bool) -> Option<ServerMessage> {
         let response = match serde_json::from_str::<Value>(message) {
             Ok(value) => {
                 let id = request_id_from_value(&value);
@@ -287,13 +301,25 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                     err
                 } else {
                     match serde_json::from_value::<ClientMessage>(value) {
-                        Ok(message) => {
+                        Ok(parsed) => {
                             if let Err(error) =
-                                flatbuffers_proto::validate_chat_client_request(&message.request)
+                                flatbuffers_proto::validate_chat_client_request(&parsed.request)
                             {
                                 ServerMessage::Error { id, error }
                             } else {
-                                self.handle_message(message)
+                                let is_fire_and_forget_ack = suppress_ack
+                                    && is_absent_id(&parsed.id)
+                                    && matches!(
+                                        parsed.request,
+                                        ClientRequest::AckTerminalSync { .. }
+                                    );
+                                let resp = self.handle_message(parsed);
+                                if is_fire_and_forget_ack
+                                    && matches!(resp, ServerMessage::Response { .. })
+                                {
+                                    return None;
+                                }
+                                resp
                             }
                         }
                         Err(error) => ServerMessage::Error {
@@ -309,39 +335,7 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
             },
         };
 
-        serialize_server_message(&response)
-    }
-
-    /// Handles a JSON text message, returning `None` for fire-and-forget
-    /// `AckTerminalSync` frames that omit `id` and succeed cleanly.
-    pub fn handle_text_message_optional(&mut self, message: &str) -> Option<String> {
-        let response = match serde_json::from_str::<Value>(message) {
-            Ok(value) => {
-                let id = request_id_from_value(&value);
-                match serde_json::from_value::<ClientMessage>(value) {
-                    Ok(parsed) => {
-                        let is_fire_and_forget_ack = is_absent_id(&parsed.id)
-                            && matches!(parsed.request, ClientRequest::AckTerminalSync { .. });
-                        let resp = self.handle_message(parsed);
-                        if is_fire_and_forget_ack && matches!(resp, ServerMessage::Response { .. })
-                        {
-                            return None;
-                        }
-                        resp
-                    }
-                    Err(error) => ServerMessage::Error {
-                        id,
-                        error: ProtocolError::new("invalid_request", error.to_string()),
-                    },
-                }
-            }
-            Err(error) => ServerMessage::Error {
-                id: None,
-                error: ProtocolError::new("invalid_json", error.to_string()),
-            },
-        };
-
-        Some(serialize_server_message(&response))
+        Some(response)
     }
 
     pub fn handle_binary_message(&mut self, message: &[u8]) -> Vec<u8> {
@@ -6214,5 +6208,82 @@ mod tests {
             }
             other => panic!("expected ChatChannel response, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn handle_text_message_optional_enforces_pre_parse_auth_and_chat_bounds() {
+        let auth = FakeAuthenticator {
+            require_pairing: true,
+            pairing_code: "123456".to_string(),
+            paired_token: "secret-token".to_string(),
+            client_id: ClientId::new("c1").unwrap(),
+        };
+        let mut conn =
+            WebSocketSessionConnection::with_authenticator(FakeSessionApi::default(), auth);
+
+        let unauth_raw = conn
+            .handle_text_message_optional(
+                r#"{"type":"chat_send_message","id":"unauth-1","request":"not-an-object"}"#,
+            )
+            .expect("unauth error response");
+        let unauth: ServerMessage = serde_json::from_str(&unauth_raw).unwrap();
+        match unauth {
+            ServerMessage::Error { id, error } => {
+                assert_eq!(id, Some(json!("unauth-1")));
+                assert_eq!(error.code, "unauthorized");
+            }
+            other => panic!("expected unauthorized error, got {other:?}"),
+        }
+
+        let hello_raw = conn
+            .handle_text_message_optional(
+                r#"{"type":"hello","id":"h1","client_id":"c1","token":"secret-token"}"#,
+            )
+            .expect("hello response");
+        let hello: ServerMessage = serde_json::from_str(&hello_raw).unwrap();
+        assert!(matches!(hello, ServerMessage::Response { .. }));
+
+        let ack = conn.handle_text_message_optional(
+            r#"{"type":"ack_terminal_sync","subscription_id":"sub-1","frame_seq":1}"#,
+        );
+        assert!(
+            ack.is_none(),
+            "fire-and-forget ack should suppress response"
+        );
+
+        let oversized_query = conn
+            .handle_text_message_optional(
+                &json!({
+                    "type": "chat_search",
+                    "id": "q-err",
+                    "request": { "query": "x".repeat(1025) }
+                })
+                .to_string(),
+            )
+            .expect("search bounds error");
+        let parsed_q: ServerMessage = serde_json::from_str(&oversized_query).unwrap();
+        assert!(matches!(
+            parsed_q,
+            ServerMessage::Error { error, .. } if error.code == "invalid_request"
+        ));
+
+        let too_many_members = conn
+            .handle_text_message_optional(
+                &json!({
+                    "type": "chat_create_channel",
+                    "id": "m-err",
+                    "request": {
+                        "name": "ops",
+                        "member_targets": (0..513).map(|i| format!("w-{i}")).collect::<Vec<_>>()
+                    }
+                })
+                .to_string(),
+            )
+            .expect("member_targets bounds error");
+        let parsed_m: ServerMessage = serde_json::from_str(&too_many_members).unwrap();
+        assert!(matches!(
+            parsed_m,
+            ServerMessage::Error { error, .. } if error.code == "invalid_request"
+        ));
     }
 }

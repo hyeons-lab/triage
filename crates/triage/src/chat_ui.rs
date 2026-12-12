@@ -638,7 +638,8 @@ impl ChatUiState {
                 if !c.is_control()
                     && !key
                         .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && self.composer.len() + c.len_utf8() <= CHAT_MESSAGE_MAX_BODY_LEN =>
             {
                 self.composer.push(c);
             }

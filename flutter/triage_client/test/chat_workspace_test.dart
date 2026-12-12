@@ -815,6 +815,18 @@ void main() {
         find.widgetWithText(ActionChip, '+ack'),
       );
       expect(ackAfter.onPressed, isNotNull);
+
+      // Mid-draft @mention autocomplete replaces at the caret without disturbing trailing text.
+      final mainComposer = tester.widget<TextField>(composerFinder);
+      final controller = mainComposer.controller!;
+      controller.value = const TextEditingValue(
+        text: 'Ask @back about logs',
+        selection: TextSelection.collapsed(offset: 9),
+      );
+      await tester.pump();
+      await tester.tap(find.widgetWithText(ActionChip, '@backend').first);
+      await tester.pump();
+      expect(controller.text, 'Ask @backend  about logs');
     },
   );
 }

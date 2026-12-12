@@ -2,12 +2,15 @@ use crate::{ClientMessage, ClientRequest, ServerMessage, ServerResult, Subscript
 use flatbuffers::FlatBufferBuilder;
 use triage_core::agent::AgentKind;
 use triage_core::chat::{
-    CHAT_HANDLE_MAX_LEN, CHAT_MESSAGE_MAX_BODY_LEN, CHAT_ROLE_MAX_LEN, CHAT_SIGNAL_NOTE_MAX_LEN,
+    CHAT_HANDLE_MAX_LEN, CHAT_MESSAGE_MAX_BODY_LEN, CHAT_ROLE_MAX_LEN, CHAT_SEARCH_QUERY_MAX_LEN,
+    CHAT_SIGNAL_NOTE_MAX_LEN, CHAT_STRING_VEC_MAX_ITEMS as MAX_FB_STRING_VEC_ITEMS,
+    CHAT_STRING_VEC_MAX_TOTAL_BYTES as MAX_FB_STRING_VEC_TOTAL_BYTES, CHAT_TARGET_MAX_LEN,
     CHAT_TOPIC_MAX_LEN, ChannelId, ChannelKind, ChatActorSpec, ChatAuthorKind, ChatChannel,
     ChatCreateChannelRequest, ChatJoinLeaveChannelRequest, ChatListChannelsRequest,
     ChatMarkReadRequest, ChatMemberProfile, ChatMention, ChatMessage, ChatOpenDmRequest,
     ChatPresence, ChatReadMessagesRequest, ChatRegisterProfileRequest, ChatSearchRequest,
-    ChatSendMessageRequest, ChatSignal, ChatSignalKind, ChatSignalRequest,
+    ChatSendMessageRequest, ChatSignal, ChatSignalKind, ChatSignalRequest, validate_str_byte_len,
+    validate_string_vec_bounds,
 };
 use triage_core::generated::triage::generated as fb;
 use triage_core::session::{
@@ -16,11 +19,7 @@ use triage_core::session::{
     StartSessionRequest, StyledRowsRequest, SyncTerminalRequest, WriteInputRequest,
 };
 
-const MAX_FB_STRING_VEC_ITEMS: usize = 512;
-const MAX_FB_STRING_VEC_TOTAL_BYTES: usize = 64 * 1024;
-const CHAT_SEARCH_QUERY_MAX_LEN: usize = 1024;
-const CHAT_CHANNEL_NAME_MAX_LEN: usize = 256;
-const CHAT_TARGET_MAX_LEN: usize = 256;
+const CHAT_CHANNEL_NAME_MAX_LEN: usize = CHAT_TARGET_MAX_LEN;
 
 /// Host percent to the wire: unknown encodes as -1 (0 is a valid reading).
 fn percent_to_wire(percent: Option<u8>) -> i16 {
@@ -3601,13 +3600,8 @@ pub fn parse_fb_server_message_borrowed<'a>(
 }
 
 fn check_str_len(s: &str, max_bytes: usize, field: &str) -> Result<(), crate::ProtocolError> {
-    if s.len() > max_bytes {
-        return Err(crate::ProtocolError::new(
-            "invalid_request",
-            format!("{field} exceeds maximum length of {max_bytes} bytes"),
-        ));
-    }
-    Ok(())
+    validate_str_byte_len(s, max_bytes, field)
+        .map_err(|err| crate::ProtocolError::new("invalid_request", err.to_string()))
 }
 
 fn check_fb_str_len(
@@ -3651,26 +3645,8 @@ fn accumulate_string_vec_bytes(
 }
 
 fn validate_string_vec(strings: &[String], field: &str) -> Result<(), crate::ProtocolError> {
-    validate_string_vec_with_limits(
-        strings,
-        field,
-        MAX_FB_STRING_VEC_ITEMS,
-        MAX_FB_STRING_VEC_TOTAL_BYTES,
-    )
-}
-
-fn validate_string_vec_with_limits(
-    strings: &[String],
-    field: &str,
-    max_items: usize,
-    max_total_bytes: usize,
-) -> Result<(), crate::ProtocolError> {
-    check_string_vec_item_count(strings.len(), field, max_items)?;
-    let mut total_bytes = 0usize;
-    for s in strings {
-        total_bytes = accumulate_string_vec_bytes(total_bytes, s, field, max_total_bytes)?;
-    }
-    Ok(())
+    validate_string_vec_bounds(strings, field)
+        .map_err(|err| crate::ProtocolError::new("invalid_request", err.to_string()))
 }
 
 /// Enforce the same string and vector bounds on JSON-decoded chat client requests

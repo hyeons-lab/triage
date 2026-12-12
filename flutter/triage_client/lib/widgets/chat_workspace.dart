@@ -128,22 +128,35 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
     _syncMentionSuggestions();
   }
 
-  static String? _extractMentionQuery(String text) {
+  static ({int start, int end, String query})? _activeMentionSpan(
+    TextEditingValue value,
+  ) {
+    final text = value.text;
     if (text.isEmpty) return null;
-    final token = text.split(RegExp(r'\s+')).lastOrNull ?? '';
-    if (!token.startsWith('@')) return null;
-    return token.substring(1).toLowerCase();
+    final rawOffset = value.selection.baseOffset;
+    final caret = rawOffset < 0
+        ? text.length
+        : rawOffset.clamp(0, text.length);
+    final prefix = text.substring(0, caret);
+    final match = RegExp(r'(?:^|\s)(@[^\s]*)$').firstMatch(prefix);
+    if (match == null) return null;
+    final token = match.group(1)!;
+    final start = match.end - token.length;
+    return (start: start, end: caret, query: token.substring(1).toLowerCase());
   }
 
+  static String? _extractMentionQuery(TextEditingValue value) =>
+      _activeMentionSpan(value)?.query;
+
   void _syncMentionSuggestions() {
-    final next = _extractMentionQuery(_composerController.text);
+    final next = _extractMentionQuery(_composerController.value);
     if (next != _mentionQuery) {
       setState(() => _mentionQuery = next);
     }
   }
 
   List<ChatMemberVm> _matchingMentions() {
-    final q = _extractMentionQuery(_composerController.text);
+    final q = _extractMentionQuery(_composerController.value);
     if (q == null) return const [];
     return widget.members
         .where((m) => m.handle.toLowerCase().startsWith(q))
@@ -153,13 +166,17 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
 
   void _insertMention(String handle) {
     if (!widget.connected || _activeChannel() == null) return;
-    final text = _composerController.text;
-    final atIndex = text.lastIndexOf('@');
-    if (atIndex < 0) return;
-    final updated = '${text.substring(0, atIndex)}@$handle ';
+    final value = _composerController.value;
+    final span = _activeMentionSpan(value);
+    if (span == null) return;
+    final text = value.text;
+    final replacement = '@$handle ';
+    final updated =
+        '${text.substring(0, span.start)}$replacement${text.substring(span.end)}';
+    final nextOffset = span.start + replacement.length;
     _composerController.value = TextEditingValue(
       text: updated,
-      selection: TextSelection.collapsed(offset: updated.length),
+      selection: TextSelection.collapsed(offset: nextOffset),
     );
     setState(() => _mentionQuery = null);
   }

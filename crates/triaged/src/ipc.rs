@@ -3306,4 +3306,52 @@ mod tests {
             "unexpected dm error: {dm_err_text}"
         );
     }
+
+    #[test]
+    fn remote_rpc_rejects_oversized_chat_vectors_and_queries() {
+        use triage_core::chat::{
+            ChannelId, ChatActorSpec, ChatCreateChannelRequest, ChatSearchRequest,
+            ChatSendMessageRequest,
+        };
+        let log_dir = unique_dir("rpc-chat-bounds");
+        let manager = Arc::new(SessionManager::new(SessionManagerConfig::new(
+            log_dir.clone(),
+        )));
+        let oversized_targets: Vec<String> = (0..513).map(|i| format!("w-{i}")).collect();
+
+        for req in [
+            WireRequest::ChatCreateChannel(ChatCreateChannelRequest {
+                name: "ops".into(),
+                kind: None,
+                topic: None,
+                creator: ChatActorSpec::for_human(None),
+                member_targets: oversized_targets.clone(),
+            }),
+            WireRequest::ChatSendMessage(ChatSendMessageRequest {
+                channel_id: ChannelId::default(),
+                thread_root_id: None,
+                also_broadcast_to_channel: false,
+                sender: ChatActorSpec::for_human(None),
+                body: "hello".into(),
+                mentions: oversized_targets,
+                wake: None,
+            }),
+            WireRequest::ChatSearch(ChatSearchRequest {
+                query: Some("x".repeat(1025)),
+                channel_id: None,
+                author: None,
+                mention: None,
+                signal: None,
+                since_ms: None,
+                limit: None,
+                viewer: ChatActorSpec::for_human(None),
+            }),
+        ] {
+            let body = serde_json::to_vec(&req).unwrap();
+            let raw = handle_remote_rpc_json(&manager, &body).unwrap();
+            let resp: WireResponse = serde_json::from_slice(&raw).unwrap();
+            assert!(resp.into_result().is_err(), "expected bounds failure");
+        }
+        let _ = fs::remove_dir_all(&log_dir);
+    }
 }

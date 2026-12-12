@@ -34,6 +34,14 @@ const CHAT_MAX_RAW_SLUG_BYTES: usize = 1024;
 const CHAT_DM_READABLE_MAX_LEN: usize = CHAT_CHANNEL_NAME_MAX_LEN * 2;
 /// Maximum length of a channel topic.
 pub const CHAT_TOPIC_MAX_LEN: usize = 256;
+/// Maximum raw input length allowed for target/author/mention fields across transports.
+pub const CHAT_TARGET_MAX_LEN: usize = 256;
+/// Maximum byte length allowed for `ChatSearchRequest.query`.
+pub const CHAT_SEARCH_QUERY_MAX_LEN: usize = 1024;
+/// Maximum items allowed in string-vector chat fields (`member_targets`, `targets`, `mentions`).
+pub const CHAT_STRING_VEC_MAX_ITEMS: usize = 512;
+/// Maximum combined UTF-8 byte length across string-vector chat fields.
+pub const CHAT_STRING_VEC_MAX_TOTAL_BYTES: usize = 64 * 1024;
 /// Default number of messages returned by `chat_read` when `limit` is omitted.
 pub const CHAT_DEFAULT_READ_LIMIT: usize = 50;
 /// Maximum number of messages returned by a single `chat_read` call.
@@ -696,6 +704,51 @@ pub struct ChatSearchRequest {
     pub limit: Option<usize>,
     #[serde(default)]
     pub viewer: ChatActorSpec,
+}
+
+/// Validates that a string value does not exceed `max_bytes` UTF-8 bytes.
+pub fn validate_str_byte_len(value: &str, max_bytes: usize, field: &str) -> Result<()> {
+    ensure!(
+        value.len() <= max_bytes,
+        "{field} exceeds maximum length of {max_bytes} bytes"
+    );
+    Ok(())
+}
+
+/// Validates item count and total UTF-8 bytes for string-vector request fields.
+pub fn validate_string_vec_bounds(strings: &[String], field: &str) -> Result<()> {
+    ensure!(
+        strings.len() <= CHAT_STRING_VEC_MAX_ITEMS,
+        "{field} exceeds maximum item count of {CHAT_STRING_VEC_MAX_ITEMS}"
+    );
+    let mut total_bytes = 0usize;
+    for s in strings {
+        total_bytes = total_bytes
+            .checked_add(s.len())
+            .filter(|&n| n <= CHAT_STRING_VEC_MAX_TOTAL_BYTES)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{field} exceeds maximum total size of {CHAT_STRING_VEC_MAX_TOTAL_BYTES} bytes"
+                )
+            })?;
+    }
+    Ok(())
+}
+
+impl ChatSearchRequest {
+    /// Validates search query, author, and mention filter byte bounds uniformly across transports.
+    pub fn validate_bounds(&self) -> Result<()> {
+        if let Some(query) = &self.query {
+            validate_str_byte_len(query, CHAT_SEARCH_QUERY_MAX_LEN, "query")?;
+        }
+        if let Some(author) = &self.author {
+            validate_str_byte_len(author, CHAT_TARGET_MAX_LEN, "author")?;
+        }
+        if let Some(mention) = &self.mention {
+            validate_str_byte_len(mention, CHAT_TARGET_MAX_LEN, "mention")?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
