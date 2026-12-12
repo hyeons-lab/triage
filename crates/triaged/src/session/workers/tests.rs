@@ -1809,3 +1809,97 @@ fn lifecycle_live_owned_cleanup_retains_identity_when_removal_commit_fails_after
     assert_eq!(h.manager.list_sessions().unwrap(), vec![h.root.clone()]);
     assert!(h.dir.is_dir());
 }
+
+#[test]
+fn lifecycle_concurrent_worker_update_proceeds_during_blocked_cleanup() {
+    let h = Harness::new();
+    let group1 = h.group();
+    let group2 = match h
+        .manager
+        .worker_operation(WorkerRequest::Create(CreateWorkerGroup {
+            parent_session_id: h.root.clone(),
+            key: "concurrent-group".into(),
+            topic: "Second group stays unblocked".into(),
+        }))
+        .unwrap()
+    {
+        WorkerResponse::Group(g) => g,
+        _ => panic!("expected group"),
+    };
+    let slow_worker = h.spawn(h.request(&group1, "slow-shutdown", &h.root));
+    let active_worker = h.spawn(h.request(&group2, "active-updater", &h.root));
+
+    let (tx, commands) = std::sync::mpsc::channel();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let actor_exited = exited.clone();
+    let actor = std::thread::spawn(move || {
+        while let Ok(cmd) = commands.recv_timeout(LifecycleDuration::from_secs(5)) {
+            if let super::super::ActorCommand::Shutdown { response } = cmd {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(LifecycleDuration::from_secs(5));
+                actor_exited.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = response.send(Ok(triage_core::session::CompletedSession {
+                    output_seq: 1,
+                    bytes_logged: 0,
+                    visible_rows: Vec::new(),
+                }));
+                break;
+            }
+        }
+    });
+    let _cleanup = lifecycle_install_fake_actor(&h, &slow_worker, tx, Some(actor), exited);
+
+    let manager = h.manager.clone();
+    let group1_id = group1.group_id.clone();
+    let (cleanup_done_tx, cleanup_done_rx) = std::sync::mpsc::channel();
+    let cleanup_thread = std::thread::spawn(move || {
+        let res = manager.worker_operation(WorkerRequest::Cleanup(CleanupWorkerGroup {
+            group_id: group1_id,
+            subtree_session_id: None,
+        }));
+        let _ = cleanup_done_tx.send(res);
+    });
+
+    entered_rx
+        .recv_timeout(LifecycleDuration::from_secs(3))
+        .expect("cleanup did not enter shutdown_session_inner");
+
+    // While group1 cleanup is blocked in shutdown_session_inner, group2 update and get run freely.
+    let updated = h
+        .update(&group2, &active_worker, WorkerPhase::Ready, None)
+        .expect("update_worker deadlocked behind blocked cleanup");
+    assert!(matches!(
+        updated,
+        WorkerResponse::Worker(w) if w.phase == WorkerPhase::Ready
+    ));
+    let closing = h
+        .manager
+        .worker_operation(WorkerRequest::Get {
+            group_id: group1.group_id.clone(),
+        })
+        .expect("get_worker_group deadlocked behind blocked cleanup");
+    assert!(matches!(
+        closing,
+        WorkerResponse::Group(g) if g.phase == WorkerGroupPhase::Closing
+    ));
+    assert!(
+        cleanup_done_rx.try_recv().is_err(),
+        "cleanup finished before Shutdown release"
+    );
+
+    let _ = release_tx.send(());
+    let report = match cleanup_done_rx
+        .recv_timeout(LifecycleDuration::from_secs(3))
+        .expect("cleanup thread did not finish")
+        .expect("cleanup returned error")
+    {
+        WorkerResponse::Cleanup(r) => r,
+        _ => panic!("expected cleanup response"),
+    };
+    cleanup_thread.join().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.group.phase, WorkerGroupPhase::Closed);
+    assert!(report.group.workers[0].session_closed);
+}

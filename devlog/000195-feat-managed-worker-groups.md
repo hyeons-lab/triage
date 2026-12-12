@@ -31,6 +31,7 @@ Support an orchestrator delegating across CLI sessions with durable parent/topic
 - 2026-11-13T19:59-0800 Portable cached context retries cover full observer queues in idle and output-closed states, preserving repository grouping without a synchronous actor wait.
 
 - 2026-11-13T20:16-0800 Registry directory setup now shares the persistence error context, so its OS failure also names the affected registry path.
+- 2026-12-12T12:50-0800 `cleanup_worker_group` now commits `Closing`/`Cancelled` state and drops `worker_registry.lock()` before running blocking `shutdown_session_inner` calls (up to `CLEANUP_BUDGET` per worker), re-acquiring the lock only to commit `session_closed` and `Closed` phase transitions; added `lifecycle_concurrent_worker_update_proceeds_during_blocked_cleanup` regression test.
 
 ## Issues
 
@@ -57,7 +58,8 @@ Support an orchestrator delegating across CLI sessions with durable parent/topic
 
 ## Commits
 
-HEAD — feat(workers): add managed session groups
+30857a8: feat(workers): add managed session groups
+- `HEAD`: `fix(workers): drop worker_registry lock during blocking cleanup shutdown`
 
 - 2026-11-19T10:51-0800 Rebased onto `fix/pretooluse-hook` (`#212`-`#227` + `#216` + `fix/pretooluse-hook`), preserving `parent_session_id` / `outlive_parent` / `cascade_shutdown_children` / lifecycle signals alongside `start_session_inner` and `shutdown_session_inner`, wiring `worker_operation` through `impl_wire_session_api_methods!()`, integrating `tools` (`19` total) in `triage-mcp`, unifying `skills/triage-coordination/SKILL.md` with single-line quoted YAML `description` and both coordinator + managed-worker workflows, and renumbering devlog/plan from `000185` to `000195` to avoid colliding with `#219`.
 - 2026-11-19T11:09-0800 Boxed `PersistedSessionLaunch` in `ShutdownTarget::Live` to clear `clippy::large_enum_variant`, and updated `session/workers/tests.rs` `SessionActor` / `PersistedSessionLaunch` fixtures for `#220` lifecycle fields (`lifecycle`, `parent_session_id`, `outlive_parent`).
