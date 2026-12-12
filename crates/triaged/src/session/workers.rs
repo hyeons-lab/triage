@@ -17,6 +17,8 @@ pub(super) struct WorkerRegistry {
     version: u32,
     groups: Vec<WorkerGroup>,
     launches: BTreeMap<String, WorkerProfile>,
+    #[serde(skip)]
+    launches_in_flight: HashSet<String>,
 }
 
 impl WorkerRegistry {
@@ -47,6 +49,7 @@ impl WorkerRegistry {
                 version: 1,
                 groups: Vec::new(),
                 launches: BTreeMap::new(),
+                launches_in_flight: HashSet::new(),
             }),
             Err(e) => Err(e).context("opening worker registry"),
         }
@@ -187,13 +190,17 @@ impl SessionManager {
                 ManagedSession::Live { actor, .. } => {
                     if actor
                         .child_exited
-                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .load(std::sync::atomic::Ordering::Acquire)
                     {
                         Some(true)
                     } else if actor
-                        .worker
-                        .as_ref()
-                        .is_some_and(std::thread::JoinHandle::is_finished)
+                        .lifecycle
+                        .shutdown_completed
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        || actor
+                            .worker
+                            .as_ref()
+                            .is_some_and(std::thread::JoinHandle::is_finished)
                     {
                         None
                     } else {
@@ -225,8 +232,11 @@ impl SessionManager {
 
     pub(super) fn manage_workers(&self, request: WorkerRequest) -> Result<WorkerResponse> {
         request.validate()?;
-        if let WorkerRequest::Cleanup(request) = request {
-            return self.cleanup_worker_group(request);
+        match request {
+            WorkerRequest::Spawn(request) => return self.spawn_group_worker(request),
+            WorkerRequest::Update(request) => return self.update_group_worker(request),
+            WorkerRequest::Cleanup(request) => return self.cleanup_worker_group(request),
+            _ => {}
         }
         let mut guard = self
             .worker_registry
@@ -297,138 +307,212 @@ impl SessionManager {
                 self.save_workers(registry, next)?;
                 Ok(WorkerResponse::Group(group))
             }
-            WorkerRequest::Spawn(request) => self.spawn_group_worker(registry, request),
-            WorkerRequest::Update(request) => {
-                let i = registry.group_index(&request.group_id)?;
-                let j = registry.groups[i]
-                    .workers
-                    .iter()
-                    .position(|w| w.task_id == request.task_id)
-                    .context("worker task not found")?;
-                let worker = &registry.groups[i].workers[j];
-                ensure!(
-                    worker.session.session_id == request.session_id,
-                    "update session does not own this task"
-                );
-                if worker.phase == request.phase && worker.result == request.result {
-                    return Ok(WorkerResponse::Worker(worker.clone()));
-                }
-                ensure!(
-                    self.identity_exists(&worker.session)?,
-                    "worker session ownership is no longer present"
-                );
-                ensure!(
-                    !worker.phase.is_terminal() && !worker.session_closed,
-                    "worker task is already terminal"
-                );
-                ensure!(
-                    registry.groups[i].phase == WorkerGroupPhase::Open,
-                    "worker group is closing or closed"
-                );
-                let valid = matches!(
-                    (worker.phase, request.phase),
-                    (
-                        WorkerPhase::Launched | WorkerPhase::Launching,
-                        WorkerPhase::Ready | WorkerPhase::Failed
-                    ) | (
-                        WorkerPhase::Ready,
-                        WorkerPhase::Running | WorkerPhase::Failed
-                    ) | (
-                        WorkerPhase::Running,
-                        WorkerPhase::Succeeded | WorkerPhase::Failed
-                    )
-                );
-                ensure!(
-                    valid,
-                    "invalid worker phase transition; report ready, then running, then a terminal result"
-                );
-                let mut next = registry.clone();
-                let worker = &mut next.groups[i].workers[j];
-                worker.phase = request.phase;
-                worker.result = request.result;
-                worker.launch_error = None;
-                let response = worker.clone();
-                next.launches.remove(&request.task_id);
-                self.reserve_worker_capacity(&next)?;
-                self.save_workers(registry, next)?;
-                Ok(WorkerResponse::Worker(response))
-            }
+            WorkerRequest::Spawn(_) => unreachable!("spawn handled before locking registry"),
+            WorkerRequest::Update(_) => unreachable!("update handled before locking registry"),
             WorkerRequest::Cleanup(_) => unreachable!("cleanup handled before locking registry"),
         }
     }
 
-    fn spawn_group_worker(
-        &self,
-        registry: &mut WorkerRegistry,
-        request: SpawnWorker,
-    ) -> Result<WorkerResponse> {
+    fn update_group_worker(&self, request: UpdateWorker) -> Result<WorkerResponse> {
+        // Wait if this task's initial spawn is still inserting the session off-lock so fast
+        // children calling worker-update immediately do not race start_session_inner.
+        let mut guard = loop {
+            let guard = self
+                .worker_registry
+                .lock()
+                .map_err(|_| anyhow!("worker registry lock poisoned"))?;
+            ensure!(
+                !self.handover_in_flight(),
+                "a handover is in progress; retry after the daemon swap"
+            );
+            let in_flight = guard
+                .as_ref()
+                .map_err(|e| anyhow!("worker registry unavailable: {e}"))?
+                .launches_in_flight
+                .contains(&request.task_id);
+            if !in_flight {
+                break guard;
+            }
+            let waited = self
+                .worker_launch_signal
+                .wait(guard)
+                .map_err(|_| anyhow!("worker registry lock poisoned"))?;
+            drop(waited);
+        };
+        let registry = guard
+            .as_mut()
+            .map_err(|e| anyhow!("worker registry unavailable: {e}"))?;
         let i = registry.group_index(&request.group_id)?;
-        let existing = registry.groups[i]
+        let j = registry.groups[i]
             .workers
             .iter()
-            .position(|w| w.key == request.key);
-        let j = if let Some(j) = existing {
-            let w = &registry.groups[i].workers[j];
+            .position(|w| w.task_id == request.task_id)
+            .context("worker task not found")?;
+        let worker = &registry.groups[i].workers[j];
+        ensure!(
+            worker.session.session_id == request.session_id,
+            "update session does not own this task"
+        );
+        if worker.phase == request.phase && worker.result == request.result {
+            return Ok(WorkerResponse::Worker(worker.clone()));
+        }
+        ensure!(
+            self.identity_exists(&worker.session)?,
+            "worker session ownership is no longer present"
+        );
+        ensure!(
+            !worker.phase.is_terminal() && !worker.session_closed,
+            "worker task is already terminal"
+        );
+        ensure!(
+            registry.groups[i].phase == WorkerGroupPhase::Open,
+            "worker group is closing or closed"
+        );
+        let valid = matches!(
+            (worker.phase, request.phase),
+            (
+                WorkerPhase::Launched | WorkerPhase::Launching,
+                WorkerPhase::Ready | WorkerPhase::Failed
+            ) | (
+                WorkerPhase::Ready,
+                WorkerPhase::Running | WorkerPhase::Failed
+            ) | (
+                WorkerPhase::Running,
+                WorkerPhase::Succeeded | WorkerPhase::Failed
+            )
+        );
+        ensure!(
+            valid,
+            "invalid worker phase transition; report ready, then running, then a terminal result"
+        );
+        let mut next = registry.clone();
+        let worker = &mut next.groups[i].workers[j];
+        worker.phase = request.phase;
+        worker.result = request.result;
+        worker.launch_error = None;
+        let response = worker.clone();
+        next.launches.remove(&request.task_id);
+        self.reserve_worker_capacity(&next)?;
+        self.save_workers(registry, next)?;
+        Ok(WorkerResponse::Worker(response))
+    }
+
+    fn spawn_group_worker(&self, request: SpawnWorker) -> Result<WorkerResponse> {
+        // Phase 1: reserve or reconcile task record and obtain launch parameters under lock.
+        let (worker, start) = loop {
+            let mut guard = self
+                .worker_registry
+                .lock()
+                .map_err(|_| anyhow!("worker registry lock poisoned"))?;
             ensure!(
-                w.parent.session_id == request.parent_session_id
-                    && w.profile == request.profile
-                    && w.cwd == request.cwd
-                    && w.task == request.task,
-                "worker key already used for a different request"
+                !self.handover_in_flight(),
+                "a handover is in progress; retry after the daemon swap"
             );
-            if w.phase != WorkerPhase::Launching || w.session_closed {
-                return Ok(WorkerResponse::Worker(w.clone()));
-            }
-            j
-        } else {
-            ensure!(
-                registry.groups[i].phase == WorkerGroupPhase::Open,
-                "worker group is closing or closed"
-            );
-            ensure!(
-                registry.groups[i].workers.len() < MAX_WORKERS_PER_GROUP,
-                "worker group capacity exceeded"
-            );
-            let parent = self.current_identity(&request.parent_session_id, true)?;
-            let group = &registry.groups[i];
-            ensure!(
-                group.root == parent
-                    || group.workers.iter().any(|w| w.session == parent
-                        && !w.session_closed
-                        && !w.phase.is_terminal()),
-                "parent does not belong to this open group"
-            );
-            let profile = self.worker_profiles()?.remove(&request.profile).context(
-                "worker profile not configured; list_worker_profiles shows available profiles",
-            )?;
-            let task_id = format!("task-{}", new_session_instance());
-            let worker = WorkerTask {
-                task_id: task_id.clone(),
-                key: request.key,
-                session: SessionIdentity {
-                    session_id: SessionId::new(format!("worker-{}", new_session_instance()))?,
-                    instance_id: new_session_instance(),
-                },
-                parent,
-                profile: request.profile,
-                cwd: request.cwd,
-                task: request.task,
-                phase: WorkerPhase::Launching,
-                result: None,
-                launch_error: None,
-                session_closed: false,
-                session_exited: None,
+            let existing_task_id = {
+                let registry = guard
+                    .as_ref()
+                    .map_err(|e| anyhow!("worker registry unavailable: {e}"))?;
+                let i = registry.group_index(&request.group_id)?;
+                registry.groups[i]
+                    .workers
+                    .iter()
+                    .find(|w| w.key == request.key)
+                    .map(|w| w.task_id.clone())
             };
-            let mut next = registry.clone();
-            next.launches.insert(task_id, profile);
-            next.groups[i].workers.push(worker);
-            self.reserve_worker_capacity(&next)?;
-            let j = next.groups[i].workers.len() - 1;
-            self.save_workers(registry, next)?;
-            j
-        };
-        let worker = registry.groups[i].workers[j].clone();
-        if !self.identity_exists(&worker.session)? {
+            if let Some(task_id) = existing_task_id {
+                let in_flight = guard
+                    .as_ref()
+                    .map_err(|e| anyhow!("worker registry unavailable: {e}"))?
+                    .launches_in_flight
+                    .contains(&task_id);
+                if in_flight {
+                    guard = self
+                        .worker_launch_signal
+                        .wait(guard)
+                        .map_err(|_| anyhow!("worker registry lock poisoned"))?;
+                    drop(guard);
+                    continue;
+                }
+            }
+            let registry = guard
+                .as_mut()
+                .map_err(|e| anyhow!("worker registry unavailable: {e}"))?;
+            let i = registry.group_index(&request.group_id)?;
+            let existing = registry.groups[i]
+                .workers
+                .iter()
+                .position(|w| w.key == request.key);
+            let j = if let Some(j) = existing {
+                let w = &registry.groups[i].workers[j];
+                ensure!(
+                    w.parent.session_id == request.parent_session_id
+                        && w.profile == request.profile
+                        && w.cwd == request.cwd
+                        && w.task == request.task,
+                    "worker key already used for a different request"
+                );
+                if w.phase != WorkerPhase::Launching || w.session_closed {
+                    return Ok(WorkerResponse::Worker(w.clone()));
+                }
+                j
+            } else {
+                ensure!(
+                    registry.groups[i].phase == WorkerGroupPhase::Open,
+                    "worker group is closing or closed"
+                );
+                ensure!(
+                    registry.groups[i].workers.len() < MAX_WORKERS_PER_GROUP,
+                    "worker group capacity exceeded"
+                );
+                let parent = self.current_identity(&request.parent_session_id, true)?;
+                let group = &registry.groups[i];
+                ensure!(
+                    group.root == parent
+                        || group.workers.iter().any(|w| w.session == parent
+                            && !w.session_closed
+                            && !w.phase.is_terminal()),
+                    "parent does not belong to this open group"
+                );
+                let profile = self.worker_profiles()?.remove(&request.profile).context(
+                    "worker profile not configured; list_worker_profiles shows available profiles",
+                )?;
+                let task_id = format!("task-{}", new_session_instance());
+                let worker = WorkerTask {
+                    task_id: task_id.clone(),
+                    key: request.key,
+                    session: SessionIdentity {
+                        session_id: SessionId::new(format!("worker-{}", new_session_instance()))?,
+                        instance_id: new_session_instance(),
+                    },
+                    parent,
+                    profile: request.profile,
+                    cwd: request.cwd,
+                    task: request.task,
+                    phase: WorkerPhase::Launching,
+                    result: None,
+                    launch_error: None,
+                    session_closed: false,
+                    session_exited: None,
+                };
+                let mut next = registry.clone();
+                next.launches.insert(task_id, profile);
+                next.groups[i].workers.push(worker);
+                self.reserve_worker_capacity(&next)?;
+                let j = next.groups[i].workers.len() - 1;
+                self.save_workers(registry, next)?;
+                j
+            };
+            let worker = registry.groups[i].workers[j].clone();
+            if self.identity_exists(&worker.session)? {
+                let mut next = registry.clone();
+                next.groups[i].workers[j].phase = WorkerPhase::Launched;
+                next.groups[i].workers[j].launch_error = None;
+                next.launches.remove(&worker.task_id);
+                let response = next.groups[i].workers[j].clone();
+                self.save_workers(registry, next)
+                    .context("worker may be running; retry the identical key to reconcile")?;
+                return Ok(WorkerResponse::Worker(response));
+            }
             ensure!(
                 !self.session_awaits_adoption(&worker.session.session_id),
                 "worker is awaiting inherited PTY adoption; retry launch later"
@@ -468,23 +552,86 @@ impl SessionManager {
                 .map(|arg| arg.replace("{prompt}", &bootstrap))
                 .collect();
             start.cwd = Some(worker.cwd.clone());
-            if let Err(error) = self.start_session_inner(start, Some(worker.session.clone())) {
-                let mut next = registry.clone();
-                next.groups[i].workers[j].launch_error = Some(format!("{error:#}"));
-                self.reserve_worker_capacity(&next)?;
-                self.save_workers(registry, next)?;
-                return Err(error)
-                    .context("launch failed; retry the identical worker key to reconcile");
+            registry.launches_in_flight.insert(worker.task_id.clone());
+            break (worker, start);
+        };
+
+        // Phase 2: spawn the child PTY and actor off-lock so other groups stay unblocked.
+        let launch_result = self.start_session_inner(start, Some(worker.session.clone()));
+
+        // Phase 3: clear in-flight tracking and commit outcome under the registry lock.
+        let outcome = {
+            let mut guard = self
+                .worker_registry
+                .lock()
+                .map_err(|_| anyhow!("worker registry lock poisoned"))?;
+            if let Ok(registry) = guard.as_mut() {
+                registry.launches_in_flight.remove(&worker.task_id);
             }
-        }
-        let mut next = registry.clone();
-        next.groups[i].workers[j].phase = WorkerPhase::Launched;
-        next.groups[i].workers[j].launch_error = None;
-        next.launches.remove(&worker.task_id);
-        let response = next.groups[i].workers[j].clone();
-        self.save_workers(registry, next)
-            .context("worker may be running; retry the identical key to reconcile")?;
-        Ok(WorkerResponse::Worker(response))
+            if self.handover_in_flight() {
+                drop(guard);
+                self.worker_launch_signal.notify_all();
+                if launch_result.is_ok() {
+                    let _ = self.shutdown_session_inner(
+                        worker.session.session_id,
+                        Some(&worker.session.instance_id),
+                        Some(std::time::Instant::now() + CLEANUP_BUDGET),
+                    );
+                }
+                anyhow::bail!("a handover is in progress; retry after the daemon swap");
+            }
+            let registry = match guard.as_mut() {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format!("worker registry unavailable: {e}");
+                    drop(guard);
+                    self.worker_launch_signal.notify_all();
+                    anyhow::bail!(msg);
+                }
+            };
+            let i = registry.group_index(&request.group_id)?;
+            let j = registry.groups[i]
+                .workers
+                .iter()
+                .position(|w| w.task_id == worker.task_id)
+                .context("worker task missing after launch")?;
+            let cancelled_or_closing = registry.groups[i].phase != WorkerGroupPhase::Open
+                || registry.groups[i].workers[j].phase != WorkerPhase::Launching
+                || registry.groups[i].workers[j].session_closed;
+            if cancelled_or_closing {
+                drop(guard);
+                self.worker_launch_signal.notify_all();
+                if launch_result.is_ok() {
+                    let _ = self.shutdown_session_inner(
+                        worker.session.session_id,
+                        Some(&worker.session.instance_id),
+                        Some(std::time::Instant::now() + CLEANUP_BUDGET),
+                    );
+                }
+                anyhow::bail!("worker group is closing or closed");
+            }
+            match launch_result {
+                Err(error) => {
+                    let mut next = registry.clone();
+                    next.groups[i].workers[j].launch_error = Some(format!("{error:#}"));
+                    self.reserve_worker_capacity(&next)?;
+                    self.save_workers(registry, next)?;
+                    Err(error).context("launch failed; retry the identical worker key to reconcile")
+                }
+                Ok(_) => {
+                    let mut next = registry.clone();
+                    next.groups[i].workers[j].phase = WorkerPhase::Launched;
+                    next.groups[i].workers[j].launch_error = None;
+                    next.launches.remove(&worker.task_id);
+                    let response = next.groups[i].workers[j].clone();
+                    self.save_workers(registry, next)
+                        .context("worker may be running; retry the identical key to reconcile")?;
+                    Ok(WorkerResponse::Worker(response))
+                }
+            }
+        };
+        self.worker_launch_signal.notify_all();
+        outcome
     }
 
     fn cleanup_worker_group(&self, request: CleanupWorkerGroup) -> Result<WorkerResponse> {

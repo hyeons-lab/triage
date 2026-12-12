@@ -219,6 +219,7 @@ pub struct SessionActor {
 struct ActorLifecycleShared {
     draft_updated_ms: AtomicU64,
     judge_pending_approval: AtomicBool,
+    shutdown_completed: AtomicBool,
 }
 
 impl ActorLifecycleShared {
@@ -469,6 +470,7 @@ pub(crate) fn new_session_instance() -> String {
 
 pub struct SessionManager {
     worker_registry: Mutex<std::result::Result<workers::WorkerRegistry, String>>,
+    worker_launch_signal: Condvar,
     config: SessionManagerConfig,
     next_session: AtomicU64,
     /// Side inboxes for session-to-session coordination mail (agents via
@@ -926,6 +928,7 @@ impl SessionManager {
         Self {
             config,
             worker_registry: Mutex::new(worker_registry),
+            worker_launch_signal: Condvar::new(),
             next_session: AtomicU64::new(next_session),
             inboxes: Mutex::new(HashMap::new()),
             inbox_signal: Condvar::new(),
@@ -9320,7 +9323,7 @@ impl ActorState {
                 }
                 self.child.kill().context("terminating PTY child")?;
                 self.exited = true;
-                self.child_exited.store(true, Ordering::Relaxed);
+                self.child_exited.store(true, Ordering::Release);
             }
         }
         self.drain_shutdown_output(command_rx, output_rx);
@@ -9489,7 +9492,7 @@ impl ActorState {
         match self.child.try_wait() {
             Ok(Some(_)) => {
                 self.exited = true;
-                self.child_exited.store(true, Ordering::Relaxed);
+                self.child_exited.store(true, Ordering::Release);
             }
             Ok(None) => {}
             Err(error) => tracing::warn!(error = ?error, "failed polling PTY child"),
@@ -9548,7 +9551,7 @@ impl ActorState {
                     self.output.flush_pending_translated_bytes();
                     self.output_closed = true;
                     self.exited = true;
-                    self.child_exited.store(true, Ordering::Relaxed);
+                    self.child_exited.store(true, Ordering::Release);
                     self.broadcast_exit();
                     break;
                 }
@@ -13869,10 +13872,11 @@ impl SessionManager {
                     ..
                 } => {
                     if expected_instance.is_some()
-                        && actor.worker.as_ref().is_some_and(JoinHandle::is_finished)
+                        && (actor.lifecycle.shutdown_completed.load(Ordering::Acquire)
+                            || actor.worker.as_ref().is_some_and(JoinHandle::is_finished))
                     {
                         ensure!(
-                            actor.child_exited.load(Ordering::Relaxed),
+                            actor.child_exited.load(Ordering::Acquire),
                             "worker actor stopped without confirmed child exit; session ownership retained"
                         );
                         let log_path = launch.log_path.clone();
@@ -13999,6 +14003,32 @@ impl SessionManager {
                     }
                     let rewrite_result = match rewrite_result {
                         Err(error) if expected_instance.is_some() => {
+                            // Join stopped actor threads off-lock so an immediate retry sees
+                            // FinishedOwned without racing JoinHandle::is_finished().
+                            let (worker, reader, writer) = match sessions.get_mut(&session_id) {
+                                Some(ManagedSession::Live { actor, .. }) => {
+                                    actor
+                                        .lifecycle
+                                        .shutdown_completed
+                                        .store(true, Ordering::Release);
+                                    (
+                                        actor.worker.take(),
+                                        actor.reader.take(),
+                                        actor.writer.take(),
+                                    )
+                                }
+                                _ => (None, None, None),
+                            };
+                            drop(sessions);
+                            if let Some(worker) = worker {
+                                join_thread_with_timeout(worker, "session actor worker");
+                            }
+                            if let Some(reader) = reader {
+                                join_thread_with_timeout(reader, "session actor reader");
+                            }
+                            if let Some(writer) = writer {
+                                join_thread_with_timeout(writer, "session actor writer");
+                            }
                             return Err(error.context(
                                 "worker stopped, but committing its removal failed; ownership retained for retry",
                             ));

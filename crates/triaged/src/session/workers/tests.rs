@@ -1095,7 +1095,15 @@ fn lifecycle_timed_out_owned_shutdown_retries_after_the_actor_finishes() {
     loop {
         let finished = {
             let sessions = h.manager.sessions().unwrap();
-            matches!(sessions.get(&worker.session.session_id), Some(ManagedSession::Live { actor, .. }) if actor.worker.as_ref().is_some_and(std::thread::JoinHandle::is_finished))
+            matches!(
+                sessions.get(&worker.session.session_id),
+                Some(ManagedSession::Live { actor, .. })
+                    if actor
+                        .lifecycle
+                        .shutdown_completed
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        || actor.worker.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
+            )
         };
         if finished {
             break;
@@ -1768,7 +1776,15 @@ fn lifecycle_live_owned_cleanup_retains_identity_when_removal_commit_fails_after
     loop {
         let finished = {
             let sessions = h.manager.sessions().unwrap();
-            matches!(sessions.get(&worker.session.session_id), Some(ManagedSession::Live { actor, .. }) if actor.worker.as_ref().is_some_and(std::thread::JoinHandle::is_finished))
+            matches!(
+                sessions.get(&worker.session.session_id),
+                Some(ManagedSession::Live { actor, .. })
+                    if actor
+                        .lifecycle
+                        .shutdown_completed
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        || actor.worker.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
+            )
         };
         if finished {
             break;
@@ -1902,4 +1918,55 @@ fn lifecycle_concurrent_worker_update_proceeds_during_blocked_cleanup() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.group.phase, WorkerGroupPhase::Closed);
     assert!(report.group.workers[0].session_closed);
+}
+
+#[test]
+fn lifecycle_live_owned_cleanup_immediate_retry_without_polling() {
+    let h = Harness::new();
+    let group = h.group();
+    let worker = h.spawn(h.request(&group, "immediate-retry", &h.root));
+    let manifest_path = h.manager.config.manifest_path();
+    let fault_manifest = manifest_path.clone();
+    let (tx, commands) = std::sync::mpsc::channel();
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let actor_exited = exited.clone();
+    let actor = std::thread::spawn(move || {
+        if let Ok(super::super::ActorCommand::Shutdown { response }) =
+            commands.recv_timeout(LifecycleDuration::from_secs(5))
+        {
+            let _ = std::fs::remove_file(&fault_manifest)
+                .and_then(|()| std::fs::create_dir(&fault_manifest));
+            actor_exited.store(true, std::sync::atomic::Ordering::Release);
+            let _ = response.send(Ok(triage_core::session::CompletedSession {
+                output_seq: 1,
+                bytes_logged: 0,
+                visible_rows: Vec::new(),
+            }));
+            // Keep thread alive briefly after replying; cleanup must join before returning.
+            std::thread::sleep(LifecycleDuration::from_millis(50));
+        }
+    });
+    let _cleanup = lifecycle_install_fake_actor(&h, &worker, tx, Some(actor), exited);
+    let original_manifest = std::fs::read(&manifest_path).unwrap();
+
+    let refused = h.cleanup(&group, None);
+    assert_eq!(refused.group.phase, WorkerGroupPhase::Closing);
+    assert!(!refused.group.workers[0].session_closed);
+    assert!(
+        refused
+            .errors
+            .contains_key(worker.session.session_id.as_str())
+    );
+
+    if manifest_path.is_dir() {
+        std::fs::remove_dir(&manifest_path).unwrap();
+    }
+    std::fs::write(&manifest_path, original_manifest).unwrap();
+
+    // Immediate retry with zero sleep/polling must take FinishedOwned rather than Shutdown::Live.
+    let report = h.cleanup(&group, None);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.group.phase, WorkerGroupPhase::Closed);
+    assert!(report.group.workers[0].session_closed);
+    assert!(!h.manager.identity_exists(&worker.session).unwrap());
 }
