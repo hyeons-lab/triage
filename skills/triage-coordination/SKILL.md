@@ -37,7 +37,10 @@ another configured runtime), its literal `args`, and an explicit absolute
 Keep runtime-specific model, effort, and permission options in its argv;
 do not invent or silently substitute unsupported flags. The child needs
 its own MCP configuration and an initial prompt that bootstraps inbox
-polling, or a worker-ready handshake before receiving work.
+polling, or a worker-ready handshake before receiving work. When waiting for
+that initial handshake, use a short `timeout_ms` (`5000`–`10000`) and inspect
+`snapshot_session` (`snapshot.exited` and `snapshot.visible_rows`) on timeout so
+immediate launch or flag failures surface fast instead of stalling.
 
 Persist the returned `session_id` together with the unique run/task and
 worktree identity. The child receives its ID as `TRIAGE_SESSION_ID`.

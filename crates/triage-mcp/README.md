@@ -97,7 +97,10 @@ Keep the returned session ID together with a unique run/task identity in
 the run's durable state. Return success means
 the daemon created a PTY child; it does not mean the agent is ready, connected
 to MCP, or finished. Bootstrap inbox polling in the initial prompt or wait
-for a worker-ready message before dispatching an assignment. Use the existing
+for a worker-ready message before dispatching an assignment; use a short
+initial readiness `timeout_ms` (`5000`–`10000`) and inspect `snapshot_session`
+(`snapshot.exited` and `snapshot.visible_rows`) on timeout so launch or flag
+failures surface promptly. Use the existing
 messaging tools to send work (`wake: true` can nudge a recognized idle agent),
 wait for results, and acknowledge processed messages. Waiting blocks this
 stdio connection, so bound waits and use another connection if concurrent

@@ -48,7 +48,9 @@ Implement the plan in devlog/plans/000183-01-mcp-worker-sessions.md.
 
 2026-11-12T21:20-0800 Implementation and local verification are complete. Two full final reviewer sets, each covering all eight pillars, reported no findings. Coverage checks found zero debt, and final source hashes match the code that passed all CI commands locally. Three executable validation regressions were demonstrated failing before fixes; cancellation guidance also accounts for numeric ID reuse after cold restart.
 2026-11-12T21:20-0800 Final validation: 868 Rust tests (including 22 MCP tests), strict workspace clippy, Rustdoc with warnings denied, formatting/version consistency, Flutter analysis, 705 Flutter tests, 74 browser transport tests, generated Dart binding consistency, and Android release build. Actual agent CLI conversations and the user's running daemon were not changed.
+2026-12-11T20:09-0800 PR #214 review follow-up (`crates/triaged/src/session.rs`, `crates/triage-mcp/src/main.rs`, `crates/triage-mcp/README.md`, `skills/triage-coordination/SKILL.md`): added `preflight_pty_executable` on Unix when `PTY_CHILD_NEEDS_JOB_CONTROL_RESET` is active so missing/non-executable commands fail before allocating a PTY; scaled `pixel_width`/`pixel_height` at 10x20 per cell (`session_size_for_grid`, falling back to `0x0` above `u16::MAX`); added `normalize_cwd` for Windows verbatim prefixes and raw namespace rejection; enforced `"jsonrpc": "2.0"` and scalar/null `id` in `decode_json_rpc_request`; skipped transient shutting-down/not-found per-session snapshot failures in `list_sessions`; separated blank-command vs NUL-byte diagnostics; and documented short initial readiness `timeout_ms` plus `snapshot.exited` checks.
 
 ## Commits
 
-HEAD: feat(mcp): expose session lifecycle tools
+`00b6efe`: `feat(mcp): expose session lifecycle tools`
+HEAD: `fix(mcp): address PR #214 review findings`

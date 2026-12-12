@@ -226,6 +226,20 @@ fn decode_json_rpc_request(
         ));
     }
     let id = response_id_for_invalid_request(&value);
+    if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err((
+            id,
+            JsonRpcError::invalid_request("JSON-RPC version must be \"2.0\""),
+        ));
+    }
+    if let Some(raw_id) = value.get("id")
+        && !matches!(raw_id, Value::Null | Value::String(_) | Value::Number(_))
+    {
+        return Err((
+            Value::Null,
+            JsonRpcError::invalid_request("JSON-RPC id must be a string, number, or null"),
+        ));
+    }
     serde_json::from_value::<JsonRpcRequest>(value).map_err(|error| {
         (
             id,
@@ -505,17 +519,21 @@ fn start_session(
     let arguments: StartSessionArguments = serde_json::from_value(arguments).map_err(|error| {
         JsonRpcError::invalid_params(format!("invalid start_session arguments: {error}"))
     })?;
-    if arguments.command.trim().is_empty()
-        || arguments.command.contains('\0')
-        || arguments.args.iter().any(|arg| arg.contains('\0'))
-    {
-        return Err(JsonRpcError::invalid_params(
-            "command must be non-blank and command/args must not contain NUL bytes",
-        )
-        .into());
+    if arguments.command.trim().is_empty() {
+        return Err(JsonRpcError::invalid_params("command must be non-blank").into());
     }
-    let cwd = PathBuf::from(&arguments.cwd);
-    if !cwd.is_absolute() || arguments.cwd.contains('\0') {
+    if arguments.command.contains('\0') || arguments.args.iter().any(|arg| arg.contains('\0')) {
+        return Err(
+            JsonRpcError::invalid_params("command and args must not contain NUL bytes").into(),
+        );
+    }
+    if arguments.cwd.contains('\0') {
+        return Err(
+            JsonRpcError::invalid_params("cwd must be an absolute path without NUL bytes").into(),
+        );
+    }
+    let cwd = normalize_cwd(PathBuf::from(&arguments.cwd))?;
+    if !cwd.is_absolute() {
         return Err(
             JsonRpcError::invalid_params("cwd must be an absolute path without NUL bytes").into(),
         );
@@ -523,13 +541,66 @@ fn start_session(
     let mut request = StartSessionRequest::new(arguments.command);
     request.args = arguments.args;
     request.cwd = Some(cwd);
-    request.size.rows = arguments.rows;
-    request.size.cols = arguments.cols;
+    request.size = session_size_for_grid(arguments.rows, arguments.cols);
     request
         .validate()
         .map_err(|error| JsonRpcError::invalid_params(error.to_string()))?;
     let session_id = api.start_session(request).context("starting session")?;
     Ok(json!({ "session_id": session_id }))
+}
+
+fn session_size_for_grid(rows: usize, cols: usize) -> SessionSize {
+    let max_px = usize::from(u16::MAX);
+    let (pixel_width, pixel_height) = match (cols.checked_mul(10), rows.checked_mul(20)) {
+        (Some(w), Some(h)) if w <= max_px && h <= max_px => (w, h),
+        _ => (0, 0),
+    };
+    SessionSize {
+        rows,
+        cols,
+        pixel_width,
+        pixel_height,
+        dpi: SessionSize::default().dpi,
+    }
+}
+
+fn normalize_cwd(cwd: PathBuf) -> std::result::Result<PathBuf, ToolCallError> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut components = cwd.components();
+        if let Some(Component::Prefix(prefix)) = components.next() {
+            match prefix.kind() {
+                Prefix::VerbatimDisk(disk) => {
+                    let drive = [disk.to_ascii_uppercase(), b':'];
+                    let mut normalized = PathBuf::from(std::str::from_utf8(&drive).unwrap_or("C:"));
+                    for c in components {
+                        normalized.push(c.as_os_str());
+                    }
+                    return Ok(normalized);
+                }
+                Prefix::VerbatimUNC(server, share) => {
+                    let mut unc = OsString::from(r"\\");
+                    unc.push(server);
+                    unc.push(r"\");
+                    unc.push(share);
+                    let mut normalized = PathBuf::from(unc);
+                    for c in components {
+                        normalized.push(c.as_os_str());
+                    }
+                    return Ok(normalized);
+                }
+                Prefix::Verbatim(_) | Prefix::DeviceNS(_) => {
+                    return Err(JsonRpcError::invalid_params(
+                        "cwd must not use raw Windows device or verbatim namespaces",
+                    )
+                    .into());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(cwd)
 }
 
 #[derive(Deserialize)]
@@ -561,22 +632,30 @@ fn list_sessions(api: &impl SessionApi) -> Result<Value> {
     // predating the rail-layout call) degrades to unlabeled sessions rather
     // than failing the whole read.
     let layout = api.get_rail_layout().unwrap_or_default();
-    let sessions = session_ids
-        .into_iter()
-        .map(|session_id| {
-            let snapshot = api
-                .snapshot_session(session_id.clone())
-                .with_context(|| format!("reading snapshot for session {session_id}"))?;
-            let custom_label: Option<&String> = layout.custom_labels.get(session_id.as_str());
-            Ok(json!({
-                "id": session_id,
-                "custom_label": custom_label,
-                "snapshot": snapshot
-            }))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut sessions = Vec::with_capacity(session_ids.len());
+    for session_id in session_ids {
+        let snapshot = match api.snapshot_session(session_id.clone()) {
+            Ok(snapshot) => snapshot,
+            Err(error) if is_transient_session_gone_error(&error) => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("reading snapshot for session {session_id}"));
+            }
+        };
+        let custom_label: Option<&String> = layout.custom_labels.get(session_id.as_str());
+        sessions.push(json!({
+            "id": session_id,
+            "custom_label": custom_label,
+            "snapshot": snapshot
+        }));
+    }
 
     Ok(json!({ "sessions": sessions }))
+}
+
+fn is_transient_session_gone_error(error: &anyhow::Error) -> bool {
+    let msg = format!("{error:#}");
+    msg.contains("not found") || msg.contains("session is shutting down")
 }
 
 fn snapshot_session(
@@ -974,6 +1053,7 @@ mod tests {
         sessions: Vec<SessionId>,
         snapshot: SessionSnapshot,
         snapshot_error: Option<&'static str>,
+        failing_snapshot_session: Option<(&'static str, &'static str)>,
         inbox: RefCell<Vec<SessionMessage>>,
         labels: HashMap<String, String>,
         layout_error: bool,
@@ -1010,6 +1090,7 @@ mod tests {
                     agent: None,
                 },
                 snapshot_error: None,
+                failing_snapshot_session: None,
                 inbox: RefCell::new(Vec::new()),
                 labels: HashMap::new(),
                 layout_error: false,
@@ -1077,7 +1158,12 @@ mod tests {
             unimplemented!()
         }
 
-        fn snapshot_session(&self, _session_id: SessionId) -> Result<SessionSnapshot> {
+        fn snapshot_session(&self, session_id: SessionId) -> Result<SessionSnapshot> {
+            if let Some((failing_id, message)) = self.failing_snapshot_session
+                && session_id.as_str() == failing_id
+            {
+                bail!(message);
+            }
             if let Some(message) = self.snapshot_error {
                 bail!(message);
             }
@@ -1504,6 +1590,8 @@ mod tests {
             {
                 assert_eq!(snapshot.size.rows, 30);
                 assert_eq!(snapshot.size.cols, 240);
+                assert_eq!(snapshot.size.pixel_width, 2400);
+                assert_eq!(snapshot.size.pixel_height, 600);
                 break;
             }
             assert!(
@@ -1538,6 +1626,20 @@ mod tests {
             .unwrap();
         assert_eq!(stopped["isError"], false, "{stopped}");
         assert_eq!(stopped["structuredContent"]["session_id"], session.as_str());
+        assert!(
+            stopped["structuredContent"]["completed"]["bytes_logged"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+        assert!(
+            stopped["structuredContent"]["completed"]["visible_rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|row| row.contains(literal))
+        );
         assert!(server.api.list_sessions().unwrap().is_empty());
         let repeated = lifecycle_call(&server, "shutdown_session", json!({"session_id": session}))
             .result
@@ -1965,29 +2067,36 @@ mod tests {
         let launch = json!({"name": "start_session", "arguments": {"command": "worker", "cwd": absolute_test_cwd()}});
         let shutdown = json!({"name": "shutdown_session", "arguments": {"session_id": "worker-1"}});
         let input = format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n",
             json!(["launch", "tools/call", launch.clone()]),
             json!(["stop", "tools/call", shutdown.clone()]),
+            json!({"jsonrpc": "2.0", "id": ["bad"], "method": "tools/call", "params": launch}),
+            json!({"id": "no-ver", "method": "tools/call", "params": shutdown}),
+            json!({"jsonrpc": "1.0", "id": "wrong-ver", "method": "tools/call", "params": launch}),
         );
         let mut output = Vec::new();
         run_stdio_with_client(api.clone(), std::io::Cursor::new(input), &mut output).unwrap();
         assert!(
             api.starts.borrow().is_empty(),
-            "a positional envelope launched a worker"
+            "a malformed envelope launched a worker"
         );
         assert!(
             api.shutdowns.borrow().is_empty(),
-            "a positional envelope stopped a worker"
+            "a malformed envelope stopped a worker"
         );
         let responses = String::from_utf8(output)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(responses.len(), 2);
-        for response in responses {
+        assert_eq!(responses.len(), 5);
+        for (idx, response) in responses.iter().enumerate() {
             assert_eq!(response["error"]["code"], -32600);
-            assert_eq!(response["id"], Value::Null);
+            match idx {
+                3 => assert_eq!(response["id"], "no-ver"),
+                4 => assert_eq!(response["id"], "wrong-ver"),
+                _ => assert_eq!(response["id"], Value::Null),
+            }
         }
         let valid = format!(
             "{}\n{}\n",
@@ -2007,5 +2116,47 @@ mod tests {
         for response in responses {
             assert_eq!(response["result"]["isError"], false);
         }
+    }
+
+    #[test]
+    fn start_session_scales_pixel_geometry_and_list_sessions_skips_tearing_down() {
+        assert_eq!(session_size_for_grid(24, 80), SessionSize::default(),);
+        let scaled = session_size_for_grid(40, 120);
+        assert_eq!(scaled.pixel_width, 1200);
+        assert_eq!(scaled.pixel_height, 800);
+        let overflow = session_size_for_grid(7000, 8000);
+        assert_eq!((overflow.pixel_width, overflow.pixel_height), (0, 0));
+
+        let mut api = RecordingApi::new();
+        api.sessions = vec![
+            SessionId::new("session-1").unwrap(),
+            SessionId::new("session-2").unwrap(),
+        ];
+        api.failing_snapshot_session = Some(("session-1", "session is shutting down"));
+        let listed = list_sessions(&api).unwrap();
+        let arr = listed["sessions"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], "session-2");
+
+        api.failing_snapshot_session = Some(("session-1", "session session-1 not found"));
+        let listed_not_found = list_sessions(&api).unwrap();
+        assert_eq!(listed_not_found["sessions"].as_array().unwrap().len(), 1);
+
+        api.failing_snapshot_session = Some(("session-1", "daemon pipe broken"));
+        assert!(list_sessions(&api).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cwd_normalization_and_device_rejection() {
+        assert_eq!(
+            normalize_cwd(PathBuf::from(r"\\?\C:\Users\dev")).unwrap(),
+            PathBuf::from(r"C:\Users\dev")
+        );
+        assert_eq!(
+            normalize_cwd(PathBuf::from(r"\\?\UNC\server\share\repo")).unwrap(),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert!(normalize_cwd(PathBuf::from(r"\\.\C:\worker")).is_err());
     }
 }
