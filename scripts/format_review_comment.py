@@ -184,12 +184,20 @@ def get_formatted_timestamps(now_utc: datetime.datetime | None = None) -> str:
     return f"{now_pt.strftime('%Y-%m-%d %I:%M:%S %p')} {tz_name} ({now_utc.strftime('%H:%M:%S UTC')})"
 
 
+def format_model_label(model_id: str, default: str = "Gemini 4 Hydrogen") -> str:
+    cleaned = model_id.strip()
+    if not cleaned:
+        return default
+    return " ".join(part.capitalize() for part in cleaned.split("-") if part) or default
+
+
 def build_comment_body(
     review_text: str,
     effort: str,
     repo: str,
     head_sha: str,
     now_utc: datetime.datetime | None = None,
+    model_label: str = "Gemini 4 Hydrogen",
 ) -> str:
     review_text = review_text.strip()
 
@@ -213,7 +221,7 @@ def build_comment_body(
     if commit_link:
         meta_parts.append(f"Reviewed commit {commit_link}")
     meta_parts.append(timestamp_str)
-    meta_parts.append(f"Antigravity Deep Reasoning Audit (Gemini 4 Carbon • {effort} effort)")
+    meta_parts.append(f"Antigravity Deep Reasoning Audit ({model_label} • {effort} effort)")
 
     meta_header = f"> *{' • '.join(meta_parts)}*"
     full_body = f"{COMMENT_TAG}\n## 🪐 Antigravity Code Review\n{meta_header}\n\n{review_text}"
@@ -319,10 +327,11 @@ def main() -> None:
         sys.exit(1)
 
     effort = os.environ.get("EFFORT_LEVEL", "high") or "high"
+    model_label = format_model_label(os.environ.get("GEMINI_MODEL", ""))
     repo = os.environ.get("GITHUB_REPOSITORY", "hyeons-lab/triage") or "hyeons-lab/triage"
     head_sha = resolve_head_sha(os.environ.get("HEAD_SHA", "").strip())
 
-    final_body = build_comment_body(review_text, effort, repo, head_sha)
+    final_body = build_comment_body(review_text, effort, repo, head_sha, model_label=model_label)
 
     # Replace/upsert comment: if an existing review comment is found, PATCH/replace it in place
     success = False
