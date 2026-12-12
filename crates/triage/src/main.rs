@@ -442,6 +442,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut LocalSession
     let mut sidebar_visible = true;
     let mut pending_confirmation = None;
     let mut terminal_area = Rect::default();
+    let mut sidebar_content_width_px = usize::from(SIDEBAR_COLS.saturating_sub(1));
     let mut selection = None;
     let mut needs_draw = true;
     let mut sidebar_scroll_offset = 0usize;
@@ -454,10 +455,10 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut LocalSession
         // Cheap non-blocking drain of the background poller's channel; the
         // blocking IPC round-trip happens on the poller thread.
         needs_draw |= app.refresh_update_status();
-        needs_draw |= app.refresh_rail_labels();
+        needs_draw |= app.refresh_rail_metadata();
 
         if sidebar_visible
-            && selected_sidebar_context_overflows(app, usize::from(SIDEBAR_COLS.saturating_sub(1)))
+            && selected_sidebar_context_overflows(app, sidebar_content_width_px)
             && last_sidebar_scroll_tick.elapsed() >= Duration::from_millis(250)
         {
             sidebar_scroll_offset = sidebar_scroll_offset.saturating_add(1);
@@ -471,7 +472,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut LocalSession
                 app.ensure_selected_styled_rows(usize::from(terminal_area.height));
             }
             terminal.draw(|frame| {
-                terminal_area = draw(
+                let layout = draw(
                     frame,
                     app,
                     sidebar_visible,
@@ -480,6 +481,10 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut LocalSession
                     sidebar_scroll_offset,
                     settings,
                 );
+                terminal_area = layout.terminal_area;
+                if layout.sidebar_content_width > 0 {
+                    sidebar_content_width_px = layout.sidebar_content_width;
+                }
             })?;
             needs_draw = false;
         }
@@ -679,6 +684,11 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut LocalSession
     }
 }
 
+struct DrawLayout {
+    terminal_area: Rect,
+    sidebar_content_width: usize,
+}
+
 fn draw(
     frame: &mut ratatui::Frame<'_>,
     app: &LocalSessionApp,
@@ -687,7 +697,7 @@ fn draw(
     selection: Option<TerminalSelection>,
     sidebar_scroll_offset: usize,
     settings: Option<SettingsOverlay>,
-) -> Rect {
+) -> DrawLayout {
     // An optional one-row update banner sits above the content; the status line
     // stays pinned to the bottom.
     // Two fixed-size constraint arrays avoid a per-frame `Vec` allocation in
@@ -712,17 +722,17 @@ fn draw(
         (root[0], root[1])
     };
 
-    let terminal_area = if sidebar_visible {
+    let (terminal_area, rendered_sidebar_width) = if sidebar_visible {
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(SIDEBAR_COLS), Constraint::Min(20)])
             .split(content_area);
         draw_sidebar(frame, body[0], app, sidebar_scroll_offset);
         draw_terminal(frame, body[1], app.view(), selection);
-        body[1]
+        (body[1], sidebar_content_width(body[0]))
     } else {
         draw_terminal(frame, content_area, app.view(), selection);
-        content_area
+        (content_area, 0)
     };
 
     // Drawn last so it sits above the terminal pane.
@@ -737,7 +747,10 @@ fn draw(
         app.last_error(),
         pending_confirmation,
     );
-    terminal_area
+    DrawLayout {
+        terminal_area,
+        sidebar_content_width: rendered_sidebar_width,
+    }
 }
 
 /// What a keystroke did to the settings overlay.
@@ -797,7 +810,14 @@ fn draw_settings(
     // through wherever our own spans don't paint a cell.
     frame.render_widget(Clear, popup);
 
-    let session_label = app.view().session_id.as_str();
+    let view = app.view();
+    let card = sidebar_card_fields(view, app.selected_judge_policy());
+    let session_id = view.session_id.as_str();
+    let session_label = if card.title_compact == session_id {
+        session_id.to_string()
+    } else {
+        format!("{} ({session_id})", card.title_compact)
+    };
     let state_style = match overlay.judge {
         Some(policy) if policy.effective => Style::default()
             .fg(Color::Green)
@@ -955,9 +975,19 @@ struct SidebarCardFields {
     activity: Option<SidebarActivity>,
 }
 
+fn is_windows_drive_designator(part: &str) -> bool {
+    part.len() == 2 && part.as_bytes()[1] == b':' && part.as_bytes()[0].is_ascii_alphabetic()
+}
+
 fn split_cross_platform_path(path: &Path) -> Vec<String> {
     let raw = path.to_string_lossy();
-    raw.split(['/', '\\'])
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(&raw);
+    stripped
+        .split(['/', '\\'])
         .filter(|part| !part.is_empty())
         .map(ToOwned::to_owned)
         .collect()
@@ -967,7 +997,7 @@ fn cross_platform_path_leaf(path: &Path) -> Option<String> {
     let parts = split_cross_platform_path(path);
     let leaf = parts.last()?;
     // Ignore bare Windows drive designators like `C:` that carry no folder name.
-    if leaf.len() == 2 && leaf.as_bytes()[1] == b':' && leaf.as_bytes()[0].is_ascii_alphabetic() {
+    if is_windows_drive_designator(leaf) {
         return None;
     }
     Some(leaf.clone())
@@ -978,14 +1008,18 @@ fn is_uninformative_cwd(path: &Path) -> bool {
     let Some(leaf) = cross_platform_path_leaf(path) else {
         return true;
     };
+    let is_windows_system_tree = parts
+        .first()
+        .is_some_and(|first| is_windows_drive_designator(first))
+        && parts
+            .get(1)
+            .is_some_and(|second| second.eq_ignore_ascii_case("windows"));
     let lower_leaf = leaf.to_ascii_lowercase();
-    if matches!(lower_leaf.as_str(), "system32" | "syswow64") {
-        return true;
-    }
-    if lower_leaf == "windows" && parts.len() <= 2 {
-        return true;
-    }
-    false
+    is_windows_system_tree
+        && matches!(
+            lower_leaf.as_str(),
+            "windows" | "system32" | "syswow64" | "sysnative"
+        )
 }
 
 fn meaningful_cwd_leaf(path: &Path) -> Option<String> {
@@ -1038,7 +1072,6 @@ fn sidebar_card_fields(
         .filter(|s| !s.is_empty());
 
     let mut used_branch_in_title = false;
-    let mut used_agent_name_only_in_title = false;
     let (title_compact, title_full) = if let Some(label) = custom_label {
         (label.to_string(), label.to_string())
     } else if let Some(wt) = worktree_name.as_deref() {
@@ -1053,7 +1086,6 @@ fn sidebar_card_fields(
     } else if let Some(dir) = cwd_leaf.as_deref() {
         (dir.to_string(), dir.to_string())
     } else if let Some(agent) = view.snapshot.agent.as_ref() {
-        used_agent_name_only_in_title = agent.conversation_id.as_deref().is_none_or(str::is_empty);
         let badge = agent_badge_text(agent);
         (badge.clone(), badge)
     } else {
@@ -1082,8 +1114,9 @@ fn sidebar_card_fields(
 
     let mut meta_parts = Vec::new();
     if let Some(agent) = &view.snapshot.agent {
-        if !used_agent_name_only_in_title && title_full != agent_badge_text(agent) {
-            meta_parts.push(agent_badge_text(agent));
+        let badge = agent_badge_text(agent);
+        if !badge.eq_ignore_ascii_case(&title_full) {
+            meta_parts.push(badge);
         }
     } else if view
         .lease
@@ -1096,7 +1129,7 @@ fn sidebar_card_fields(
 
     if context.is_some() {
         if let Some(repo) = repo_name.as_deref()
-            && repo != title_full
+            && !repo.eq_ignore_ascii_case(&title_full)
         {
             meta_parts.push(repo.to_string());
         }
@@ -1107,7 +1140,7 @@ fn sidebar_card_fields(
             meta_parts.push(short.to_string());
         }
     } else if let Some(dir) = cwd_leaf.as_deref()
-        && dir != title_full
+        && !dir.eq_ignore_ascii_case(&title_full)
     {
         meta_parts.push(dir.to_string());
     }
@@ -1180,9 +1213,13 @@ fn session_sidebar_rows(
 ) -> Vec<Line<'static>> {
     let is_selected = index == selected;
     let marker = if is_selected { "> " } else { "  " };
-    let title_style = if is_selected || view.snapshot.pending_approval {
+    let title_style = if is_selected {
         Style::default()
             .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else if view.snapshot.pending_approval {
+        Style::default()
+            .fg(Color::LightRed)
             .add_modifier(Modifier::BOLD)
     } else if view.snapshot.exited {
         Style::default().fg(Color::DarkGray)
@@ -1313,17 +1350,41 @@ fn scrolling_value(value: &str, width: usize, offset: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    let chars = value.chars().collect::<Vec<_>>();
-    if chars.len() <= width {
+    if UnicodeWidthStr::width(value) <= width {
         return value.to_string();
     }
 
-    let mut cycle = chars;
+    let mut cycle: Vec<char> = value.chars().collect();
     cycle.extend([' ', ' ', ' ']);
-    let offset = offset % cycle.len();
-    (0..width)
-        .map(|index| cycle[(offset + index) % cycle.len()])
-        .collect()
+    let len = cycle.len();
+    let mut idx = offset % len;
+    // Advance past leading zero-width combining marks so column 0 is never orphaned.
+    for _ in 0..len {
+        if UnicodeWidthChar::width(cycle[idx]).unwrap_or(0) > 0 {
+            break;
+        }
+        idx = (idx + 1) % len;
+    }
+
+    let mut out = String::new();
+    let mut used = 0;
+    loop {
+        let ch = cycle[idx];
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+        idx = (idx + 1) % len;
+        if used == width && UnicodeWidthChar::width(cycle[idx]).unwrap_or(0) > 0 {
+            break;
+        }
+    }
+    if used < width {
+        out.push_str(&" ".repeat(width - used));
+    }
+    out
 }
 
 fn selected_sidebar_context_overflows(app: &LocalSessionApp, width: usize) -> bool {
@@ -1336,16 +1397,19 @@ fn session_sidebar_overflows(
     width: usize,
 ) -> bool {
     let card = sidebar_card_fields(view, judge_policy);
-    let title_overflows = UnicodeWidthStr::width(card.title_full.as_str())
-        > width.saturating_sub(2 + UnicodeWidthStr::width(card.suffix.as_str()));
+    let row_scrolls = |prefix: &str, value: &str, suffix: &str| {
+        let chrome = UnicodeWidthStr::width(prefix) + UnicodeWidthStr::width(suffix);
+        width > chrome && UnicodeWidthStr::width(value) > (width - chrome)
+    };
+    let title_overflows = row_scrolls("> ", &card.title_full, &card.suffix);
     let meta_overflows = card
         .meta
         .as_deref()
-        .is_some_and(|meta| UnicodeWidthStr::width(meta) > width.saturating_sub(2));
-    let activity_overflows = card.activity.as_ref().is_some_and(|act| {
-        UnicodeWidthStr::width(act.text.as_str())
-            > width.saturating_sub(UnicodeWidthStr::width(act.prefix))
-    });
+        .is_some_and(|meta| row_scrolls("  ", meta, ""));
+    let activity_overflows = card
+        .activity
+        .as_ref()
+        .is_some_and(|act| row_scrolls(act.prefix, &act.text, ""));
     title_overflows || meta_overflows || activity_overflows
 }
 
@@ -3720,5 +3784,45 @@ mod tests {
                     .contains("Device code is required in non-interactive environments")
             );
         }
+    }
+
+    #[test]
+    fn sidebar_scrolls_wide_cjk_title_and_keeps_suffix_intact() {
+        let mut view = sidebar_test_view("session-1");
+        view.custom_label = Some("日本語のとても長いブランチ名テスト".to_string());
+        view.snapshot.pending_approval = true;
+        view.snapshot.pending_approval_reason = Some("confirm".to_string());
+
+        let width = 26usize;
+        assert!(session_sidebar_overflows(&view, None, width));
+        let mut rendered_titles = Vec::new();
+        for offset in 0..8 {
+            let rows = session_sidebar_rows(0, 0, &view, None, width, offset);
+            let title_text = rows[0].spans[0].content.as_ref().to_string();
+            assert!(UnicodeWidthStr::width(title_text.as_str()) <= width);
+            assert!(title_text.ends_with(" [!]"));
+            rendered_titles.push(title_text);
+        }
+        assert!(rendered_titles.windows(2).any(|w| w[0] != w[1]));
+    }
+
+    #[test]
+    fn sidebar_suppresses_windows_verbatim_system_paths_and_keeps_unix_windows_repo() {
+        assert_eq!(meaningful_cwd_leaf(Path::new(r"\\?\C:\Windows")), None);
+        assert_eq!(
+            meaningful_cwd_leaf(Path::new(r"\\?\C:\Windows\System32")),
+            None
+        );
+        assert_eq!(
+            meaningful_cwd_leaf(Path::new(r"C:\Windows\Sysnative")),
+            None
+        );
+        assert_eq!(
+            meaningful_cwd_leaf(Path::new("/home/dev/windows")),
+            Some("windows".to_string())
+        );
+
+        let view = sidebar_test_view("session-1");
+        assert!(!session_sidebar_overflows(&view, None, 2));
     }
 }

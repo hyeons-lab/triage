@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -21,7 +21,17 @@ const MAX_EVENTS_PER_SESSION_TICK: usize = 256;
 /// How often the background poller re-queries the daemon for update status.
 /// The query is a blocking IPC round-trip, so it runs off the UI thread.
 const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(30);
-const RAIL_LABELS_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const RAIL_METADATA_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct RailMetadataUpdate {
+    custom_labels: Option<HashMap<String, String>>,
+    overlays: HashMap<SessionId, (SessionSnapshot, Option<SessionJudgePolicy>)>,
+}
+
+enum PollerControl {
+    Refresh,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionView {
@@ -51,8 +61,11 @@ pub struct LocalSessionApp {
     /// drains this channel without ever blocking. `None` in embedded mode, where
     /// status never changes.
     update_rx: Option<Receiver<ServerUpdateInfo>>,
-    /// Fresh custom rail labels pushed by the background poller (IPC mode only).
-    rail_labels_rx: Option<Receiver<HashMap<String, String>>>,
+    /// Fresh rail metadata (labels, idle snippets, approvals, judge policy)
+    /// pushed by the background poller (IPC mode only).
+    rail_metadata_rx: Option<Receiver<RailMetadataUpdate>>,
+    rail_poller_tx: Option<Sender<PollerControl>>,
+    update_poller_stop_tx: Option<Sender<()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,11 +91,13 @@ impl LocalSessionApp {
         let manager = IpcClient::new(socket_path);
         // The poller owns its own stateless client (each round-trip reconnects),
         // so it can block on IPC without touching the UI thread's manager.
-        let update_rx = spawn_update_poller(manager.clone());
-        let rail_labels_rx = spawn_rail_labels_poller(manager.clone());
+        let (update_rx, update_poller_stop_tx) = spawn_update_poller(manager.clone());
+        let (rail_metadata_rx, rail_poller_tx) = spawn_rail_metadata_poller(manager.clone());
         let mut app = Self::start_with_manager(Box::new(manager), size, false)?;
         app.update_rx = Some(update_rx);
-        app.rail_labels_rx = Some(rail_labels_rx);
+        app.update_poller_stop_tx = Some(update_poller_stop_tx);
+        app.rail_metadata_rx = Some(rail_metadata_rx);
+        app.rail_poller_tx = Some(rail_poller_tx);
         Ok(app)
     }
 
@@ -123,7 +138,9 @@ impl LocalSessionApp {
             last_error: None,
             update,
             update_rx: None,
-            rail_labels_rx: None,
+            rail_metadata_rx: None,
+            rail_poller_tx: None,
+            update_poller_stop_tx: None,
         };
         app.activate_selected_session();
         Ok(app)
@@ -151,24 +168,64 @@ impl LocalSessionApp {
         }
     }
 
-    /// Drain custom rail labels pushed by the background metadata poller.
-    pub fn refresh_rail_labels(&mut self) -> bool {
-        let Some(rx) = self.rail_labels_rx.as_ref() else {
+    /// Drain rail metadata (custom labels, idle snippets, pending approvals,
+    /// and judge policy updates) pushed by the background poller.
+    pub fn refresh_rail_metadata(&mut self) -> bool {
+        let Some(rx) = self.rail_metadata_rx.as_ref() else {
             return false;
         };
         let mut latest = None;
-        while let Ok(labels) = rx.try_recv() {
-            latest = Some(labels);
+        while let Ok(update) = rx.try_recv() {
+            latest = Some(update);
         }
-        let Some(labels) = latest else {
+        let Some(update) = latest else {
             return false;
         };
         let mut changed = false;
         for session in &mut self.sessions {
-            let next = normalized_custom_label(labels.get(session.view.session_id.as_str()));
-            if session.view.custom_label != next {
-                session.view.custom_label = next;
-                changed = true;
+            if let Some(labels) = update.custom_labels.as_ref() {
+                let next = normalized_custom_label(labels.get(session.view.session_id.as_str()));
+                if session.view.custom_label != next {
+                    session.view.custom_label = next;
+                    changed = true;
+                }
+            }
+            if let Some((overlay, judge_policy)) = update.overlays.get(&session.view.session_id) {
+                if overlay.output_seq >= session.view.snapshot.output_seq {
+                    let snap = &mut session.view.snapshot;
+                    if snap.agent != overlay.agent {
+                        snap.agent = overlay.agent.clone();
+                        changed = true;
+                    }
+                    if snap.snippet != overlay.snippet {
+                        snap.snippet = overlay.snippet.clone();
+                        changed = true;
+                    }
+                    if snap.snippet_detail != overlay.snippet_detail {
+                        snap.snippet_detail = overlay.snippet_detail.clone();
+                        changed = true;
+                    }
+                    if snap.pending_approval != overlay.pending_approval {
+                        snap.pending_approval = overlay.pending_approval;
+                        changed = true;
+                    }
+                    if snap.pending_approval_reason != overlay.pending_approval_reason {
+                        snap.pending_approval_reason = overlay.pending_approval_reason.clone();
+                        changed = true;
+                    }
+                    if snap.context != overlay.context {
+                        snap.context = overlay.context.clone();
+                        changed = true;
+                    }
+                    if snap.current_working_directory != overlay.current_working_directory {
+                        snap.current_working_directory = overlay.current_working_directory.clone();
+                        changed = true;
+                    }
+                }
+                if judge_policy.is_some() && session.judge_policy != *judge_policy {
+                    session.judge_policy = *judge_policy;
+                    changed = true;
+                }
             }
         }
         changed
@@ -197,6 +254,9 @@ impl LocalSessionApp {
                 self.selected = self.sessions.len() - 1;
                 self.current_size = size;
                 self.last_error = None;
+                if let Some(tx) = self.rail_poller_tx.as_ref() {
+                    let _ = tx.send(PollerControl::Refresh);
+                }
             }
             Err(error) => {
                 self.last_error = Some(format!("creating local session: {error}"));
@@ -561,7 +621,7 @@ impl LocalSessionApp {
             size: self.current_size.clone(),
         }) {
             Ok(snapshot) => {
-                session.view.snapshot = snapshot;
+                merge_push_snapshot(&mut session.view, snapshot);
                 self.last_error = None;
             }
             Err(error) => self.last_error = Some(format!("resizing selected session: {error}")),
@@ -582,7 +642,7 @@ impl LocalSessionApp {
                 size: self.current_size.clone(),
             }) {
                 Ok(snapshot) => {
-                    session.view.snapshot = snapshot;
+                    merge_push_snapshot(&mut session.view, snapshot);
                     resized_any = true;
                 }
                 Err(error) => {
@@ -608,14 +668,14 @@ impl LocalSessionApp {
 /// or unreachable daemon just leaves the banner unchanged instead of freezing
 /// the UI. The thread exits on its own when the receiver is dropped.
 #[cfg(any(unix, windows))]
-fn spawn_update_poller(client: IpcClient) -> Receiver<ServerUpdateInfo> {
+fn spawn_update_poller(client: IpcClient) -> (Receiver<ServerUpdateInfo>, Sender<()>) {
     let (tx, rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("triage-update-poller".to_string())
         .spawn(move || {
             let mut last: Option<ServerUpdateInfo> = None;
-            loop {
-                std::thread::sleep(UPDATE_POLL_INTERVAL);
+            while let Err(RecvTimeoutError::Timeout) = stop_rx.recv_timeout(UPDATE_POLL_INTERVAL) {
                 let status = client.server_update_info();
                 if last.as_ref() == Some(&status) {
                     continue;
@@ -631,34 +691,49 @@ fn spawn_update_poller(client: IpcClient) -> Receiver<ServerUpdateInfo> {
         // populated the initial status. Not worth failing the whole TUI.
         eprintln!("triage: could not start update poller: {error}");
     }
-    rx
+    (rx, stop_tx)
 }
 
 #[cfg(any(unix, windows))]
-fn spawn_rail_labels_poller(client: IpcClient) -> Receiver<HashMap<String, String>> {
+fn spawn_rail_metadata_poller(
+    client: IpcClient,
+) -> (Receiver<RailMetadataUpdate>, Sender<PollerControl>) {
     let (tx, rx) = std::sync::mpsc::channel();
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
-        .name("triage-rail-labels-poller".to_string())
+        .name("triage-rail-metadata-poller".to_string())
         .spawn(move || {
-            let mut last: Option<HashMap<String, String>> = None;
-            loop {
-                std::thread::sleep(RAIL_LABELS_POLL_INTERVAL);
-                let Ok(layout) = client.get_rail_layout() else {
-                    continue;
+            let mut last: Option<RailMetadataUpdate> = None;
+            while let Ok(PollerControl::Refresh) | Err(RecvTimeoutError::Timeout) =
+                ctrl_rx.recv_timeout(RAIL_METADATA_POLL_INTERVAL)
+            {
+                let custom_labels = client.get_rail_layout().ok().map(|l| l.custom_labels);
+                let mut overlays = HashMap::new();
+                if let Ok(ids) = client.list_sessions() {
+                    for sid in ids {
+                        if let Ok(snapshot) = client.snapshot_session(sid.clone()) {
+                            let policy = client.session_judge_policy(sid.clone()).ok();
+                            overlays.insert(sid, (snapshot, policy));
+                        }
+                    }
+                }
+                let update = RailMetadataUpdate {
+                    custom_labels,
+                    overlays,
                 };
-                if last.as_ref() == Some(&layout.custom_labels) {
+                if last.as_ref() == Some(&update) {
                     continue;
                 }
-                if tx.send(layout.custom_labels.clone()).is_err() {
+                if tx.send(update.clone()).is_err() {
                     break;
                 }
-                last = Some(layout.custom_labels);
+                last = Some(update);
             }
         });
     if let Err(error) = spawned {
-        eprintln!("triage: could not start rail label poller: {error}");
+        eprintln!("triage: could not start rail metadata poller: {error}");
     }
-    rx
+    (rx, ctrl_tx)
 }
 
 fn normalized_custom_label(raw: Option<&String>) -> Option<String> {
@@ -841,6 +916,12 @@ fn merge_push_snapshot(view: &mut SessionView, mut snapshot: SessionSnapshot) {
     }
     if snapshot.snippet_detail.is_none() {
         snapshot.snippet_detail = view.snapshot.snippet_detail.clone();
+    }
+    if !snapshot.pending_approval && view.snapshot.pending_approval {
+        snapshot.pending_approval = true;
+        if snapshot.pending_approval_reason.is_none() {
+            snapshot.pending_approval_reason = view.snapshot.pending_approval_reason.clone();
+        }
     }
     replace_snapshot_preserving_scroll(view, snapshot);
 }
@@ -1368,7 +1449,9 @@ mod tests {
                 latest_version: None,
             },
             update_rx: None,
-            rail_labels_rx: None,
+            rail_metadata_rx: None,
+            rail_poller_tx: None,
+            update_poller_stop_tx: None,
         };
 
         assert!(app.ensure_selected_styled_rows(2));
@@ -1418,7 +1501,9 @@ mod tests {
                 latest_version: None,
             },
             update_rx: None,
-            rail_labels_rx: None,
+            rail_metadata_rx: None,
+            rail_poller_tx: None,
+            update_poller_stop_tx: None,
         };
 
         assert!(app.ensure_selected_styled_rows(2));
@@ -1468,7 +1553,9 @@ mod tests {
                 latest_version: None,
             },
             update_rx: None,
-            rail_labels_rx: None,
+            rail_metadata_rx: None,
+            rail_poller_tx: None,
+            update_poller_stop_tx: None,
         };
 
         assert!(!app.ensure_selected_styled_rows(2));
@@ -1728,7 +1815,9 @@ mod tests {
                 latest_version: None,
             },
             update_rx: None,
-            rail_labels_rx: None,
+            rail_metadata_rx: None,
+            rail_poller_tx: None,
+            update_poller_stop_tx: None,
         };
 
         assert_eq!(app.close_selected_session(), CloseSessionOutcome::NotClosed);
@@ -1775,7 +1864,9 @@ mod tests {
                 latest_version: None,
             },
             update_rx: None,
-            rail_labels_rx: None,
+            rail_metadata_rx: None,
+            rail_poller_tx: None,
+            update_poller_stop_tx: None,
         };
 
         app.resize(new_size.clone());
@@ -2356,11 +2447,84 @@ mod tests {
     }
 
     #[test]
-    fn refresh_rail_labels_updates_custom_labels_from_channel() {
+    fn resize_preserves_overlaid_approval_snippet_agent_and_scroll_offset() {
+        let session_id = SessionId::new("session-1").expect("session id");
+        let mut view = test_view(session_id.clone());
+        view.scroll_offset = 1;
+        view.snapshot.visible_rows = vec![
+            "line 1".to_string(),
+            "line 2".to_string(),
+            "line 3".to_string(),
+        ];
+        view.snapshot.snippet = Some("Running cargo test".to_string());
+        view.snapshot.snippet_detail = Some("Running workspace suite".to_string());
+        view.snapshot.pending_approval = true;
+        view.snapshot.pending_approval_reason = Some("rm -rf target".to_string());
+        view.snapshot.agent = Some(triage_core::agent::AgentAttachment {
+            kind: triage_core::agent::AgentKind::Codex,
+            conversation_id: Some("thread-1".to_string()),
+            transcript_path: None,
+            exe_path: None,
+            last_seen_ms: 42,
+        });
+        let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let mut app = LocalSessionApp {
+            manager: Box::new(ResizeRecordingSessionApi {
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
+            client_id: ClientId::new("local-tui").expect("client id"),
+            owns_sessions: false,
+            sessions: vec![SessionRuntime {
+                events: ev_rx,
+                view,
+                judge_policy: None,
+            }],
+            selected: 0,
+            current_size: SessionSize {
+                rows: 40,
+                cols: 120,
+                ..SessionSize::default()
+            },
+            last_error: None,
+            update: ServerUpdateInfo {
+                server_version: String::new(),
+                update_available: false,
+                latest_version: None,
+            },
+            update_rx: None,
+            rail_metadata_rx: None,
+            rail_poller_tx: None,
+            update_poller_stop_tx: None,
+        };
+
+        app.resize_selected_session();
+        let updated = app.view();
+        assert_eq!(
+            updated.snapshot.snippet.as_deref(),
+            Some("Running cargo test")
+        );
+        assert!(updated.snapshot.pending_approval);
+        assert_eq!(
+            updated.snapshot.pending_approval_reason.as_deref(),
+            Some("rm -rf target")
+        );
+        assert!(updated.snapshot.agent.is_some());
+
+        app.current_size.cols = 100;
+        app.resize_sessions();
+        assert!(app.view().snapshot.pending_approval);
+        assert_eq!(
+            app.view().snapshot.snippet.as_deref(),
+            Some("Running cargo test")
+        );
+    }
+
+    #[test]
+    fn refresh_rail_metadata_updates_labels_approvals_and_snippets_for_idle_sessions() {
         let session_id = SessionId::new("session-1").expect("session id");
         let snapshot = test_view(session_id.clone()).snapshot;
         let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
-        let (labels_tx, labels_rx) = std::sync::mpsc::channel();
+        let (meta_tx, meta_rx) = std::sync::mpsc::channel();
         let mut app = LocalSessionApp {
             manager: Box::new(ResizeRecordingSessionApi {
                 requests: Arc::new(Mutex::new(Vec::new())),
@@ -2371,7 +2535,7 @@ mod tests {
                 events: ev_rx,
                 view: SessionView {
                     session_id: session_id.clone(),
-                    snapshot,
+                    snapshot: snapshot.clone(),
                     lease: InputLeaseState::default(),
                     last_completed: None,
                     scroll_offset: 0,
@@ -2388,26 +2552,58 @@ mod tests {
                 latest_version: None,
             },
             update_rx: None,
-            rail_labels_rx: Some(labels_rx),
+            rail_metadata_rx: Some(meta_rx),
+            rail_poller_tx: None,
+            update_poller_stop_tx: None,
         };
 
-        assert!(!app.refresh_rail_labels());
-        labels_tx
-            .send(HashMap::from([(
-                "session-1".to_string(),
-                "  backend daemon ".to_string(),
-            )]))
-            .expect("send labels");
-        assert!(app.refresh_rail_labels());
+        assert!(!app.refresh_rail_metadata());
+        let mut overlay = snapshot;
+        overlay.pending_approval = true;
+        overlay.pending_approval_reason = Some("Proceed with push?".to_string());
+        overlay.snippet = Some("Awaiting confirmation".to_string());
+        meta_tx
+            .send(RailMetadataUpdate {
+                custom_labels: Some(HashMap::from([(
+                    "session-1".to_string(),
+                    "  backend daemon ".to_string(),
+                )])),
+                overlays: HashMap::from([(
+                    session_id.clone(),
+                    (
+                        overlay.clone(),
+                        Some(SessionJudgePolicy {
+                            explicit: Some(true),
+                            effective: true,
+                        }),
+                    ),
+                )]),
+            })
+            .expect("send metadata");
+        assert!(app.refresh_rail_metadata());
         assert_eq!(app.view().custom_label.as_deref(), Some("backend daemon"));
-        // Blank updates clear the label cleanly.
-        labels_tx
-            .send(HashMap::from([(
-                "session-1".to_string(),
-                "   ".to_string(),
-            )]))
+        assert!(app.view().snapshot.pending_approval);
+        assert_eq!(
+            app.view().snapshot.pending_approval_reason.as_deref(),
+            Some("Proceed with push?")
+        );
+        assert_eq!(
+            app.view().snapshot.snippet.as_deref(),
+            Some("Awaiting confirmation")
+        );
+        assert!(app.selected_judge_policy().is_some_and(|p| p.effective));
+
+        // Blank labels clear custom_label cleanly.
+        meta_tx
+            .send(RailMetadataUpdate {
+                custom_labels: Some(HashMap::from([(
+                    "session-1".to_string(),
+                    "   ".to_string(),
+                )])),
+                overlays: HashMap::new(),
+            })
             .expect("send blank label");
-        assert!(app.refresh_rail_labels());
+        assert!(app.refresh_rail_metadata());
         assert_eq!(app.view().custom_label, None);
     }
 }

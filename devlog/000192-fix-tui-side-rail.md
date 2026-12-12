@@ -21,6 +21,7 @@ Replace noisy, repetitive entries in the Ratatui TUI side rail (`session-NN * ru
   - Removes `running`, `interactive`/`observer`, `cols x rows`, empty placeholder context rows, single-letter `r`/`w`/`b`/`c` path prefixes, and emoji judge badges (using ASCII `[auto]` / `[ask]` only when an agent is active or an explicit override is set, avoiding `*` glyph fallback on Windows).
   - Suppresses bare roots and Windows system directories (`System32`, `SysWOW64`) via cross-platform path parsing (`meaningful_cwd_leaf`).
   - Renders deduplicated ` · `-separated meta (agent, repo, branch) and surfaces `pending_approval_reason` or LLM `snippet` lines with marquee horizontal scrolling on selected cards.
+- `2026-12-11T20:20-0800 crates/triage/src/{lib.rs,main.rs}`: Addressed PR #227 review findings: preserved `pending_approval` and `pending_approval_reason` in `merge_push_snapshot` and routed `resize_selected_session`/`resize_sessions` through it so resizes and tab switches do not drop overlaid fields or scroll offsets; upgraded the background rail poller to `spawn_rail_metadata_poller` with wake triggers on `create_session`, clean channel-disconnect shutdown on drop, and per-session `snapshot_session` / `session_judge_policy` overlay refreshes so idle sessions receive async snippets and approval blocks; updated `scrolling_value` to measure `UnicodeWidthChar` display cells; stripped Windows verbatim prefixes (`\\?\`, `\\?\UNC\`, `\\.\`) and gated `windows`/`sysnative` filtering to `<Drive>:\Windows`; synced `session_sidebar_overflows` to actual rendered `sidebar_content_width`; deduplicated `meta` case-insensitively without double-allocating `agent_badge_text`; visually distinguished unselected `pending_approval` titles (`LightRed`) from selected cards; and included the card title in the `F5` Settings header.
 
 ## Decisions
 
@@ -28,4 +29,5 @@ Replace noisy, repetitive entries in the Ratatui TUI side rail (`session-NN * ru
 
 ## Commits
 
-- `HEAD`: fix(triage): replace noisy TUI side rail placeholders with session identity and activity
+- `f7ff706`: fix(triage): replace noisy TUI side rail placeholders with session identity and activity
+- `HEAD`: fix(triage): address PR #227 side rail review findings
