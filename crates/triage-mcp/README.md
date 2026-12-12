@@ -61,15 +61,18 @@ manual user prompting.
 
 | Tool | Arguments | Returns |
 | ---- | --------- | ------- |
-| `list_sessions` | none | Every daemon-owned session, each with its custom label (if set) and current snapshot. |
-| `start_session` | `command`, `cwd`, optional `args`, `rows`, `cols` | `{session_id}` for the new session. `cwd` must be absolute on the daemon host. PTY size defaults to 24 rows and 80 columns. |
-| `shutdown_session` | `session_id` | `{session_id, completed}`; `completed` contains `output_seq`, `bytes_logged`, and `visible_rows`. Stops the session and its running work. |
-| `snapshot_session` | `session_id` | The current daemon snapshot for one session. |
-| `styled_rows` | `session_id`, `start`, `end` | Styled cells for a visible row range (`start` inclusive, `end` exclusive). |
-| `send_session_message` | `from_session_id`, `to_session_id`, `body`, `wake` (optional) | `{message_id, woke}`. When `wake: true`, wakes a blocked `wait_for_session_message` call or nudges an idle agent prompt to check its inbox. |
-| `receive_session_messages` | `session_id` | Unacked inbox mail, oldest first. Unacked mail is returned again on the next call. |
-| `wait_for_session_message` | `session_id`, `timeout_ms` (optional, default 30000, max 300000) | Blocks until unacked inbox mail is available or `timeout_ms` elapses, then returns the unacked messages (`[]` on timeout). |
-| `ack_session_messages` | `session_id`, `message_ids` | `{ok: true}`. Unknown ids are ignored. |
+| `list_sessions` | optional `host` | Every daemon-owned session, each with its custom label (if set) and current snapshot. |
+| `list_templates` | none | Role templates discovered in the local templates directory (`$TRIAGE_TEMPLATES_DIR` / `~/.config/triage/templates`). |
+| `list_hosts` | none | Remote daemon hosts configured in `~/.config/triage/hosts.toml`. |
+| `start_session` | `command`/`template`, `cwd` (required without template default), optional `args`, `task`, `rows`, `cols`, `parent_session_id`, `outlive_parent`, `host` | `{session_id}` for the new session. `cwd` must be absolute on the target host. PTY size defaults to 24 rows and 80 columns. |
+| `shutdown_session` | `session_id`, optional `host` | `{session_id, completed}`; `completed` contains `output_seq`, `bytes_logged`, and `visible_rows`. Stops the session and its running work. |
+| `snapshot_session` | `session_id`, optional `host` | The current daemon snapshot for one session. |
+| `styled_rows` | `session_id`, `start`, `end`, optional `host` | Styled cells for a visible row range (`start` inclusive, `end` exclusive). |
+| `send_session_message` | `from_session_id`, `to_session_id`, `body`, `wake` (optional), `host` (optional) | `{message_id, woke}`. When `wake: true`, wakes a blocked `wait_for_session_message` call or nudges an idle agent prompt to check its inbox. |
+| `receive_session_messages` | `session_id`, optional `host` | Unacked inbox mail, oldest first. Unacked mail is returned again on the next call. |
+| `wait_for_session_message` | `session_id`, `timeout_ms` (optional, default 30000, max 300000), `host` (optional) | Blocks until unacked inbox mail is available or `timeout_ms` elapses, then returns the unacked messages (`[]` on timeout). |
+| `wait_for_sessions` | `session_ids`, optional `mode` (`any`/`all`), `for_inbox_session_id`, `idle_ms`, `output_contains`, `timeout_ms`, `host` | Blocks until session exit, approval/confirmation block, `output_contains` match, idle settle, or unacked mail; returns statuses plus `inbox_messages`. |
+| `ack_session_messages` | `session_id`, `message_ids`, optional `host` | `{ok: true}`. Unknown ids are ignored. |
 
 ## Delegating work to agent sessions
 
