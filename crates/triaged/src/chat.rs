@@ -764,7 +764,7 @@ impl ChatHub {
 
     fn prefetch_send_disk_log<'a>(
         &'a self,
-        state: std::sync::MutexGuard<'a, ChatState>,
+        mut state: std::sync::MutexGuard<'a, ChatState>,
         channel_id: &ChannelId,
         thread_root_id: Option<u64>,
         sender_id: &str,
@@ -772,50 +772,62 @@ impl ChatHub {
         std::sync::MutexGuard<'a, ChatState>,
         Option<Vec<ChatMessage>>,
     )> {
-        let need_disk = if let Some(ch) = state.channels.get(channel_id) {
-            let in_mem = state.messages.get(channel_id);
-            let need_root = if let Some(root_id) = thread_root_id {
-                let in_mem_root = in_mem.is_some_and(|msgs| {
-                    msgs.iter()
-                        .any(|m| m.id == root_id && m.thread_root_id.is_none())
-                });
-                !in_mem_root
-                    && may_need_disk_for_message_id(&state, channel_id, ch.last_message_id, root_id)
-            } else {
-                false
-            };
-            let need_unseen = if thread_root_id.is_none() {
-                let prev_cursor = state
-                    .cursors
-                    .get(sender_id)
-                    .and_then(|m| m.get(channel_id))
-                    .copied()
-                    .unwrap_or(0);
-                if ch.last_message_id <= prev_cursor {
-                    false
+        loop {
+            let seq_before = state.channel_log_seq.get(channel_id).copied().unwrap_or(0);
+            let need_disk = if let Some(ch) = state.channels.get(channel_id) {
+                let in_mem = state.messages.get(channel_id);
+                let need_root = if let Some(root_id) = thread_root_id {
+                    let in_mem_root = in_mem.is_some_and(|msgs| {
+                        msgs.iter()
+                            .any(|m| m.id == root_id && m.thread_root_id.is_none())
+                    });
+                    !in_mem_root
+                        && may_need_disk_for_message_id(
+                            &state,
+                            channel_id,
+                            ch.last_message_id,
+                            root_id,
+                        )
                 } else {
-                    let at_capacity =
-                        in_mem.is_some_and(|d| d.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL);
-                    let oldest_mem_id = in_mem.and_then(|d| d.front()).map(|m| m.id);
-                    in_mem.is_none()
-                        || (at_capacity
-                            && oldest_mem_id
-                                .is_some_and(|oldest_id| prev_cursor.saturating_add(1) < oldest_id))
-                }
+                    false
+                };
+                let need_unseen = if thread_root_id.is_none() {
+                    let prev_cursor = state
+                        .cursors
+                        .get(sender_id)
+                        .and_then(|m| m.get(channel_id))
+                        .copied()
+                        .unwrap_or(0);
+                    if ch.last_message_id <= prev_cursor {
+                        false
+                    } else {
+                        let at_capacity =
+                            in_mem.is_some_and(|d| d.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL);
+                        let oldest_mem_id = in_mem.and_then(|d| d.front()).map(|m| m.id);
+                        in_mem.is_none()
+                            || (at_capacity
+                                && oldest_mem_id.is_some_and(|oldest_id| {
+                                    prev_cursor.saturating_add(1) < oldest_id
+                                }))
+                    }
+                } else {
+                    false
+                };
+                need_root || need_unseen
             } else {
                 false
             };
-            need_root || need_unseen
-        } else {
-            false
-        };
-        if !need_disk {
-            return Ok((state, None));
+            if !need_disk {
+                return Ok((state, None));
+            }
+            drop(state);
+            let disk_msgs = load_single_channel_log(&self.chat_dir, channel_id)?;
+            state = self.lock_state()?;
+            let seq_after = state.channel_log_seq.get(channel_id).copied().unwrap_or(0);
+            if seq_after == seq_before {
+                return Ok((state, disk_msgs));
+            }
         }
-        drop(state);
-        let disk_msgs = load_single_channel_log(&self.chat_dir, channel_id)?;
-        let state = self.lock_state()?;
-        Ok((state, disk_msgs))
     }
 
     fn send_message_staged(
@@ -1408,8 +1420,11 @@ impl ChatHub {
             let target_cursor = if request.thread_root_id.is_none() {
                 max_seen
             } else {
-                let has_unread_stream = source_msgs.iter().copied().any(|m| {
-                    (m.thread_root_id.is_none() || m.also_broadcast_to_channel)
+                let has_unread_other = source_msgs.iter().copied().any(|m| {
+                    let in_requested_thread = request.thread_root_id.is_some_and(|root_id| {
+                        m.id == root_id || m.thread_root_id == Some(root_id)
+                    });
+                    !in_requested_thread
                         && m.id > new_cursor
                         && m.id <= max_seen
                         && m.author_id != viewer_id
@@ -1420,7 +1435,7 @@ impl ChatHub {
                         in_mem.is_some_and(|d| d.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL)
                             && new_cursor.saturating_add(1) < oldest_id
                     });
-                if has_unread_stream || history_incomplete {
+                if has_unread_other || history_incomplete {
                     new_cursor
                 } else {
                     max_seen
@@ -3059,7 +3074,37 @@ fn channel_log_path(chat_dir: &Path, channel_id: &ChannelId) -> PathBuf {
             acc
         },
     );
-    chat_dir.join("channels").join(format!("{encoded}.jsonl"))
+    let is_win_reserved = matches!(
+        encoded.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    let stem = if is_win_reserved {
+        format!(".{:02x}{}", encoded.as_bytes()[0], &encoded[1..])
+    } else {
+        encoded
+    };
+    chat_dir.join("channels").join(format!("{stem}.jsonl"))
 }
 
 enum MetadataLoad {
@@ -3222,7 +3267,9 @@ fn load_channel_logs(chat_dir: &Path, state: &mut ChatState) -> Result<()> {
                     ch.last_message_id = ch.last_message_id.max(last_id);
                     ch.last_activity_ms = ch.last_activity_ms.max(last_ts);
                 }
-                state.messages.insert(ch_id, deque);
+                if !deque.is_empty() {
+                    state.messages.insert(ch_id, deque);
+                }
             }
             Ok(None) => {}
             Err(err) => {
@@ -3432,7 +3479,9 @@ fn merge_channel_history(
     disk_msgs: Option<&[ChatMessage]>,
     in_mem: Option<&VecDeque<ChatMessage>>,
 ) -> Vec<ChatMessage> {
-    if let Some(mem) = in_mem {
+    if let Some(mem) = in_mem
+        && !mem.is_empty()
+    {
         let first_mem_id = mem.front().map_or(u64::MAX, |m| m.id);
         let last_mem_id = mem.back().map_or(0, |m| m.id);
         let mut merged: Vec<ChatMessage> = disk_msgs
@@ -7084,5 +7133,172 @@ mod tests {
             .find(|m| m.id == evicted_root.id)
             .unwrap();
         assert_eq!(persisted.signals.len(), 1);
+    }
+
+    #[test]
+    fn merge_channel_history_handles_empty_in_mem_without_duplicating_disk() {
+        let temp = TestTempDir::new();
+        let ch_id = ChannelId::default();
+        let path = channel_log_path(temp.path(), &ch_id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+        let hub = ChatHub::open(temp.path());
+        assert!(!hub.lock_state().unwrap().messages.contains_key(&ch_id));
+
+        let disk = vec![ChatMessage {
+            id: 1,
+            channel_id: ch_id,
+            thread_root_id: None,
+            also_broadcast_to_channel: false,
+            author_id: "session:s1".into(),
+            author_handle: "s1".into(),
+            author_kind: ChatAuthorKind::Agent,
+            author_session_id: Some(SessionId::new("s1").unwrap()),
+            body: "only once".into(),
+            mentions: Vec::new(),
+            signals: Vec::new(),
+            reply_count: 0,
+            latest_reply_at_ms: None,
+            created_at_ms: 1,
+        }];
+        let empty = VecDeque::new();
+        let merged = merge_channel_history(Some(&disk), Some(&empty));
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, 1);
+    }
+
+    #[test]
+    fn thread_read_mark_read_preserves_unread_mentions_in_other_threads() {
+        let temp = TestTempDir::new();
+        let hub = ChatHub::open(temp.path());
+        let (sid1, info1) = test_session("s-alpha", Some("alpha"));
+        let (sid2, info2) = test_session("s-beta", Some("beta"));
+        let sessions =
+            HashMap::from([(sid1.clone(), info1.clone()), (sid2.clone(), info2.clone())]);
+
+        let (root_a, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1.clone()),
+                    body: "thread A root".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+        let (root_b, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1.clone()),
+                    body: "thread B root".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+        hub.mark_read(
+            ChatMarkReadRequest {
+                channel_id: ChannelId::default(),
+                viewer: ChatActorSpec::for_session(sid2.clone()),
+                last_read_id: Some(root_b.id),
+            },
+            Some(&info2),
+        )
+        .unwrap();
+
+        let (mention_b, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: Some(root_b.id),
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1.clone()),
+                    body: "@beta check thread B".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+        hub.send_message(
+            ChatSendMessageRequest {
+                channel_id: ChannelId::default(),
+                thread_root_id: Some(root_a.id),
+                also_broadcast_to_channel: false,
+                sender: ChatActorSpec::for_session(sid1),
+                body: "later reply in thread A".into(),
+                mentions: Vec::new(),
+                wake: Some(false),
+            },
+            Some(&info1),
+            &sessions,
+        )
+        .unwrap();
+
+        // Reading Thread A must not skip unread mention in Thread B.
+        let (read_a, _) = hub
+            .read_messages(
+                ChatReadMessagesRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: Some(root_a.id),
+                    viewer: ChatActorSpec::for_session(sid2.clone()),
+                    after_id: None,
+                    before_id: None,
+                    unread_only: false,
+                    limit: None,
+                    mark_read: true,
+                },
+                Some(&info2),
+            )
+            .unwrap();
+        assert_eq!(read_a.last_read_id, root_b.id);
+        assert_eq!(read_a.channel.unread_mention_count, 1);
+
+        // Reading Thread B still leaves reply in Thread A (no unread other replies after it
+        // once Thread B is caught up) - reading Thread A afterward clears cursor to the end.
+        let (read_b, _) = hub
+            .read_messages(
+                ChatReadMessagesRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: Some(root_b.id),
+                    viewer: ChatActorSpec::for_session(sid2),
+                    after_id: None,
+                    before_id: None,
+                    unread_only: false,
+                    limit: None,
+                    mark_read: true,
+                },
+                Some(&info2),
+            )
+            .unwrap();
+        assert_eq!(read_b.last_read_id, mention_b.id);
+        assert_eq!(read_b.channel.unread_mention_count, 0);
+    }
+
+    #[test]
+    fn channel_log_path_escapes_windows_reserved_device_stems() {
+        let dir = Path::new("/tmp/chat-test");
+        for reserved in ["con", "nul", "prn", "aux", "com1", "lpt9"] {
+            let ch = ChannelId::new(reserved).unwrap();
+            let path = channel_log_path(dir, &ch);
+            let stem = path.file_stem().unwrap().to_string_lossy();
+            assert_ne!(
+                stem.to_ascii_uppercase(),
+                reserved.to_ascii_uppercase(),
+                "stem {stem} would collide with Windows DOS device"
+            );
+            assert!(stem.starts_with('.'));
+        }
     }
 }
