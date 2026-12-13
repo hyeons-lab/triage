@@ -122,7 +122,7 @@ class ChatSignalVm {
       parsedKind = rawKind?.toString() ?? 'ack';
     }
     return ChatSignalVm(
-      kind: parsedKind,
+      kind: parsedKind.toLowerCase(),
       actorId: json['actor_id']?.toString() ?? '',
       actorHandle: json['actor_handle']?.toString() ?? '',
       note: json['note']?.toString(),

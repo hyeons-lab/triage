@@ -1279,63 +1279,78 @@ impl ChatHub {
             .clamp(1, CHAT_MAX_READ_LIMIT);
         let mut state = self.lock_state()?;
         let viewer_id = request.viewer.canonical_actor_id();
-        let initial_cursor = state
-            .cursors
-            .get(&viewer_id)
-            .and_then(|m| m.get(&request.channel_id))
-            .copied()
-            .unwrap_or(0);
-        let initial_after = if request.unread_only {
-            Some(
-                request
-                    .after_id
-                    .map_or(initial_cursor, |a| a.max(initial_cursor)),
-            )
-        } else {
-            request.after_id
-        };
-        let may_need_disk = {
+        let disk_msgs = loop {
+            let initial_cursor = state
+                .cursors
+                .get(&viewer_id)
+                .and_then(|m| m.get(&request.channel_id))
+                .copied()
+                .unwrap_or(0);
+            let initial_after = if request.unread_only {
+                Some(
+                    request
+                        .after_id
+                        .map_or(initial_cursor, |a| a.max(initial_cursor)),
+                )
+            } else {
+                request.after_id
+            };
+            let seq_before = state
+                .channel_log_seq
+                .get(&request.channel_id)
+                .copied()
+                .unwrap_or(0);
             let ch = state
                 .channels
                 .get(&request.channel_id)
                 .with_context(|| format!("channel '{}' not found", request.channel_id))?;
             ensure_channel_access(ch, &viewer_id)?;
             let in_mem = state.messages.get(&request.channel_id);
-            let at_capacity = in_mem.is_some_and(|d| d.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL);
-            let oldest_mem_id = in_mem.and_then(|d| d.front()).map(|m| m.id);
-            let mem_match_count = in_mem.map_or(0, |msgs| {
-                msgs.iter()
-                    .filter(|m| {
-                        let scope_ok = if let Some(root_id) = request.thread_root_id {
-                            m.id == root_id || m.thread_root_id == Some(root_id)
-                        } else {
-                            m.thread_root_id.is_none() || m.also_broadcast_to_channel
-                        };
-                        scope_ok
-                            && initial_after.is_none_or(|a| m.id > a)
-                            && request.before_id.is_none_or(|b| m.id < b)
-                            && (!request.unread_only || m.author_id != viewer_id)
-                    })
-                    .count()
-            });
-            at_capacity
-                && oldest_mem_id.is_some_and(|oldest_id| {
-                    request.thread_root_id.is_some()
-                        || initial_after.is_some_and(|a| a < oldest_id)
-                        || request.before_id.is_some_and(|b| b <= oldest_id)
-                        || mem_match_count <= limit
-                        || (request.mark_read
-                            && request.before_id.is_none()
-                            && initial_cursor.saturating_add(1) < oldest_id)
-                })
-        };
-        let disk_msgs = if may_need_disk {
+            let may_need_disk = match in_mem {
+                None => state.metadata_load_error.is_some() || ch.last_message_id > 0,
+                Some(msgs) => {
+                    let at_capacity = msgs.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL;
+                    let oldest_mem_id = msgs.front().map(|m| m.id);
+                    let mem_match_count = msgs
+                        .iter()
+                        .filter(|m| {
+                            let scope_ok = if let Some(root_id) = request.thread_root_id {
+                                m.id == root_id || m.thread_root_id == Some(root_id)
+                            } else {
+                                m.thread_root_id.is_none() || m.also_broadcast_to_channel
+                            };
+                            scope_ok
+                                && initial_after.is_none_or(|a| m.id > a)
+                                && request.before_id.is_none_or(|b| m.id < b)
+                                && (!request.unread_only || m.author_id != viewer_id)
+                        })
+                        .count();
+                    at_capacity
+                        && oldest_mem_id.is_some_and(|oldest_id| {
+                            request.thread_root_id.is_some()
+                                || initial_after.is_some_and(|a| a < oldest_id)
+                                || request.before_id.is_some_and(|b| b <= oldest_id)
+                                || mem_match_count <= limit
+                                || (request.mark_read
+                                    && request.before_id.is_none()
+                                    && initial_cursor.saturating_add(1) < oldest_id)
+                        })
+                }
+            };
+            if !may_need_disk {
+                break None;
+            }
             drop(state);
             let loaded = load_single_channel_log(&self.chat_dir, &request.channel_id)?;
             state = self.lock_state()?;
-            loaded
-        } else {
-            None
+            let seq_after = state
+                .channel_log_seq
+                .get(&request.channel_id)
+                .copied()
+                .unwrap_or(0);
+            if seq_after == seq_before {
+                break loaded;
+            }
         };
 
         let mut staged = state.stage_catalog();
@@ -1642,7 +1657,8 @@ impl ChatHub {
         std::sync::MutexGuard<'a, ChatState>,
         Option<Vec<ChatMessage>>,
     )> {
-        let mut preloaded_disk: HashMap<ChannelId, Option<Vec<ChatMessage>>> = HashMap::new();
+        let mut preloaded_disk: HashMap<ChannelId, (u64, Option<Vec<ChatMessage>>)> =
+            HashMap::new();
         loop {
             if stop_on_removal_or_freeze
                 && (state.removed_actors.contains(actor_id) || state.handover_frozen)
@@ -1658,11 +1674,23 @@ impl ChatHub {
             ) {
                 WaitCollection::Matches(matching) => return Ok((state, Some(matching))),
                 WaitCollection::NeedDisk(ch_ids) => {
+                    let seqs: HashMap<ChannelId, u64> = ch_ids
+                        .iter()
+                        .map(|ch_id| {
+                            (
+                                ch_id.clone(),
+                                state.channel_log_seq.get(ch_id).copied().unwrap_or(0),
+                            )
+                        })
+                        .collect();
                     // Load evicted JSONL history outside the ChatState mutex.
                     drop(state);
                     for ch_id in ch_ids {
                         let loaded = load_single_channel_log(&self.chat_dir, &ch_id)?;
-                        preloaded_disk.insert(ch_id, loaded);
+                        preloaded_disk.insert(
+                            ch_id.clone(),
+                            (seqs.get(&ch_id).copied().unwrap_or(0), loaded),
+                        );
                     }
                     state = self.lock_state()?;
                 }
@@ -1971,18 +1999,30 @@ impl ChatHub {
                 Some(in_mem) => in_mem,
                 None => {
                     // Search full channel log on disk outside the state Mutex so long reads do
-                    // not stall chat operations.
-                    match load_single_channel_log(&self.chat_dir, &ch_id)? {
-                        Some(disk) => {
+                    // not stall chat operations, retrying if the log mutates mid-read.
+                    loop {
+                        let seq_before = {
                             let state = self.lock_state()?;
-                            merge_channel_history(Some(&disk), state.messages.get(&ch_id))
+                            if !state.channels.contains_key(&ch_id) {
+                                break Vec::new();
+                            }
+                            state.channel_log_seq.get(&ch_id).copied().unwrap_or(0)
+                        };
+                        let disk = load_single_channel_log(&self.chat_dir, &ch_id)?;
+                        let state = self.lock_state()?;
+                        let seq_after = state.channel_log_seq.get(&ch_id).copied().unwrap_or(0);
+                        if seq_after == seq_before {
+                            break match disk {
+                                Some(ref d) => {
+                                    merge_channel_history(Some(d), state.messages.get(&ch_id))
+                                }
+                                None => state
+                                    .messages
+                                    .get(&ch_id)
+                                    .map(|q| q.iter().cloned().collect())
+                                    .unwrap_or_default(),
+                            };
                         }
-                        None => self
-                            .lock_state()?
-                            .messages
-                            .get(&ch_id)
-                            .map(|q| q.iter().cloned().collect())
-                            .unwrap_or_default(),
                     }
                 }
             };
@@ -2757,12 +2797,28 @@ enum WaitCollection {
     NeedDisk(Vec<ChannelId>),
 }
 
+fn channel_wait_may_need_disk(
+    state: &ChatState,
+    ch: &PersistedChannel,
+    checked_floor: u64,
+) -> bool {
+    match state.messages.get(&ch.id) {
+        None => state.metadata_load_error.is_some() || ch.last_message_id > checked_floor,
+        Some(in_mem) => {
+            in_mem.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL
+                && in_mem
+                    .front()
+                    .is_some_and(|oldest| checked_floor.saturating_add(1) < oldest.id)
+        }
+    }
+}
+
 fn collect_wait_matches(
     state: &ChatState,
     actor_id: &str,
     request: &ChatWaitRequest,
     disk_checked_tail: &mut HashMap<ChannelId, u64>,
-    preloaded_disk: &HashMap<ChannelId, Option<Vec<ChatMessage>>>,
+    preloaded_disk: &HashMap<ChannelId, (u64, Option<Vec<ChatMessage>>)>,
 ) -> WaitCollection {
     let subscribed_channels: Vec<ChannelId> = match &request.channel_id {
         Some(ch_id) => vec![ch_id.clone()],
@@ -2790,19 +2846,17 @@ fn collect_wait_matches(
                 .copied()
                 .unwrap_or(0)
         });
-        let Some(in_mem) = state.messages.get(ch_id) else {
-            continue;
-        };
         let checked_floor = disk_checked_tail
             .get(ch_id)
             .copied()
             .unwrap_or(0)
             .max(baseline);
-        let may_need_disk = in_mem.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL
-            && in_mem
-                .front()
-                .is_some_and(|oldest| checked_floor.saturating_add(1) < oldest.id);
-        if may_need_disk && !preloaded_disk.contains_key(ch_id) {
+        let may_need_disk = channel_wait_may_need_disk(state, ch, checked_floor);
+        let seq_now = state.channel_log_seq.get(ch_id).copied().unwrap_or(0);
+        let cache_valid = preloaded_disk
+            .get(ch_id)
+            .is_some_and(|(cached_seq, _)| *cached_seq == seq_now);
+        if may_need_disk && !cache_valid {
             need_disk.push(ch_id.clone());
         }
     }
@@ -2811,6 +2865,7 @@ fn collect_wait_matches(
     }
 
     let mut matches = Vec::new();
+    let empty_deque = VecDeque::new();
     for ch_id in subscribed_channels {
         let Some(ch) = state.channels.get(&ch_id) else {
             continue;
@@ -2826,25 +2881,23 @@ fn collect_wait_matches(
                 .copied()
                 .unwrap_or(0)
         });
-        let Some(in_mem) = state.messages.get(&ch_id) else {
-            continue;
-        };
         let checked_floor = disk_checked_tail
             .get(&ch_id)
             .copied()
             .unwrap_or(0)
             .max(baseline);
-        let may_need_disk = in_mem.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL
-            && in_mem
-                .front()
-                .is_some_and(|oldest| checked_floor.saturating_add(1) < oldest.id);
+        let may_need_disk = channel_wait_may_need_disk(state, ch, checked_floor);
+        let in_mem = state.messages.get(&ch_id);
+        let mem_ref = in_mem.unwrap_or(&empty_deque);
         let disk_msgs = if may_need_disk {
-            preloaded_disk.get(&ch_id).and_then(|opt| opt.as_deref())
+            preloaded_disk
+                .get(&ch_id)
+                .and_then(|(_, opt)| opt.as_deref())
         } else {
             None
         };
         if let Some(disk) = disk_msgs {
-            let merged = merge_channel_history(Some(disk), Some(in_mem));
+            let merged = merge_channel_history(Some(disk), in_mem);
             append_channel_wait_matches(
                 ch,
                 actor_id,
@@ -2859,15 +2912,19 @@ fn collect_wait_matches(
                 actor_id,
                 request,
                 baseline,
-                in_mem.iter(),
+                mem_ref.iter(),
                 &mut matches,
             );
         }
-        if let Some(newest) = in_mem.back() {
+        if let Some(newest_id) = mem_ref
+            .back()
+            .map(|m| m.id)
+            .or_else(|| disk_msgs.and_then(|d| d.last()).map(|m| m.id))
+        {
             disk_checked_tail
                 .entry(ch_id)
-                .and_modify(|seen| *seen = (*seen).max(newest.id))
-                .or_insert(newest.id);
+                .and_modify(|seen| *seen = (*seen).max(newest_id))
+                .or_insert(newest_id);
         }
     }
     matches.sort_by_key(|m| m.id);
@@ -3101,6 +3158,14 @@ fn channel_log_path(chat_dir: &Path, channel_id: &ChannelId) -> PathBuf {
     );
     let stem = if is_win_reserved {
         format!(".{:02x}{}", encoded.as_bytes()[0], &encoded[1..])
+    } else if encoded.len() > 200 {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(&Sha256::digest(channel_id.as_str().as_bytes())[..8]);
+        let mut prefix_len = 160.min(encoded.len());
+        while !encoded.is_char_boundary(prefix_len) {
+            prefix_len -= 1;
+        }
+        format!("{}-{digest}", &encoded[..prefix_len])
     } else {
         encoded
     };
@@ -7041,7 +7106,12 @@ mod tests {
             mark_read: false,
             timeout_ms: 0,
         };
-        let preloaded = HashMap::from([(ChannelId::default(), Some(disk))]);
+        let current_seq = state
+            .channel_log_seq
+            .get(&ChannelId::default())
+            .copied()
+            .unwrap_or(0);
+        let preloaded = HashMap::from([(ChannelId::default(), (current_seq, Some(disk)))]);
         let mut disk_checked = HashMap::new();
         let collected =
             collect_wait_matches(&state, &actor_id, &request, &mut disk_checked, &preloaded);
@@ -7299,6 +7369,139 @@ mod tests {
                 "stem {stem} would collide with Windows DOS device"
             );
             assert!(stem.starts_with('.'));
+        }
+    }
+
+    #[test]
+    fn channel_log_path_caps_long_punctuated_channel_filenames() {
+        let dir = Path::new("/tmp/chat-test");
+        let ch_id = ChannelId::new("a:".repeat(96)).unwrap();
+        assert_eq!(ch_id.as_str().len(), 192);
+        let path = channel_log_path(dir, &ch_id);
+        let filename = path.file_name().unwrap().to_string_lossy();
+        assert!(
+            filename.len() <= 200,
+            "filename '{filename}' ({} bytes) exceeds 200 bytes",
+            filename.len()
+        );
+        assert_eq!(path, channel_log_path(dir, &ch_id));
+    }
+
+    #[test]
+    fn read_messages_recovers_from_disk_when_in_mem_is_absent() {
+        let temp = TestTempDir::new();
+        let sessions = HashMap::new();
+        let hub = ChatHub::open(temp.path());
+
+        let (sent, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_human(None),
+                    body: "persisted on disk".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                None,
+                &sessions,
+            )
+            .unwrap();
+        assert_eq!(sent.id, 1);
+
+        // Simulate missing in-memory cache (e.g., partial startup failure) while channel
+        // metadata records `last_message_id > 0`.
+        hub.state
+            .lock()
+            .unwrap()
+            .messages
+            .remove(&ChannelId::default());
+
+        let (read, _) = hub
+            .read_messages(
+                ChatReadMessagesRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    viewer: ChatActorSpec::for_human(None),
+                    after_id: None,
+                    before_id: None,
+                    unread_only: false,
+                    limit: None,
+                    mark_read: false,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(read.messages.len(), 1);
+        assert_eq!(read.messages[0].id, 1);
+        assert_eq!(read.messages[0].body, "persisted on disk");
+    }
+
+    #[test]
+    fn collect_wait_matches_invalidates_stale_preloaded_disk_on_seq_change() {
+        let temp = TestTempDir::new();
+        let hub = ChatHub::open(temp.path());
+        let (sid, info) = test_session("s-worker", Some("worker"));
+        let sessions = HashMap::from([(sid.clone(), info.clone())]);
+
+        for idx in 1..=(MAX_IN_MEMORY_MESSAGES_PER_CHANNEL + 5) {
+            hub.send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_human(None),
+                    body: format!("msg {idx}"),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                None,
+                &sessions,
+            )
+            .unwrap();
+        }
+        hub.register_profile(
+            ChatRegisterProfileRequest {
+                actor: ChatActorSpec::for_session(sid.clone()),
+                handle: None,
+                role: None,
+            },
+            Some(&info),
+        )
+        .unwrap();
+
+        let state = hub.lock_state().unwrap();
+        let current_seq = state
+            .channel_log_seq
+            .get(&ChannelId::default())
+            .copied()
+            .unwrap_or(0);
+        assert!(current_seq > 0);
+        let mut checked_tail = HashMap::new();
+        let mut stale_preloaded = HashMap::new();
+        stale_preloaded.insert(ChannelId::default(), (current_seq - 1, None));
+        let req = ChatWaitRequest {
+            channel_id: Some(ChannelId::default()),
+            thread_root_id: None,
+            actor: ChatActorSpec::for_session(sid),
+            after_id: Some(0),
+            mentions_only: false,
+            timeout_ms: 10,
+            mark_read: false,
+        };
+
+        match collect_wait_matches(
+            &state,
+            req.actor.canonical_actor_id().as_str(),
+            &req,
+            &mut checked_tail,
+            &stale_preloaded,
+        ) {
+            WaitCollection::NeedDisk(chs) => assert_eq!(chs, vec![ChannelId::default()]),
+            WaitCollection::Matches(_) => {
+                panic!("stale preloaded_disk entry should force disk reload");
+            }
         }
     }
 }

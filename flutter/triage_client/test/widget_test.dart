@@ -452,6 +452,14 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
       parkChatReadCompleter = null;
       return parked.future;
     }
+    final override = chatReadOverride;
+    if (override != null) {
+      return override(
+        channelId: channelId,
+        threadRootId: threadRootId,
+        markRead: markRead,
+      );
+    }
     final all = chatMessagesByChannel[channelId] ?? const [];
     final filtered = threadRootId == null
         ? all
@@ -508,8 +516,7 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
       exclusiveClaim: exclusiveClaim,
     ));
     final channelList = chatMessagesByChannel[channelId];
-    final msgIdx =
-        channelList?.indexWhere((m) => m['id'] == messageId) ?? -1;
+    final msgIdx = channelList?.indexWhere((m) => m['id'] == messageId) ?? -1;
     final msg = msgIdx != -1
         ? Map<String, dynamic>.from(channelList![msgIdx])
         : <String, dynamic>{
@@ -561,7 +568,14 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
   }
 
   Map<String, dynamic> Function(String channelId, int? lastReadId)?
-      chatMarkReadOverride;
+  chatMarkReadOverride;
+
+  Future<Map<String, dynamic>> Function({
+    required String channelId,
+    int? threadRootId,
+    bool markRead,
+  })?
+  chatReadOverride;
 
   @override
   Future<Map<String, dynamic>> chatMarkRead({
@@ -9632,6 +9646,164 @@ void main() {
           find.descendant(
             of: find.byType(ChatWorkspace),
             matching: find.text('1'),
+          ),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      '_mergeNewerPushedMessages excludes out-of-window updated historical messages',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.text('Initial chat post'), findsOneWidget);
+
+        // Open a thread while parking the main-stream snapshot reload so `_chatMessages`
+        // still holds historical message id=1 when `chat_message_updated` arrives for id=1.
+        final parkedMainRead = Completer<Map<String, dynamic>>();
+        client.chatReadOverride =
+            ({
+              required String channelId,
+              int? threadRootId,
+              bool markRead = false,
+            }) async {
+              if (threadRootId == null) {
+                return parkedMainRead.future;
+              }
+              return {
+                'channel': client.chatChannels[0],
+                'messages': const <Map<String, dynamic>>[],
+                'last_read_id': 0,
+                'has_more': false,
+              };
+            };
+        await tester.tap(find.widgetWithText(TextButton, 'Reply').first);
+        await tester.pump();
+
+        client.emitChatMessageUpdated({
+          'id': 1,
+          'channel_id': 'general',
+          'author_id': 'session:flutter-spike',
+          'author_handle': 'backend',
+          'author_kind': 'agent',
+          'author_session_id': 'flutter-spike',
+          'body': 'Old historical message 1 updated',
+          'signals': <Map<String, dynamic>>[],
+          'mentions': <Map<String, dynamic>>[],
+          'reply_count': 1,
+          'created_at_ms': 1000,
+        });
+        await tester.pump();
+
+        parkedMainRead.complete({
+          'channel': client.chatChannels[0],
+          'messages': [
+            {
+              'id': 101,
+              'channel_id': 'general',
+              'author_id': 'human',
+              'author_handle': 'human',
+              'author_kind': 'human',
+              'body': 'Recent snapshot window start',
+              'signals': <Map<String, dynamic>>[],
+              'mentions': <Map<String, dynamic>>[],
+              'reply_count': 0,
+              'created_at_ms': 2000,
+            },
+          ],
+          'last_read_id': 101,
+          'has_more': false,
+        });
+        await tester.pumpAndSettle();
+
+        expect(find.text('Recent snapshot window start'), findsOneWidget);
+        expect(find.text('Old historical message 1 updated'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'opening a thread uses daemon thread last_read_id and does not bypass sibling unread guard via chatMarkRead',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+
+        final markReadCallsBefore = client.chatMarkReadCalls.length;
+        // Daemon stops thread cursor at id=5 because sibling thread B has an unread reply at id=9,
+        // even though opened thread A returns reply id=12.
+        client.chatReadOverride =
+            ({
+              required String channelId,
+              int? threadRootId,
+              bool markRead = false,
+            }) async {
+              if (threadRootId != null) {
+                return {
+                  'channel': {
+                    ...client.chatChannels[0],
+                    'last_message_id': 12,
+                    'unread_count': 0,
+                    'unread_mention_count': 1,
+                  },
+                  'messages': [
+                    {
+                      'id': 12,
+                      'channel_id': 'general',
+                      'thread_root_id': 1,
+                      'also_broadcast_to_channel': false,
+                      'author_id': 'session:flutter-spike',
+                      'author_handle': 'backend',
+                      'author_kind': 'agent',
+                      'author_session_id': 'flutter-spike',
+                      'body': 'Thread A reply 12',
+                      'signals': <Map<String, dynamic>>[],
+                      'mentions': <Map<String, dynamic>>[],
+                      'reply_count': 0,
+                      'created_at_ms': 2000,
+                    },
+                  ],
+                  'last_read_id': 5,
+                  'has_more': false,
+                };
+              }
+              return {
+                'channel': client.chatChannels[0],
+                'messages': client.chatMessagesByChannel['general']!,
+                'last_read_id': 5,
+                'has_more': false,
+              };
+            };
+
+        await tester.tap(find.widgetWithText(TextButton, 'Reply').first);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Thread A reply 12'), findsOneWidget);
+        expect(client.chatMarkReadCalls.length, markReadCallsBefore);
+        expect(client.chatMarkReadLastIds, isNot(contains(12)));
+        expect(
+          find.descendant(
+            of: find.byType(ChatWorkspace),
+            matching: find.text('@1'),
           ),
           findsOneWidget,
         );

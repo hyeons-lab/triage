@@ -3959,10 +3959,13 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     int pushSeqAtStart,
   ) {
     final maxId = snapshot.fold<int>(0, (prev, m) => m.id > prev ? m.id : prev);
+    final minId = snapshot.isEmpty
+        ? 0
+        : snapshot.map((m) => m.id).reduce((a, b) => a < b ? a : b);
     final newerById = <int, ChatMessageVm>{};
     for (final m in liveList) {
       final msgSeq = _chatMessagePushSeq[m.id] ?? 0;
-      if (m.id > maxId || msgSeq > pushSeqAtStart) {
+      if (m.id > maxId || (m.id >= minId && msgSeq > pushSeqAtStart)) {
         newerById[m.id] = m;
       }
     }
@@ -3970,7 +3973,14 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     final merged = <ChatMessageVm>[
       for (final m in snapshot) newerById.remove(m.id) ?? m,
     ];
-    merged.addAll(newerById.values);
+    if (newerById.isNotEmpty) {
+      final trailing = newerById.values.toList()
+        ..sort((a, b) => a.id.compareTo(b.id));
+      merged.addAll(trailing);
+      if (snapshot.isNotEmpty && trailing.first.id < maxId) {
+        merged.sort((a, b) => a.id.compareTo(b.id));
+      }
+    }
     return merged;
   }
 
@@ -4031,7 +4041,18 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           );
         }
       }
-      final channelMap = resp['channel'] as Map<String, dynamic>?;
+      var channelMap = resp['channel'] as Map<String, dynamic>?;
+      final threadResp = applyThread ? responses[1] : null;
+      final rawLastRead = (resp['last_read_id'] as num?)?.toInt() ?? 0;
+      final threadLastRead = threadResp == null
+          ? 0
+          : (threadResp['last_read_id'] as num?)?.toInt() ?? 0;
+      final threadChannelMap = threadResp?['channel'] as Map<String, dynamic>?;
+      if (threadChannelMap != null &&
+          threadChannelMap.isNotEmpty &&
+          threadLastRead >= rawLastRead) {
+        channelMap = threadChannelMap;
+      }
       setState(() {
         if (_chatError?.startsWith('Failed to load channel:') == true) {
           _chatError = null;
@@ -4045,32 +4066,11 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           final updated = ChatChannelVm.fromJson(channelMap);
           if (updated.id.isNotEmpty) {
             if (markRead) {
-              final rawLastRead = (resp['last_read_id'] as num?)?.toInt() ?? 0;
-              final maxThreadSeen = applyThread && threadMsgs.isNotEmpty
-                  ? threadMsgs.map((m) => m.id).reduce((a, b) => a > b ? a : b)
-                  : 0;
-              if (maxThreadSeen > rawLastRead && _isClientConnected) {
-                unawaited(
-                  _client
-                      .chatMarkRead(
-                        channelId: updated.id,
-                        lastReadId: maxThreadSeen,
-                      )
-                      .catchError((Object error, StackTrace stack) {
-                        if (error is TriageAuthException &&
-                            !_disposed &&
-                            mounted) {
-                          _routeStaleAuthFailure(generation);
-                        } else {
-                          debugPrint('chatMarkRead failed: $error\n$stack');
-                        }
-                        return const <String, dynamic>{};
-                      }),
-                );
-              }
-              final readUpTo = rawLastRead > maxThreadSeen
+              // Respect the daemon's `has_unread_other` cursor guard from the thread
+              // `chatReadMessages(markRead: true)` response instead of forcing `chatMarkRead`.
+              final readUpTo = rawLastRead > threadLastRead
                   ? rawLastRead
-                  : maxThreadSeen;
+                  : threadLastRead;
               final prev = _chatMarkedReadIds[updated.id] ?? 0;
               if (readUpTo > prev) {
                 _chatMarkedReadIds[updated.id] = readUpTo;
@@ -4282,57 +4282,79 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       final generation = _connectGeneration;
       final channelId = msg.channelId;
       final messageId = msg.id;
+      final isThreadOnlyPush =
+          msg.threadRootId != null && !msg.alsoBroadcastToChannel;
+      final Future<({Map<String, dynamic>? rawChannel, int? daemonCursor})>
+      ackFuture = isThreadOnlyPush
+          ? _client
+                .chatReadMessages(
+                  channelId: channelId,
+                  threadRootId: msg.threadRootId,
+                  afterId: messageId > 0 ? messageId - 1 : 0,
+                  limit: 1,
+                  markRead: true,
+                )
+                .then(
+                  (resp) => (
+                    rawChannel: resp['channel'] as Map<String, dynamic>?,
+                    daemonCursor: (resp['last_read_id'] as num?)?.toInt(),
+                  ),
+                )
+          : _client
+                .chatMarkRead(channelId: channelId, lastReadId: messageId)
+                .then((raw) => (rawChannel: raw, daemonCursor: null));
       unawaited(
-        _client
-            .chatMarkRead(channelId: channelId, lastReadId: messageId)
-            .then<void>(
-              (rawChannel) {
-                if (_disposed ||
-                    !mounted ||
-                    generation != _connectGeneration ||
-                    !_chatOpen ||
-                    _chatSelectedChannelId != channelId) {
+        ackFuture.then<void>(
+          (ack) {
+            if (_disposed ||
+                !mounted ||
+                generation != _connectGeneration ||
+                !_chatOpen ||
+                _chatSelectedChannelId != channelId) {
+              return;
+            }
+            final rawChannel = ack.rawChannel;
+            if (rawChannel == null || rawChannel.isEmpty) return;
+            final ch = ChatChannelVm.fromJson(rawChannel);
+            if (ch.id.isEmpty) return;
+            final ackedId =
+                ack.daemonCursor ??
+                ((ch.unreadCount == 0 && ch.lastMessageId > messageId)
+                    ? ch.lastMessageId
+                    : messageId);
+            final prevMarked = _chatMarkedReadIds[ch.id] ?? 0;
+            if (ackedId > prevMarked) {
+              _chatMarkedReadIds[ch.id] = ackedId;
+            }
+            setState(() {
+              final idx = _chatChannels.indexWhere((c) => c.id == ch.id);
+              if (idx != -1) {
+                final existing = _chatChannels[idx];
+                if (existing.lastMessageId > messageId) {
                   return;
                 }
-                final ch = ChatChannelVm.fromJson(rawChannel);
-                if (ch.id.isEmpty) return;
-                final ackedId =
-                    (ch.unreadCount == 0 && ch.lastMessageId > messageId)
-                    ? ch.lastMessageId
-                    : messageId;
-                final prevMarked = _chatMarkedReadIds[ch.id] ?? 0;
-                if (ackedId > prevMarked) {
-                  _chatMarkedReadIds[ch.id] = ackedId;
+                if (existing.lastMessageId > ch.lastMessageId) {
+                  _upsertChatChannel(
+                    _channelWithUnread(
+                      existing,
+                      unreadCount: ch.unreadCount,
+                      unreadMentionCount: ch.unreadMentionCount,
+                    ),
+                  );
+                  return;
                 }
-                setState(() {
-                  final idx = _chatChannels.indexWhere((c) => c.id == ch.id);
-                  if (idx != -1) {
-                    final existing = _chatChannels[idx];
-                    if (existing.lastMessageId > messageId) {
-                      return;
-                    }
-                    if (existing.lastMessageId > ch.lastMessageId) {
-                      _upsertChatChannel(
-                        _channelWithUnread(
-                          existing,
-                          unreadCount: ch.unreadCount,
-                          unreadMentionCount: ch.unreadMentionCount,
-                        ),
-                      );
-                      return;
-                    }
-                  }
-                  _upsertChatChannel(ch);
-                });
-              },
-              onError: (Object error, StackTrace stack) {
-                if (error is TriageAuthException && !_disposed && mounted) {
-                  _routeStaleAuthFailure(generation);
-                } else {
-                  debugPrint('chatMarkRead failed: $error\n$stack');
-                }
-              },
-            ),
+              }
+              _upsertChatChannel(ch);
+            });
+          },
+          onError: (Object error, StackTrace stack) {
+            if (error is TriageAuthException && !_disposed && mounted) {
+              _routeStaleAuthFailure(generation);
+            } else {
+              debugPrint('chatMarkRead failed: $error\n$stack');
+            }
+          },
+        ),
       );
     }
   }

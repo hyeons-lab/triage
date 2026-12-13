@@ -2791,8 +2791,7 @@ void main() {
             readMsg.payloadType,
             fbs.ClientRequestPayloadTypeId.ChatReadMessagesRequestTable,
           );
-          final readTable =
-              readMsg.payload as fbs.ChatReadMessagesRequestTable;
+          final readTable = readMsg.payload as fbs.ChatReadMessagesRequestTable;
           expect(readTable.channelId, 'general');
           expect(readTable.viewer?.clientId, 'client-1');
           expect(readTable.hasThreadRootId, isTrue);
@@ -2862,7 +2861,8 @@ void main() {
               payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
               payload: fbs.ResponsePayloadObjectBuilder(
                 id: readMsg.id,
-                resultType: fbs.ServerResultPayloadTypeId.ChatReadMessagesResult,
+                resultType:
+                    fbs.ServerResultPayloadTypeId.ChatReadMessagesResult,
                 result: resBuilder,
               ),
             ).toBytes(),
@@ -2904,8 +2904,7 @@ void main() {
             searchMsg.payloadType,
             fbs.ClientRequestPayloadTypeId.ChatSearchRequestTable,
           );
-          final searchTable =
-              searchMsg.payload as fbs.ChatSearchRequestTable;
+          final searchTable = searchMsg.payload as fbs.ChatSearchRequestTable;
           expect(searchTable.query, 'handoff');
           expect(searchTable.channelId, 'general');
           expect(searchTable.author, 'backend');
@@ -2974,18 +2973,12 @@ void main() {
             () => client.chatReadMessages(channelId: 'general', limit: -1),
             throwsRangeError,
           );
-          expect(
-            () => client.chatSearch(limit: 0x100000000),
-            throwsRangeError,
-          );
+          expect(() => client.chatSearch(limit: 0x100000000), throwsRangeError);
 
           // chatRegisterProfile with hasAgentKind: true, plus chatListChannels & chatListMembers
           Map<String, dynamic>? profRes;
           client
-              .chatRegisterProfile(
-                handle: 'lead',
-                role: 'Coordinator',
-              )
+              .chatRegisterProfile(handle: 'lead', role: 'Coordinator')
               .then((r) => profRes = r);
           async.flushMicrotasks();
           var req = fbs.ClientMessage(sink.sent.last as Uint8List);
@@ -3026,7 +3019,9 @@ void main() {
 
           // chatListChannels + chatListMembers including out-of-range AgentKind enum fallback.
           List<Map<String, dynamic>>? chListRes;
-          client.chatListChannels(includeArchived: true).then((r) => chListRes = r);
+          client
+              .chatListChannels(includeArchived: true)
+              .then((r) => chListRes = r);
           async.flushMicrotasks();
           req = fbs.ClientMessage(sink.sent.last as Uint8List);
           expect(
@@ -3089,11 +3084,17 @@ void main() {
           final memResOff = rawB.endTable();
           rawB.startTable(3);
           rawB.addOffset(0, reqIdOff);
-          rawB.addUint8(1, fbs.ServerResultPayloadTypeId.ChatMembersResult.value);
+          rawB.addUint8(
+            1,
+            fbs.ServerResultPayloadTypeId.ChatMembersResult.value,
+          );
           rawB.addOffset(2, memResOff);
           final respPayloadOff = rawB.endTable();
           rawB.startTable(2);
-          rawB.addUint8(0, fbs.ServerMessagePayloadTypeId.ResponsePayload.value);
+          rawB.addUint8(
+            0,
+            fbs.ServerMessagePayloadTypeId.ResponsePayload.value,
+          );
           rawB.addOffset(1, respPayloadOff);
           final serverMsgOff = rawB.endTable();
           rawB.finish(serverMsgOff);
@@ -3188,8 +3189,7 @@ void main() {
               payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
               payload: fbs.ResponsePayloadObjectBuilder(
                 id: req.id,
-                resultType:
-                    fbs.ServerResultPayloadTypeId.ChatSendMessageResult,
+                resultType: fbs.ServerResultPayloadTypeId.ChatSendMessageResult,
                 result: fbs.ChatSendMessageResultObjectBuilder(
                   message: fbs.ChatMessageTableObjectBuilder(
                     id: 12,
@@ -3310,14 +3310,11 @@ void main() {
             ).toBytes(),
           );
           async.flushMicrotasks();
-          expect(
-            receivedEvents.map((e) => e['type']).toList(),
-            [
-              'chat_message_posted',
-              'chat_message_updated',
-              'chat_channel_updated',
-            ],
-          );
+          expect(receivedEvents.map((e) => e['type']).toList(), [
+            'chat_message_posted',
+            'chat_message_updated',
+            'chat_channel_updated',
+          ]);
           final posted = receivedEvents[0]['message'] as Map<String, dynamic>;
           expect(posted['id'], 99);
           expect(posted['reply_count'], 2);
@@ -3331,6 +3328,35 @@ void main() {
           expect(chUpd['kind'], 'public');
           expect(chUpd['unread_count'], 5);
           expect(chUpd['unread_mention_count'], 1);
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType:
+                  fbs.ServerMessagePayloadTypeId.ChatMessagePostedPayload,
+              payload: fbs.ChatMessagePostedPayloadObjectBuilder(
+                message: fbs.ChatMessageTableObjectBuilder(
+                  id: 100,
+                  channelId: 'general',
+                  authorId: 'human',
+                  authorHandle: 'human',
+                  authorKind: fbs.ChatAuthorKind.Human,
+                  body: 'custom signal case',
+                  signals: [
+                    fbs.ChatSignalTableObjectBuilder(
+                      kind: 'LGTM',
+                      actorId: 'session:s1',
+                      actorHandle: 'backend',
+                      updatedAtMs: 900,
+                    ),
+                  ],
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+          expect(receivedEvents.last['type'], 'chat_message_posted');
+          final customMsg =
+              receivedEvents.last['message'] as Map<String, dynamic>;
+          expect((customMsg['signals'] as List).single['kind'], 'lgtm');
           sub.cancel();
         });
       },
@@ -3353,15 +3379,17 @@ void main() {
           async.flushMicrotasks();
 
           Object? caught;
-          client.setSessionJudgePolicy('sess-1', false).then<void>(
-            (_) {},
-            onError: (Object err) {
-              caught = err;
-            },
-          );
+          client
+              .setSessionJudgePolicy('sess-1', false)
+              .then<void>(
+                (_) {},
+                onError: (Object err) {
+                  caught = err;
+                },
+              );
           async.flushMicrotasks();
-          final judgeReq = jsonDecode(sink.sent.last as String)
-              as Map<String, dynamic>;
+          final judgeReq =
+              jsonDecode(sink.sent.last as String) as Map<String, dynamic>;
           channel.addIncoming(
             jsonEncode({
               'type': 'error',
