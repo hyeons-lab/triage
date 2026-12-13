@@ -112,6 +112,11 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
     } else if (oldWidget.threadRootId != widget.threadRootId) {
       _mobileThreadOpen = true;
     }
+    if (oldWidget.selectedChannelId != widget.selectedChannelId &&
+        widget.searchResults == null) {
+      _showSearchBar = false;
+      _searchController.clear();
+    }
   }
 
   @override
@@ -134,9 +139,7 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
     final text = value.text;
     if (text.isEmpty) return null;
     final rawOffset = value.selection.baseOffset;
-    final caret = rawOffset < 0
-        ? text.length
-        : rawOffset.clamp(0, text.length);
+    final caret = rawOffset < 0 ? text.length : rawOffset.clamp(0, text.length);
     final prefix = text.substring(0, caret);
     final match = RegExp(r'(?:^|\s)(@[^\s]*)$').firstMatch(prefix);
     if (match == null) return null;

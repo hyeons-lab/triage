@@ -1646,7 +1646,8 @@ fn chat_channels(
                 )
                 .into());
             }
-            let name = required_string(arguments, "name")?.to_string();
+            let name = trim_no_control_non_empty(required_string(arguments, "name")?, "name")?
+                .to_string();
             let kind = match optional_non_empty_string(arguments, "kind")? {
                 None | Some("public") => Some(ChannelKind::Public),
                 Some("repo") => Some(ChannelKind::Repo),
@@ -1657,7 +1658,18 @@ fn chat_channels(
                     .into());
                 }
             };
-            let topic = optional_string_allow_empty(arguments, "topic")?.map(str::to_string);
+            let topic = match optional_string_allow_empty(arguments, "topic")? {
+                Some(raw) => {
+                    if raw.chars().any(char::is_control) {
+                        return Err(JsonRpcError::invalid_params(
+                            "topic must not contain control characters",
+                        )
+                        .into());
+                    }
+                    Some(raw.to_string())
+                }
+                None => None,
+            };
             let member_targets =
                 optional_string_list(arguments, "member_targets")?.unwrap_or_default();
             let channel = api
@@ -1871,7 +1883,7 @@ fn chat_signal(
     let message_id = required_positive_u64(arguments, "message_id")?;
     let session_id = session_id_arg(arguments)?;
     let signal = ChatSignalKind::parse(required_string(arguments, "signal")?)
-        .context("validating signal")?;
+        .map_err(|e| JsonRpcError::invalid_params(format!("invalid signal: {e}")))?;
     let note = match optional_string_allow_empty(arguments, "note")? {
         Some(raw) => {
             if raw
@@ -1917,7 +1929,10 @@ fn chat_search(
     let author = optional_non_empty_string(arguments, "author")?.map(str::to_string);
     let mention = optional_non_empty_string(arguments, "mention")?.map(str::to_string);
     let signal = match optional_non_empty_string(arguments, "signal")? {
-        Some(raw) => Some(ChatSignalKind::parse(raw).context("validating signal filter")?),
+        Some(raw) => Some(
+            ChatSignalKind::parse(raw)
+                .map_err(|e| JsonRpcError::invalid_params(format!("invalid signal filter: {e}")))?,
+        ),
         None => None,
     };
     let since_ms = optional_u64(arguments, "since_ms")?;
@@ -4867,5 +4882,30 @@ mod tests {
             json!({ "session_id": "session-1", "handle": "agent\n" }),
         );
         assert_invalid_params(&server, "chat_channels", json!({ "action": "list\n" }));
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "create", "session_id": "session-1", "name": "ops\n" }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "create", "session_id": "session-1", "name": "ops", "topic": "bad\ntopic" }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_signal",
+            json!({
+                "channel_id": "general",
+                "message_id": 1,
+                "session_id": "session-1",
+                "signal": &"x".repeat(triage_core::chat::CHAT_SIGNAL_TAG_MAX_LEN + 1),
+            }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_search",
+            json!({ "signal": &"x".repeat(triage_core::chat::CHAT_SIGNAL_TAG_MAX_LEN + 1) }),
+        );
     }
 }

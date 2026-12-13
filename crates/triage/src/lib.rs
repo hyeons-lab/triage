@@ -1178,9 +1178,15 @@ fn poll_chat_snapshot_once(
                         before_id: None,
                         unread_only: false,
                         limit: Some(100),
-                        mark_read: false,
+                        mark_read: true,
                     }) {
-                        Ok(resp) => (Some(resp.messages), None),
+                        Ok(resp) => {
+                            if let Some(ch) = channels.iter_mut().find(|c| c.id == resp.channel.id)
+                            {
+                                *ch = resp.channel;
+                            }
+                            (Some(resp.messages), None)
+                        }
                         Err(err) => (None, Some(format!("thread error: {err:#}"))),
                     }
                 } else {
@@ -3650,6 +3656,35 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("main read error"))
         );
+
+        // When thread_root_id is active, thread poll passes `mark_read: true` and updates channel
+        // unread badges from the thread response.
+        let mut thread_poll_calls = Vec::new();
+        let mut mention_unread = general_ch.clone();
+        mention_unread.unread_mention_count = 1;
+        let thread_snap = poll_chat_snapshot_once(
+            &actor,
+            &ops_target,
+            &mut ops_failures,
+            |_| Ok(vec![mention_unread.clone()]),
+            || Ok(Vec::new()),
+            |req| {
+                thread_poll_calls.push((req.thread_root_id, req.mark_read));
+                let ch = if req.thread_root_id.is_some() {
+                    general_ch.clone()
+                } else {
+                    mention_unread.clone()
+                };
+                Ok(ChatReadMessagesResponse {
+                    channel: ch,
+                    messages: Vec::new(),
+                    last_read_id: 10,
+                    has_more: false,
+                })
+            },
+        );
+        assert_eq!(thread_poll_calls, vec![(None, true), (Some(7), true)]);
+        assert_eq!(thread_snap.channels.unwrap()[0].unread_mention_count, 0);
 
         // ChatPollGuard drop closes control cleanly and mark_stopped flips liveness.
         assert!(!ctrl.is_stopped());

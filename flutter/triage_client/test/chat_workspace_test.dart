@@ -582,6 +582,27 @@ void main() {
       await tester.pump();
       expect(find.text('thread 2 draft'), findsNothing);
       expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
+
+      // Opening the mobile search bar, typing a query, and switching channels hides
+      // the bar and clears the stale search text.
+      await tester.tap(find.byTooltip('Search chat'));
+      await tester.pump();
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Search all channels & threads...'),
+        'stale query',
+      );
+      expect(find.text('stale query'), findsOneWidget);
+      await tester.pumpWidget(
+        buildNarrow(selectedChannelId: 'general', threadRootId: null),
+      );
+      await tester.pump();
+      expect(
+        find.widgetWithText(TextField, 'Search all channels & threads...'),
+        findsNothing,
+      );
+      await tester.tap(find.byTooltip('Search chat'));
+      await tester.pump();
+      expect(find.text('stale query'), findsNothing);
     },
   );
 

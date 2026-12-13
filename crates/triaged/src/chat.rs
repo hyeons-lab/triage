@@ -1432,8 +1432,28 @@ impl ChatHub {
             && let Some(max_seen) = filtered.iter().map(|m| m.id).max()
             && max_seen > new_cursor
         {
+            let oldest_mem_id = in_mem.and_then(|d| d.front()).map(|m| m.id);
+            let history_incomplete = disk_msgs.is_none()
+                && oldest_mem_id.is_some_and(|oldest_id| {
+                    in_mem.is_some_and(|d| d.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL)
+                        && new_cursor.saturating_add(1) < oldest_id
+                });
             let target_cursor = if request.thread_root_id.is_none() {
-                max_seen
+                if let Some(after) = effective_after.filter(|&a| a > new_cursor) {
+                    let has_skipped_unread = source_msgs.iter().copied().any(|m| {
+                        (m.thread_root_id.is_none() || m.also_broadcast_to_channel)
+                            && m.id > new_cursor
+                            && m.id <= after
+                            && m.author_id != viewer_id
+                    });
+                    if has_skipped_unread || history_incomplete {
+                        new_cursor
+                    } else {
+                        max_seen
+                    }
+                } else {
+                    max_seen
+                }
             } else {
                 let has_unread_other = source_msgs.iter().copied().any(|m| {
                     let in_requested_thread = request.thread_root_id.is_some_and(|root_id| {
@@ -1444,12 +1464,6 @@ impl ChatHub {
                         && m.id <= max_seen
                         && m.author_id != viewer_id
                 });
-                let oldest_mem_id = in_mem.and_then(|d| d.front()).map(|m| m.id);
-                let history_incomplete = disk_msgs.is_none()
-                    && oldest_mem_id.is_some_and(|oldest_id| {
-                        in_mem.is_some_and(|d| d.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL)
-                            && new_cursor.saturating_add(1) < oldest_id
-                    });
                 if has_unread_other || history_incomplete {
                     new_cursor
                 } else {
@@ -2031,23 +2045,23 @@ impl ChatHub {
                     continue;
                 }
                 if let Some(ref q) = query_lower
-                    && !msg.body.to_lowercase().contains(q)
+                    && !contains_case_insensitive(&msg.body, q)
                 {
                     continue;
                 }
                 if let Some(ref a) = author_lower
-                    && msg.author_handle.to_lowercase() != *a
-                    && msg.author_id.to_lowercase() != *a
+                    && !eq_case_insensitive(&msg.author_handle, a)
+                    && !eq_case_insensitive(&msg.author_id, a)
                 {
                     continue;
                 }
                 if let Some(ref m) = mention_lower
                     && !msg.mentions.iter().any(|item| {
-                        item.token.to_lowercase() == *m
+                        eq_case_insensitive(&item.token, m)
                             || item
                                 .actor_id
                                 .as_deref()
-                                .is_some_and(|id| id.to_lowercase() == *m)
+                                .is_some_and(|id| eq_case_insensitive(id, m))
                     })
                 {
                     continue;
@@ -3062,6 +3076,29 @@ fn push_in_memory_message(
     deque.push_back(message);
     while deque.len() > MAX_IN_MEMORY_MESSAGES_PER_CHANNEL {
         deque.pop_front();
+    }
+}
+
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_ascii() {
+        let needle = needle_lower.as_bytes();
+        if needle.is_empty() {
+            return true;
+        }
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn eq_case_insensitive(value: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_ascii() {
+        value.eq_ignore_ascii_case(needle_lower)
+    } else {
+        value.to_lowercase() == needle_lower
     }
 }
 
@@ -7503,5 +7540,112 @@ mod tests {
                 panic!("stale preloaded_disk entry should force disk reload");
             }
         }
+    }
+
+    #[test]
+    fn read_messages_with_after_id_does_not_skip_earlier_unread_messages() {
+        let temp = TestTempDir::new();
+        let hub = ChatHub::open(temp.path());
+        let (sid1, info1) = test_session("s-alpha", Some("alpha"));
+        let (sid2, info2) = test_session("s-beta", Some("beta"));
+        let sessions =
+            HashMap::from([(sid1.clone(), info1.clone()), (sid2.clone(), info2.clone())]);
+
+        let (m1, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1.clone()),
+                    body: "msg 1".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+        let (m2, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1.clone()),
+                    body: "@beta msg 2 unread".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+        let (m3, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1),
+                    body: "msg 3".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+
+        // Advance cursor to m1 first.
+        hub.mark_read(
+            ChatMarkReadRequest {
+                channel_id: ChannelId::default(),
+                viewer: ChatActorSpec::for_session(sid2.clone()),
+                last_read_id: Some(m1.id),
+            },
+            Some(&info2),
+        )
+        .unwrap();
+
+        // Reading with `after_id: Some(m2.id)` skips unread `m2` and must not advance past it.
+        let (skipped_read, _) = hub
+            .read_messages(
+                ChatReadMessagesRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    viewer: ChatActorSpec::for_session(sid2.clone()),
+                    after_id: Some(m2.id),
+                    before_id: None,
+                    unread_only: false,
+                    limit: None,
+                    mark_read: true,
+                },
+                Some(&info2),
+            )
+            .unwrap();
+        assert_eq!(skipped_read.messages.len(), 1);
+        assert_eq!(skipped_read.messages[0].id, m3.id);
+        assert_eq!(skipped_read.last_read_id, m1.id);
+        assert_eq!(skipped_read.channel.unread_mention_count, 1);
+
+        // Reading from m1 forward covers m2 and advances cursor cleanly to m3.
+        let (full_read, _) = hub
+            .read_messages(
+                ChatReadMessagesRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    viewer: ChatActorSpec::for_session(sid2),
+                    after_id: Some(m1.id),
+                    before_id: None,
+                    unread_only: false,
+                    limit: None,
+                    mark_read: true,
+                },
+                Some(&info2),
+            )
+            .unwrap();
+        assert_eq!(full_read.last_read_id, m3.id);
+        assert_eq!(full_read.channel.unread_mention_count, 0);
     }
 }

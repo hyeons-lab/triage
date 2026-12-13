@@ -7807,8 +7807,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
                     alsoBroadcastToChannel = false,
                     wake,
                   }) => _runChatAction((generation) async {
+                    final targetChannelId = _chatSelectedChannelId;
                     await _client.chatSendMessage(
-                      channelId: _chatSelectedChannelId,
+                      channelId: targetChannelId,
                       threadRootId: threadRootId,
                       alsoBroadcastToChannel: alsoBroadcastToChannel,
                       body: body,
@@ -7816,7 +7817,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
                     );
                     if (_disposed ||
                         !mounted ||
-                        generation != _connectGeneration) {
+                        generation != _connectGeneration ||
+                        targetChannelId != _chatSelectedChannelId) {
                       return;
                     }
                     await _loadSelectedChatChannel(markRead: true);
