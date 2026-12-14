@@ -194,6 +194,118 @@ class _AgentKindReader extends fb.Reader<AgentKind> {
       AgentKind.fromValue(const fb.Int8Reader().read(bc, offset));
 }
 
+enum ChatAuthorKind {
+  Human(0),
+  Agent(1),
+  Shell(2),
+  System(3);
+
+  final int value;
+  const ChatAuthorKind(this.value);
+
+  factory ChatAuthorKind.fromValue(int value) {
+    switch (value) {
+      case 0: return ChatAuthorKind.Human;
+      case 1: return ChatAuthorKind.Agent;
+      case 2: return ChatAuthorKind.Shell;
+      case 3: return ChatAuthorKind.System;
+      default: throw StateError('Invalid value $value for bit flag enum');
+    }
+  }
+
+  static ChatAuthorKind? _createOrNull(int? value) =>
+      value == null ? null : ChatAuthorKind.fromValue(value);
+
+  static const int minValue = 0;
+  static const int maxValue = 3;
+  static const fb.Reader<ChatAuthorKind> reader = _ChatAuthorKindReader();
+}
+
+class _ChatAuthorKindReader extends fb.Reader<ChatAuthorKind> {
+  const _ChatAuthorKindReader();
+
+  @override
+  int get size => 1;
+
+  @override
+  ChatAuthorKind read(fb.BufferContext bc, int offset) =>
+      ChatAuthorKind.fromValue(const fb.Int8Reader().read(bc, offset));
+}
+
+enum ChatPresence {
+  Waiting(0),
+  Active(1),
+  IdleReady(2),
+  Offline(3);
+
+  final int value;
+  const ChatPresence(this.value);
+
+  factory ChatPresence.fromValue(int value) {
+    switch (value) {
+      case 0: return ChatPresence.Waiting;
+      case 1: return ChatPresence.Active;
+      case 2: return ChatPresence.IdleReady;
+      case 3: return ChatPresence.Offline;
+      default: throw StateError('Invalid value $value for bit flag enum');
+    }
+  }
+
+  static ChatPresence? _createOrNull(int? value) =>
+      value == null ? null : ChatPresence.fromValue(value);
+
+  static const int minValue = 0;
+  static const int maxValue = 3;
+  static const fb.Reader<ChatPresence> reader = _ChatPresenceReader();
+}
+
+class _ChatPresenceReader extends fb.Reader<ChatPresence> {
+  const _ChatPresenceReader();
+
+  @override
+  int get size => 1;
+
+  @override
+  ChatPresence read(fb.BufferContext bc, int offset) =>
+      ChatPresence.fromValue(const fb.Int8Reader().read(bc, offset));
+}
+
+enum ChatChannelKind {
+  Public(0),
+  Repo(1),
+  Direct(2);
+
+  final int value;
+  const ChatChannelKind(this.value);
+
+  factory ChatChannelKind.fromValue(int value) {
+    switch (value) {
+      case 0: return ChatChannelKind.Public;
+      case 1: return ChatChannelKind.Repo;
+      case 2: return ChatChannelKind.Direct;
+      default: throw StateError('Invalid value $value for bit flag enum');
+    }
+  }
+
+  static ChatChannelKind? _createOrNull(int? value) =>
+      value == null ? null : ChatChannelKind.fromValue(value);
+
+  static const int minValue = 0;
+  static const int maxValue = 2;
+  static const fb.Reader<ChatChannelKind> reader = _ChatChannelKindReader();
+}
+
+class _ChatChannelKindReader extends fb.Reader<ChatChannelKind> {
+  const _ChatChannelKindReader();
+
+  @override
+  int get size => 1;
+
+  @override
+  ChatChannelKind read(fb.BufferContext bc, int offset) =>
+      ChatChannelKind.fromValue(const fb.Int8Reader().read(bc, offset));
+}
+
 enum ClientRequestPayloadTypeId {
   NONE(0),
   HelloRequest(1),
@@ -231,7 +343,18 @@ enum ClientRequestPayloadTypeId {
   PairViaTailscaleRequest(33),
   SyncTerminalRequestTable(34),
   FetchTerminalRowsRequestTable(35),
-  AckTerminalSyncRequestTable(36);
+  AckTerminalSyncRequestTable(36),
+  ChatRegisterProfileRequestTable(37),
+  ChatListMembersRequestTable(38),
+  ChatListChannelsRequestTable(39),
+  ChatCreateChannelRequestTable(40),
+  ChatOpenDmRequestTable(41),
+  ChatJoinLeaveChannelRequestTable(42),
+  ChatSendMessageRequestTable(43),
+  ChatReadMessagesRequestTable(44),
+  ChatSignalRequestTable(45),
+  ChatMarkReadRequestTable(46),
+  ChatSearchRequestTable(47);
 
   final int value;
   const ClientRequestPayloadTypeId(this.value);
@@ -275,6 +398,17 @@ enum ClientRequestPayloadTypeId {
       case 34: return ClientRequestPayloadTypeId.SyncTerminalRequestTable;
       case 35: return ClientRequestPayloadTypeId.FetchTerminalRowsRequestTable;
       case 36: return ClientRequestPayloadTypeId.AckTerminalSyncRequestTable;
+      case 37: return ClientRequestPayloadTypeId.ChatRegisterProfileRequestTable;
+      case 38: return ClientRequestPayloadTypeId.ChatListMembersRequestTable;
+      case 39: return ClientRequestPayloadTypeId.ChatListChannelsRequestTable;
+      case 40: return ClientRequestPayloadTypeId.ChatCreateChannelRequestTable;
+      case 41: return ClientRequestPayloadTypeId.ChatOpenDmRequestTable;
+      case 42: return ClientRequestPayloadTypeId.ChatJoinLeaveChannelRequestTable;
+      case 43: return ClientRequestPayloadTypeId.ChatSendMessageRequestTable;
+      case 44: return ClientRequestPayloadTypeId.ChatReadMessagesRequestTable;
+      case 45: return ClientRequestPayloadTypeId.ChatSignalRequestTable;
+      case 46: return ClientRequestPayloadTypeId.ChatMarkReadRequestTable;
+      case 47: return ClientRequestPayloadTypeId.ChatSearchRequestTable;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -283,7 +417,7 @@ enum ClientRequestPayloadTypeId {
       value == null ? null : ClientRequestPayloadTypeId.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 36;
+  static const int maxValue = 47;
   static const fb.Reader<ClientRequestPayloadTypeId> reader = _ClientRequestPayloadTypeIdReader();
 }
 
@@ -322,7 +456,15 @@ enum ServerResultPayloadTypeId {
   RailLayoutResult(20),
   DaemonStatsResult(21),
   SyncTerminalResult(22),
-  FetchTerminalRowsResult(23);
+  FetchTerminalRowsResult(23),
+  ChatMemberProfileResult(24),
+  ChatMembersResult(25),
+  ChatChannelsResult(26),
+  ChatChannelResult(27),
+  ChatSendMessageResult(28),
+  ChatReadMessagesResult(29),
+  ChatSignalResult(30),
+  ChatMessagesResult(31);
 
   final int value;
   const ServerResultPayloadTypeId(this.value);
@@ -353,6 +495,14 @@ enum ServerResultPayloadTypeId {
       case 21: return ServerResultPayloadTypeId.DaemonStatsResult;
       case 22: return ServerResultPayloadTypeId.SyncTerminalResult;
       case 23: return ServerResultPayloadTypeId.FetchTerminalRowsResult;
+      case 24: return ServerResultPayloadTypeId.ChatMemberProfileResult;
+      case 25: return ServerResultPayloadTypeId.ChatMembersResult;
+      case 26: return ServerResultPayloadTypeId.ChatChannelsResult;
+      case 27: return ServerResultPayloadTypeId.ChatChannelResult;
+      case 28: return ServerResultPayloadTypeId.ChatSendMessageResult;
+      case 29: return ServerResultPayloadTypeId.ChatReadMessagesResult;
+      case 30: return ServerResultPayloadTypeId.ChatSignalResult;
+      case 31: return ServerResultPayloadTypeId.ChatMessagesResult;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -361,7 +511,7 @@ enum ServerResultPayloadTypeId {
       value == null ? null : ServerResultPayloadTypeId.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 23;
+  static const int maxValue = 31;
   static const fb.Reader<ServerResultPayloadTypeId> reader = _ServerResultPayloadTypeIdReader();
 }
 
@@ -433,7 +583,10 @@ enum ServerMessagePayloadTypeId {
   RailPinsUpdatedPayload(9),
   SessionCustomLabelUpdatedPayload(10),
   SessionStartedPayload(11),
-  SessionTerminatedPayload(12);
+  SessionTerminatedPayload(12),
+  ChatMessagePostedPayload(13),
+  ChatMessageUpdatedPayload(14),
+  ChatChannelUpdatedPayload(15);
 
   final int value;
   const ServerMessagePayloadTypeId(this.value);
@@ -453,6 +606,9 @@ enum ServerMessagePayloadTypeId {
       case 10: return ServerMessagePayloadTypeId.SessionCustomLabelUpdatedPayload;
       case 11: return ServerMessagePayloadTypeId.SessionStartedPayload;
       case 12: return ServerMessagePayloadTypeId.SessionTerminatedPayload;
+      case 13: return ServerMessagePayloadTypeId.ChatMessagePostedPayload;
+      case 14: return ServerMessagePayloadTypeId.ChatMessageUpdatedPayload;
+      case 15: return ServerMessagePayloadTypeId.ChatChannelUpdatedPayload;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -461,7 +617,7 @@ enum ServerMessagePayloadTypeId {
       value == null ? null : ServerMessagePayloadTypeId.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 12;
+  static const int maxValue = 15;
   static const fb.Reader<ServerMessagePayloadTypeId> reader = _ServerMessagePayloadTypeIdReader();
 }
 
@@ -4768,6 +4924,2089 @@ class AckTerminalSyncRequestTableObjectBuilder extends fb.ObjectBuilder {
     return fbBuilder.buffer;
   }
 }
+class ChatActorSpecTable {
+  ChatActorSpecTable._(this._bc, this._bcOffset);
+  factory ChatActorSpecTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatActorSpecTable> reader = _ChatActorSpecTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get sessionId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  String? get clientId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 6);
+
+  @override
+  String toString() {
+    return 'ChatActorSpecTable{sessionId: ${sessionId}, clientId: ${clientId}}';
+  }
+}
+
+class _ChatActorSpecTableReader extends fb.TableReader<ChatActorSpecTable> {
+  const _ChatActorSpecTableReader();
+
+  @override
+  ChatActorSpecTable createObject(fb.BufferContext bc, int offset) => 
+    ChatActorSpecTable._(bc, offset);
+}
+
+class ChatActorSpecTableBuilder {
+  ChatActorSpecTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(2);
+  }
+
+  int addSessionIdOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addClientIdOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatActorSpecTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _sessionId;
+  final String? _clientId;
+
+  ChatActorSpecTableObjectBuilder({
+    String? sessionId,
+    String? clientId,
+  })
+      : _sessionId = sessionId,
+        _clientId = clientId;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? sessionIdOffset = _sessionId == null ? null
+        : fbBuilder.writeString(_sessionId!);
+    final int? clientIdOffset = _clientId == null ? null
+        : fbBuilder.writeString(_clientId!);
+    fbBuilder.startTable(2);
+    fbBuilder.addOffset(0, sessionIdOffset);
+    fbBuilder.addOffset(1, clientIdOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatMemberProfileTable {
+  ChatMemberProfileTable._(this._bc, this._bcOffset);
+  factory ChatMemberProfileTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatMemberProfileTable> reader = _ChatMemberProfileTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get actorId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  ChatAuthorKind get kind => ChatAuthorKind.fromValue(const fb.Int8Reader().vTableGet(_bc, _bcOffset, 6, 0));
+  String? get sessionId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 8);
+  bool get hasAgentKind => const fb.BoolReader().vTableGet(_bc, _bcOffset, 10, false);
+  AgentKind get agentKind => AgentKind.fromValue(const fb.Int8Reader().vTableGet(_bc, _bcOffset, 12, 0));
+  String? get handle => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 14);
+  String? get role => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 16);
+  ChatPresence get presence => ChatPresence.fromValue(const fb.Int8Reader().vTableGet(_bc, _bcOffset, 18, 0));
+  List<String>? get joinedChannels => const fb.ListReader<String>(fb.StringReader()).vTableGetNullable(_bc, _bcOffset, 20);
+  int get updatedAtMs => fbjs.readUint64(_bc, _bcOffset, 22, 0);
+
+  @override
+  String toString() {
+    return 'ChatMemberProfileTable{actorId: ${actorId}, kind: ${kind}, sessionId: ${sessionId}, hasAgentKind: ${hasAgentKind}, agentKind: ${agentKind}, handle: ${handle}, role: ${role}, presence: ${presence}, joinedChannels: ${joinedChannels}, updatedAtMs: ${updatedAtMs}}';
+  }
+}
+
+class _ChatMemberProfileTableReader extends fb.TableReader<ChatMemberProfileTable> {
+  const _ChatMemberProfileTableReader();
+
+  @override
+  ChatMemberProfileTable createObject(fb.BufferContext bc, int offset) => 
+    ChatMemberProfileTable._(bc, offset);
+}
+
+class ChatMemberProfileTableBuilder {
+  ChatMemberProfileTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(10);
+  }
+
+  int addActorIdOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addKind(ChatAuthorKind? kind) {
+    fbBuilder.addInt8(1, kind?.value);
+    return fbBuilder.offset;
+  }
+  int addSessionIdOffset(int? offset) {
+    fbBuilder.addOffset(2, offset);
+    return fbBuilder.offset;
+  }
+  int addHasAgentKind(bool? hasAgentKind) {
+    fbBuilder.addBool(3, hasAgentKind);
+    return fbBuilder.offset;
+  }
+  int addAgentKind(AgentKind? agentKind) {
+    fbBuilder.addInt8(4, agentKind?.value);
+    return fbBuilder.offset;
+  }
+  int addHandleOffset(int? offset) {
+    fbBuilder.addOffset(5, offset);
+    return fbBuilder.offset;
+  }
+  int addRoleOffset(int? offset) {
+    fbBuilder.addOffset(6, offset);
+    return fbBuilder.offset;
+  }
+  int addPresence(ChatPresence? presence) {
+    fbBuilder.addInt8(7, presence?.value);
+    return fbBuilder.offset;
+  }
+  int addJoinedChannelsOffset(int? offset) {
+    fbBuilder.addOffset(8, offset);
+    return fbBuilder.offset;
+  }
+  int addUpdatedAtMs(int? updatedAtMs) {
+    fbjs.addUint64(fbBuilder, 9, updatedAtMs);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatMemberProfileTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _actorId;
+  final ChatAuthorKind? _kind;
+  final String? _sessionId;
+  final bool? _hasAgentKind;
+  final AgentKind? _agentKind;
+  final String? _handle;
+  final String? _role;
+  final ChatPresence? _presence;
+  final List<String>? _joinedChannels;
+  final int? _updatedAtMs;
+
+  ChatMemberProfileTableObjectBuilder({
+    String? actorId,
+    ChatAuthorKind? kind,
+    String? sessionId,
+    bool? hasAgentKind,
+    AgentKind? agentKind,
+    String? handle,
+    String? role,
+    ChatPresence? presence,
+    List<String>? joinedChannels,
+    int? updatedAtMs,
+  })
+      : _actorId = actorId,
+        _kind = kind,
+        _sessionId = sessionId,
+        _hasAgentKind = hasAgentKind,
+        _agentKind = agentKind,
+        _handle = handle,
+        _role = role,
+        _presence = presence,
+        _joinedChannels = joinedChannels,
+        _updatedAtMs = updatedAtMs;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? actorIdOffset = _actorId == null ? null
+        : fbBuilder.writeString(_actorId!);
+    final int? sessionIdOffset = _sessionId == null ? null
+        : fbBuilder.writeString(_sessionId!);
+    final int? handleOffset = _handle == null ? null
+        : fbBuilder.writeString(_handle!);
+    final int? roleOffset = _role == null ? null
+        : fbBuilder.writeString(_role!);
+    final int? joinedChannelsOffset = _joinedChannels == null ? null
+        : fbBuilder.writeList(_joinedChannels!.map(fbBuilder.writeString).toList());
+    fbBuilder.startTable(10);
+    fbBuilder.addOffset(0, actorIdOffset);
+    fbBuilder.addInt8(1, _kind?.value);
+    fbBuilder.addOffset(2, sessionIdOffset);
+    fbBuilder.addBool(3, _hasAgentKind);
+    fbBuilder.addInt8(4, _agentKind?.value);
+    fbBuilder.addOffset(5, handleOffset);
+    fbBuilder.addOffset(6, roleOffset);
+    fbBuilder.addInt8(7, _presence?.value);
+    fbBuilder.addOffset(8, joinedChannelsOffset);
+    fbjs.addUint64(fbBuilder, 9, _updatedAtMs);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatChannelTable {
+  ChatChannelTable._(this._bc, this._bcOffset);
+  factory ChatChannelTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatChannelTable> reader = _ChatChannelTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get id => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  String? get name => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 6);
+  ChatChannelKind get kind => ChatChannelKind.fromValue(const fb.Int8Reader().vTableGet(_bc, _bcOffset, 8, 0));
+  String? get topic => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 10);
+  String? get repoRoot => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 12);
+  List<String>? get memberIds => const fb.ListReader<String>(fb.StringReader()).vTableGetNullable(_bc, _bcOffset, 14);
+  int get lastMessageId => fbjs.readUint64(_bc, _bcOffset, 16, 0);
+  int get lastActivityMs => fbjs.readUint64(_bc, _bcOffset, 18, 0);
+  int get unreadCount => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 20, 0);
+  int get unreadMentionCount => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 22, 0);
+  bool get archived => const fb.BoolReader().vTableGet(_bc, _bcOffset, 24, false);
+
+  @override
+  String toString() {
+    return 'ChatChannelTable{id: ${id}, name: ${name}, kind: ${kind}, topic: ${topic}, repoRoot: ${repoRoot}, memberIds: ${memberIds}, lastMessageId: ${lastMessageId}, lastActivityMs: ${lastActivityMs}, unreadCount: ${unreadCount}, unreadMentionCount: ${unreadMentionCount}, archived: ${archived}}';
+  }
+}
+
+class _ChatChannelTableReader extends fb.TableReader<ChatChannelTable> {
+  const _ChatChannelTableReader();
+
+  @override
+  ChatChannelTable createObject(fb.BufferContext bc, int offset) => 
+    ChatChannelTable._(bc, offset);
+}
+
+class ChatChannelTableBuilder {
+  ChatChannelTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(11);
+  }
+
+  int addIdOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addNameOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addKind(ChatChannelKind? kind) {
+    fbBuilder.addInt8(2, kind?.value);
+    return fbBuilder.offset;
+  }
+  int addTopicOffset(int? offset) {
+    fbBuilder.addOffset(3, offset);
+    return fbBuilder.offset;
+  }
+  int addRepoRootOffset(int? offset) {
+    fbBuilder.addOffset(4, offset);
+    return fbBuilder.offset;
+  }
+  int addMemberIdsOffset(int? offset) {
+    fbBuilder.addOffset(5, offset);
+    return fbBuilder.offset;
+  }
+  int addLastMessageId(int? lastMessageId) {
+    fbjs.addUint64(fbBuilder, 6, lastMessageId);
+    return fbBuilder.offset;
+  }
+  int addLastActivityMs(int? lastActivityMs) {
+    fbjs.addUint64(fbBuilder, 7, lastActivityMs);
+    return fbBuilder.offset;
+  }
+  int addUnreadCount(int? unreadCount) {
+    fbBuilder.addUint32(8, unreadCount);
+    return fbBuilder.offset;
+  }
+  int addUnreadMentionCount(int? unreadMentionCount) {
+    fbBuilder.addUint32(9, unreadMentionCount);
+    return fbBuilder.offset;
+  }
+  int addArchived(bool? archived) {
+    fbBuilder.addBool(10, archived);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatChannelTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _id;
+  final String? _name;
+  final ChatChannelKind? _kind;
+  final String? _topic;
+  final String? _repoRoot;
+  final List<String>? _memberIds;
+  final int? _lastMessageId;
+  final int? _lastActivityMs;
+  final int? _unreadCount;
+  final int? _unreadMentionCount;
+  final bool? _archived;
+
+  ChatChannelTableObjectBuilder({
+    String? id,
+    String? name,
+    ChatChannelKind? kind,
+    String? topic,
+    String? repoRoot,
+    List<String>? memberIds,
+    int? lastMessageId,
+    int? lastActivityMs,
+    int? unreadCount,
+    int? unreadMentionCount,
+    bool? archived,
+  })
+      : _id = id,
+        _name = name,
+        _kind = kind,
+        _topic = topic,
+        _repoRoot = repoRoot,
+        _memberIds = memberIds,
+        _lastMessageId = lastMessageId,
+        _lastActivityMs = lastActivityMs,
+        _unreadCount = unreadCount,
+        _unreadMentionCount = unreadMentionCount,
+        _archived = archived;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? idOffset = _id == null ? null
+        : fbBuilder.writeString(_id!);
+    final int? nameOffset = _name == null ? null
+        : fbBuilder.writeString(_name!);
+    final int? topicOffset = _topic == null ? null
+        : fbBuilder.writeString(_topic!);
+    final int? repoRootOffset = _repoRoot == null ? null
+        : fbBuilder.writeString(_repoRoot!);
+    final int? memberIdsOffset = _memberIds == null ? null
+        : fbBuilder.writeList(_memberIds!.map(fbBuilder.writeString).toList());
+    fbBuilder.startTable(11);
+    fbBuilder.addOffset(0, idOffset);
+    fbBuilder.addOffset(1, nameOffset);
+    fbBuilder.addInt8(2, _kind?.value);
+    fbBuilder.addOffset(3, topicOffset);
+    fbBuilder.addOffset(4, repoRootOffset);
+    fbBuilder.addOffset(5, memberIdsOffset);
+    fbjs.addUint64(fbBuilder, 6, _lastMessageId);
+    fbjs.addUint64(fbBuilder, 7, _lastActivityMs);
+    fbBuilder.addUint32(8, _unreadCount);
+    fbBuilder.addUint32(9, _unreadMentionCount);
+    fbBuilder.addBool(10, _archived);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatMentionTable {
+  ChatMentionTable._(this._bc, this._bcOffset);
+  factory ChatMentionTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatMentionTable> reader = _ChatMentionTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get token => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  String? get actorId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 6);
+
+  @override
+  String toString() {
+    return 'ChatMentionTable{token: ${token}, actorId: ${actorId}}';
+  }
+}
+
+class _ChatMentionTableReader extends fb.TableReader<ChatMentionTable> {
+  const _ChatMentionTableReader();
+
+  @override
+  ChatMentionTable createObject(fb.BufferContext bc, int offset) => 
+    ChatMentionTable._(bc, offset);
+}
+
+class ChatMentionTableBuilder {
+  ChatMentionTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(2);
+  }
+
+  int addTokenOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addActorIdOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatMentionTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _token;
+  final String? _actorId;
+
+  ChatMentionTableObjectBuilder({
+    String? token,
+    String? actorId,
+  })
+      : _token = token,
+        _actorId = actorId;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? tokenOffset = _token == null ? null
+        : fbBuilder.writeString(_token!);
+    final int? actorIdOffset = _actorId == null ? null
+        : fbBuilder.writeString(_actorId!);
+    fbBuilder.startTable(2);
+    fbBuilder.addOffset(0, tokenOffset);
+    fbBuilder.addOffset(1, actorIdOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatSignalTable {
+  ChatSignalTable._(this._bc, this._bcOffset);
+  factory ChatSignalTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatSignalTable> reader = _ChatSignalTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get kind => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  String? get actorId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 6);
+  String? get actorHandle => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 8);
+  String? get note => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 10);
+  int get updatedAtMs => fbjs.readUint64(_bc, _bcOffset, 12, 0);
+
+  @override
+  String toString() {
+    return 'ChatSignalTable{kind: ${kind}, actorId: ${actorId}, actorHandle: ${actorHandle}, note: ${note}, updatedAtMs: ${updatedAtMs}}';
+  }
+}
+
+class _ChatSignalTableReader extends fb.TableReader<ChatSignalTable> {
+  const _ChatSignalTableReader();
+
+  @override
+  ChatSignalTable createObject(fb.BufferContext bc, int offset) => 
+    ChatSignalTable._(bc, offset);
+}
+
+class ChatSignalTableBuilder {
+  ChatSignalTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(5);
+  }
+
+  int addKindOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addActorIdOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addActorHandleOffset(int? offset) {
+    fbBuilder.addOffset(2, offset);
+    return fbBuilder.offset;
+  }
+  int addNoteOffset(int? offset) {
+    fbBuilder.addOffset(3, offset);
+    return fbBuilder.offset;
+  }
+  int addUpdatedAtMs(int? updatedAtMs) {
+    fbjs.addUint64(fbBuilder, 4, updatedAtMs);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatSignalTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _kind;
+  final String? _actorId;
+  final String? _actorHandle;
+  final String? _note;
+  final int? _updatedAtMs;
+
+  ChatSignalTableObjectBuilder({
+    String? kind,
+    String? actorId,
+    String? actorHandle,
+    String? note,
+    int? updatedAtMs,
+  })
+      : _kind = kind,
+        _actorId = actorId,
+        _actorHandle = actorHandle,
+        _note = note,
+        _updatedAtMs = updatedAtMs;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? kindOffset = _kind == null ? null
+        : fbBuilder.writeString(_kind!);
+    final int? actorIdOffset = _actorId == null ? null
+        : fbBuilder.writeString(_actorId!);
+    final int? actorHandleOffset = _actorHandle == null ? null
+        : fbBuilder.writeString(_actorHandle!);
+    final int? noteOffset = _note == null ? null
+        : fbBuilder.writeString(_note!);
+    fbBuilder.startTable(5);
+    fbBuilder.addOffset(0, kindOffset);
+    fbBuilder.addOffset(1, actorIdOffset);
+    fbBuilder.addOffset(2, actorHandleOffset);
+    fbBuilder.addOffset(3, noteOffset);
+    fbjs.addUint64(fbBuilder, 4, _updatedAtMs);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatMessageTable {
+  ChatMessageTable._(this._bc, this._bcOffset);
+  factory ChatMessageTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatMessageTable> reader = _ChatMessageTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  int get id => fbjs.readUint64(_bc, _bcOffset, 4, 0);
+  String? get channelId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 6);
+  bool get hasThreadRootId => const fb.BoolReader().vTableGet(_bc, _bcOffset, 8, false);
+  int get threadRootId => fbjs.readUint64(_bc, _bcOffset, 10, 0);
+  bool get alsoBroadcastToChannel => const fb.BoolReader().vTableGet(_bc, _bcOffset, 12, false);
+  String? get authorId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 14);
+  String? get authorHandle => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 16);
+  ChatAuthorKind get authorKind => ChatAuthorKind.fromValue(const fb.Int8Reader().vTableGet(_bc, _bcOffset, 18, 0));
+  String? get authorSessionId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 20);
+  String? get body => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 22);
+  List<ChatMentionTable>? get mentions => const fb.ListReader<ChatMentionTable>(ChatMentionTable.reader).vTableGetNullable(_bc, _bcOffset, 24);
+  List<ChatSignalTable>? get signals => const fb.ListReader<ChatSignalTable>(ChatSignalTable.reader).vTableGetNullable(_bc, _bcOffset, 26);
+  int get replyCount => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 28, 0);
+  bool get hasLatestReplyAtMs => const fb.BoolReader().vTableGet(_bc, _bcOffset, 30, false);
+  int get latestReplyAtMs => fbjs.readUint64(_bc, _bcOffset, 32, 0);
+  int get createdAtMs => fbjs.readUint64(_bc, _bcOffset, 34, 0);
+
+  @override
+  String toString() {
+    return 'ChatMessageTable{id: ${id}, channelId: ${channelId}, hasThreadRootId: ${hasThreadRootId}, threadRootId: ${threadRootId}, alsoBroadcastToChannel: ${alsoBroadcastToChannel}, authorId: ${authorId}, authorHandle: ${authorHandle}, authorKind: ${authorKind}, authorSessionId: ${authorSessionId}, body: ${body}, mentions: ${mentions}, signals: ${signals}, replyCount: ${replyCount}, hasLatestReplyAtMs: ${hasLatestReplyAtMs}, latestReplyAtMs: ${latestReplyAtMs}, createdAtMs: ${createdAtMs}}';
+  }
+}
+
+class _ChatMessageTableReader extends fb.TableReader<ChatMessageTable> {
+  const _ChatMessageTableReader();
+
+  @override
+  ChatMessageTable createObject(fb.BufferContext bc, int offset) => 
+    ChatMessageTable._(bc, offset);
+}
+
+class ChatMessageTableBuilder {
+  ChatMessageTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(16);
+  }
+
+  int addId(int? id) {
+    fbjs.addUint64(fbBuilder, 0, id);
+    return fbBuilder.offset;
+  }
+  int addChannelIdOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addHasThreadRootId(bool? hasThreadRootId) {
+    fbBuilder.addBool(2, hasThreadRootId);
+    return fbBuilder.offset;
+  }
+  int addThreadRootId(int? threadRootId) {
+    fbjs.addUint64(fbBuilder, 3, threadRootId);
+    return fbBuilder.offset;
+  }
+  int addAlsoBroadcastToChannel(bool? alsoBroadcastToChannel) {
+    fbBuilder.addBool(4, alsoBroadcastToChannel);
+    return fbBuilder.offset;
+  }
+  int addAuthorIdOffset(int? offset) {
+    fbBuilder.addOffset(5, offset);
+    return fbBuilder.offset;
+  }
+  int addAuthorHandleOffset(int? offset) {
+    fbBuilder.addOffset(6, offset);
+    return fbBuilder.offset;
+  }
+  int addAuthorKind(ChatAuthorKind? authorKind) {
+    fbBuilder.addInt8(7, authorKind?.value);
+    return fbBuilder.offset;
+  }
+  int addAuthorSessionIdOffset(int? offset) {
+    fbBuilder.addOffset(8, offset);
+    return fbBuilder.offset;
+  }
+  int addBodyOffset(int? offset) {
+    fbBuilder.addOffset(9, offset);
+    return fbBuilder.offset;
+  }
+  int addMentionsOffset(int? offset) {
+    fbBuilder.addOffset(10, offset);
+    return fbBuilder.offset;
+  }
+  int addSignalsOffset(int? offset) {
+    fbBuilder.addOffset(11, offset);
+    return fbBuilder.offset;
+  }
+  int addReplyCount(int? replyCount) {
+    fbBuilder.addUint32(12, replyCount);
+    return fbBuilder.offset;
+  }
+  int addHasLatestReplyAtMs(bool? hasLatestReplyAtMs) {
+    fbBuilder.addBool(13, hasLatestReplyAtMs);
+    return fbBuilder.offset;
+  }
+  int addLatestReplyAtMs(int? latestReplyAtMs) {
+    fbjs.addUint64(fbBuilder, 14, latestReplyAtMs);
+    return fbBuilder.offset;
+  }
+  int addCreatedAtMs(int? createdAtMs) {
+    fbjs.addUint64(fbBuilder, 15, createdAtMs);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatMessageTableObjectBuilder extends fb.ObjectBuilder {
+  final int? _id;
+  final String? _channelId;
+  final bool? _hasThreadRootId;
+  final int? _threadRootId;
+  final bool? _alsoBroadcastToChannel;
+  final String? _authorId;
+  final String? _authorHandle;
+  final ChatAuthorKind? _authorKind;
+  final String? _authorSessionId;
+  final String? _body;
+  final List<ChatMentionTableObjectBuilder>? _mentions;
+  final List<ChatSignalTableObjectBuilder>? _signals;
+  final int? _replyCount;
+  final bool? _hasLatestReplyAtMs;
+  final int? _latestReplyAtMs;
+  final int? _createdAtMs;
+
+  ChatMessageTableObjectBuilder({
+    int? id,
+    String? channelId,
+    bool? hasThreadRootId,
+    int? threadRootId,
+    bool? alsoBroadcastToChannel,
+    String? authorId,
+    String? authorHandle,
+    ChatAuthorKind? authorKind,
+    String? authorSessionId,
+    String? body,
+    List<ChatMentionTableObjectBuilder>? mentions,
+    List<ChatSignalTableObjectBuilder>? signals,
+    int? replyCount,
+    bool? hasLatestReplyAtMs,
+    int? latestReplyAtMs,
+    int? createdAtMs,
+  })
+      : _id = id,
+        _channelId = channelId,
+        _hasThreadRootId = hasThreadRootId,
+        _threadRootId = threadRootId,
+        _alsoBroadcastToChannel = alsoBroadcastToChannel,
+        _authorId = authorId,
+        _authorHandle = authorHandle,
+        _authorKind = authorKind,
+        _authorSessionId = authorSessionId,
+        _body = body,
+        _mentions = mentions,
+        _signals = signals,
+        _replyCount = replyCount,
+        _hasLatestReplyAtMs = hasLatestReplyAtMs,
+        _latestReplyAtMs = latestReplyAtMs,
+        _createdAtMs = createdAtMs;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? channelIdOffset = _channelId == null ? null
+        : fbBuilder.writeString(_channelId!);
+    final int? authorIdOffset = _authorId == null ? null
+        : fbBuilder.writeString(_authorId!);
+    final int? authorHandleOffset = _authorHandle == null ? null
+        : fbBuilder.writeString(_authorHandle!);
+    final int? authorSessionIdOffset = _authorSessionId == null ? null
+        : fbBuilder.writeString(_authorSessionId!);
+    final int? bodyOffset = _body == null ? null
+        : fbBuilder.writeString(_body!);
+    final int? mentionsOffset = _mentions == null ? null
+        : fbBuilder.writeList(_mentions!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    final int? signalsOffset = _signals == null ? null
+        : fbBuilder.writeList(_signals!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    fbBuilder.startTable(16);
+    fbjs.addUint64(fbBuilder, 0, _id);
+    fbBuilder.addOffset(1, channelIdOffset);
+    fbBuilder.addBool(2, _hasThreadRootId);
+    fbjs.addUint64(fbBuilder, 3, _threadRootId);
+    fbBuilder.addBool(4, _alsoBroadcastToChannel);
+    fbBuilder.addOffset(5, authorIdOffset);
+    fbBuilder.addOffset(6, authorHandleOffset);
+    fbBuilder.addInt8(7, _authorKind?.value);
+    fbBuilder.addOffset(8, authorSessionIdOffset);
+    fbBuilder.addOffset(9, bodyOffset);
+    fbBuilder.addOffset(10, mentionsOffset);
+    fbBuilder.addOffset(11, signalsOffset);
+    fbBuilder.addUint32(12, _replyCount);
+    fbBuilder.addBool(13, _hasLatestReplyAtMs);
+    fbjs.addUint64(fbBuilder, 14, _latestReplyAtMs);
+    fbjs.addUint64(fbBuilder, 15, _createdAtMs);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatRegisterProfileRequestTable {
+  ChatRegisterProfileRequestTable._(this._bc, this._bcOffset);
+  factory ChatRegisterProfileRequestTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatRegisterProfileRequestTable> reader = _ChatRegisterProfileRequestTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  ChatActorSpecTable? get actor => ChatActorSpecTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+  String? get handle => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 6);
+  String? get role => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 8);
+  bool get hasRole => const fb.BoolReader().vTableGet(_bc, _bcOffset, 10, false);
+
+  @override
+  String toString() {
+    return 'ChatRegisterProfileRequestTable{actor: ${actor}, handle: ${handle}, role: ${role}, hasRole: ${hasRole}}';
+  }
+}
+
+class _ChatRegisterProfileRequestTableReader extends fb.TableReader<ChatRegisterProfileRequestTable> {
+  const _ChatRegisterProfileRequestTableReader();
+
+  @override
+  ChatRegisterProfileRequestTable createObject(fb.BufferContext bc, int offset) => 
+    ChatRegisterProfileRequestTable._(bc, offset);
+}
+
+class ChatRegisterProfileRequestTableBuilder {
+  ChatRegisterProfileRequestTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(4);
+  }
+
+  int addActorOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addHandleOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addRoleOffset(int? offset) {
+    fbBuilder.addOffset(2, offset);
+    return fbBuilder.offset;
+  }
+  int addHasRole(bool? hasRole) {
+    fbBuilder.addBool(3, hasRole);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatRegisterProfileRequestTableObjectBuilder extends fb.ObjectBuilder {
+  final ChatActorSpecTableObjectBuilder? _actor;
+  final String? _handle;
+  final String? _role;
+  final bool? _hasRole;
+
+  ChatRegisterProfileRequestTableObjectBuilder({
+    ChatActorSpecTableObjectBuilder? actor,
+    String? handle,
+    String? role,
+    bool? hasRole,
+  })
+      : _actor = actor,
+        _handle = handle,
+        _role = role,
+        _hasRole = hasRole;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? actorOffset = _actor?.getOrCreateOffset(fbBuilder);
+    final int? handleOffset = _handle == null ? null
+        : fbBuilder.writeString(_handle!);
+    final int? roleOffset = _role == null ? null
+        : fbBuilder.writeString(_role!);
+    fbBuilder.startTable(4);
+    fbBuilder.addOffset(0, actorOffset);
+    fbBuilder.addOffset(1, handleOffset);
+    fbBuilder.addOffset(2, roleOffset);
+    fbBuilder.addBool(3, _hasRole);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatListMembersRequestTable {
+  ChatListMembersRequestTable._(this._bc, this._bcOffset);
+  factory ChatListMembersRequestTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatListMembersRequestTable> reader = _ChatListMembersRequestTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+
+  @override
+  String toString() {
+    return 'ChatListMembersRequestTable{}';
+  }
+}
+
+class _ChatListMembersRequestTableReader extends fb.TableReader<ChatListMembersRequestTable> {
+  const _ChatListMembersRequestTableReader();
+
+  @override
+  ChatListMembersRequestTable createObject(fb.BufferContext bc, int offset) => 
+    ChatListMembersRequestTable._(bc, offset);
+}
+
+class ChatListMembersRequestTableObjectBuilder extends fb.ObjectBuilder {
+
+  ChatListMembersRequestTableObjectBuilder();
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    fbBuilder.startTable(0);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatListChannelsRequestTable {
+  ChatListChannelsRequestTable._(this._bc, this._bcOffset);
+  factory ChatListChannelsRequestTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatListChannelsRequestTable> reader = _ChatListChannelsRequestTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  ChatActorSpecTable? get viewer => ChatActorSpecTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+  bool get includeArchived => const fb.BoolReader().vTableGet(_bc, _bcOffset, 6, false);
+
+  @override
+  String toString() {
+    return 'ChatListChannelsRequestTable{viewer: ${viewer}, includeArchived: ${includeArchived}}';
+  }
+}
+
+class _ChatListChannelsRequestTableReader extends fb.TableReader<ChatListChannelsRequestTable> {
+  const _ChatListChannelsRequestTableReader();
+
+  @override
+  ChatListChannelsRequestTable createObject(fb.BufferContext bc, int offset) => 
+    ChatListChannelsRequestTable._(bc, offset);
+}
+
+class ChatListChannelsRequestTableBuilder {
+  ChatListChannelsRequestTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(2);
+  }
+
+  int addViewerOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addIncludeArchived(bool? includeArchived) {
+    fbBuilder.addBool(1, includeArchived);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatListChannelsRequestTableObjectBuilder extends fb.ObjectBuilder {
+  final ChatActorSpecTableObjectBuilder? _viewer;
+  final bool? _includeArchived;
+
+  ChatListChannelsRequestTableObjectBuilder({
+    ChatActorSpecTableObjectBuilder? viewer,
+    bool? includeArchived,
+  })
+      : _viewer = viewer,
+        _includeArchived = includeArchived;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? viewerOffset = _viewer?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(2);
+    fbBuilder.addOffset(0, viewerOffset);
+    fbBuilder.addBool(1, _includeArchived);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatCreateChannelRequestTable {
+  ChatCreateChannelRequestTable._(this._bc, this._bcOffset);
+  factory ChatCreateChannelRequestTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatCreateChannelRequestTable> reader = _ChatCreateChannelRequestTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get name => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  bool get hasKind => const fb.BoolReader().vTableGet(_bc, _bcOffset, 6, false);
+  ChatChannelKind get kind => ChatChannelKind.fromValue(const fb.Int8Reader().vTableGet(_bc, _bcOffset, 8, 0));
+  String? get topic => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 10);
+  ChatActorSpecTable? get creator => ChatActorSpecTable.reader.vTableGetNullable(_bc, _bcOffset, 12);
+  List<String>? get memberTargets => const fb.ListReader<String>(fb.StringReader()).vTableGetNullable(_bc, _bcOffset, 14);
+
+  @override
+  String toString() {
+    return 'ChatCreateChannelRequestTable{name: ${name}, hasKind: ${hasKind}, kind: ${kind}, topic: ${topic}, creator: ${creator}, memberTargets: ${memberTargets}}';
+  }
+}
+
+class _ChatCreateChannelRequestTableReader extends fb.TableReader<ChatCreateChannelRequestTable> {
+  const _ChatCreateChannelRequestTableReader();
+
+  @override
+  ChatCreateChannelRequestTable createObject(fb.BufferContext bc, int offset) => 
+    ChatCreateChannelRequestTable._(bc, offset);
+}
+
+class ChatCreateChannelRequestTableBuilder {
+  ChatCreateChannelRequestTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(6);
+  }
+
+  int addNameOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addHasKind(bool? hasKind) {
+    fbBuilder.addBool(1, hasKind);
+    return fbBuilder.offset;
+  }
+  int addKind(ChatChannelKind? kind) {
+    fbBuilder.addInt8(2, kind?.value);
+    return fbBuilder.offset;
+  }
+  int addTopicOffset(int? offset) {
+    fbBuilder.addOffset(3, offset);
+    return fbBuilder.offset;
+  }
+  int addCreatorOffset(int? offset) {
+    fbBuilder.addOffset(4, offset);
+    return fbBuilder.offset;
+  }
+  int addMemberTargetsOffset(int? offset) {
+    fbBuilder.addOffset(5, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatCreateChannelRequestTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _name;
+  final bool? _hasKind;
+  final ChatChannelKind? _kind;
+  final String? _topic;
+  final ChatActorSpecTableObjectBuilder? _creator;
+  final List<String>? _memberTargets;
+
+  ChatCreateChannelRequestTableObjectBuilder({
+    String? name,
+    bool? hasKind,
+    ChatChannelKind? kind,
+    String? topic,
+    ChatActorSpecTableObjectBuilder? creator,
+    List<String>? memberTargets,
+  })
+      : _name = name,
+        _hasKind = hasKind,
+        _kind = kind,
+        _topic = topic,
+        _creator = creator,
+        _memberTargets = memberTargets;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? nameOffset = _name == null ? null
+        : fbBuilder.writeString(_name!);
+    final int? topicOffset = _topic == null ? null
+        : fbBuilder.writeString(_topic!);
+    final int? creatorOffset = _creator?.getOrCreateOffset(fbBuilder);
+    final int? memberTargetsOffset = _memberTargets == null ? null
+        : fbBuilder.writeList(_memberTargets!.map(fbBuilder.writeString).toList());
+    fbBuilder.startTable(6);
+    fbBuilder.addOffset(0, nameOffset);
+    fbBuilder.addBool(1, _hasKind);
+    fbBuilder.addInt8(2, _kind?.value);
+    fbBuilder.addOffset(3, topicOffset);
+    fbBuilder.addOffset(4, creatorOffset);
+    fbBuilder.addOffset(5, memberTargetsOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatOpenDmRequestTable {
+  ChatOpenDmRequestTable._(this._bc, this._bcOffset);
+  factory ChatOpenDmRequestTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatOpenDmRequestTable> reader = _ChatOpenDmRequestTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  ChatActorSpecTable? get requester => ChatActorSpecTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+  List<String>? get targets => const fb.ListReader<String>(fb.StringReader()).vTableGetNullable(_bc, _bcOffset, 6);
+
+  @override
+  String toString() {
+    return 'ChatOpenDmRequestTable{requester: ${requester}, targets: ${targets}}';
+  }
+}
+
+class _ChatOpenDmRequestTableReader extends fb.TableReader<ChatOpenDmRequestTable> {
+  const _ChatOpenDmRequestTableReader();
+
+  @override
+  ChatOpenDmRequestTable createObject(fb.BufferContext bc, int offset) => 
+    ChatOpenDmRequestTable._(bc, offset);
+}
+
+class ChatOpenDmRequestTableBuilder {
+  ChatOpenDmRequestTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(2);
+  }
+
+  int addRequesterOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addTargetsOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatOpenDmRequestTableObjectBuilder extends fb.ObjectBuilder {
+  final ChatActorSpecTableObjectBuilder? _requester;
+  final List<String>? _targets;
+
+  ChatOpenDmRequestTableObjectBuilder({
+    ChatActorSpecTableObjectBuilder? requester,
+    List<String>? targets,
+  })
+      : _requester = requester,
+        _targets = targets;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? requesterOffset = _requester?.getOrCreateOffset(fbBuilder);
+    final int? targetsOffset = _targets == null ? null
+        : fbBuilder.writeList(_targets!.map(fbBuilder.writeString).toList());
+    fbBuilder.startTable(2);
+    fbBuilder.addOffset(0, requesterOffset);
+    fbBuilder.addOffset(1, targetsOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatJoinLeaveChannelRequestTable {
+  ChatJoinLeaveChannelRequestTable._(this._bc, this._bcOffset);
+  factory ChatJoinLeaveChannelRequestTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatJoinLeaveChannelRequestTable> reader = _ChatJoinLeaveChannelRequestTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get channelId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  ChatActorSpecTable? get actor => ChatActorSpecTable.reader.vTableGetNullable(_bc, _bcOffset, 6);
+  bool get join => const fb.BoolReader().vTableGet(_bc, _bcOffset, 8, false);
+
+  @override
+  String toString() {
+    return 'ChatJoinLeaveChannelRequestTable{channelId: ${channelId}, actor: ${actor}, join: ${join}}';
+  }
+}
+
+class _ChatJoinLeaveChannelRequestTableReader extends fb.TableReader<ChatJoinLeaveChannelRequestTable> {
+  const _ChatJoinLeaveChannelRequestTableReader();
+
+  @override
+  ChatJoinLeaveChannelRequestTable createObject(fb.BufferContext bc, int offset) => 
+    ChatJoinLeaveChannelRequestTable._(bc, offset);
+}
+
+class ChatJoinLeaveChannelRequestTableBuilder {
+  ChatJoinLeaveChannelRequestTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(3);
+  }
+
+  int addChannelIdOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addActorOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addJoin(bool? join) {
+    fbBuilder.addBool(2, join);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatJoinLeaveChannelRequestTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _channelId;
+  final ChatActorSpecTableObjectBuilder? _actor;
+  final bool? _join;
+
+  ChatJoinLeaveChannelRequestTableObjectBuilder({
+    String? channelId,
+    ChatActorSpecTableObjectBuilder? actor,
+    bool? join,
+  })
+      : _channelId = channelId,
+        _actor = actor,
+        _join = join;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? channelIdOffset = _channelId == null ? null
+        : fbBuilder.writeString(_channelId!);
+    final int? actorOffset = _actor?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(3);
+    fbBuilder.addOffset(0, channelIdOffset);
+    fbBuilder.addOffset(1, actorOffset);
+    fbBuilder.addBool(2, _join);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatSendMessageRequestTable {
+  ChatSendMessageRequestTable._(this._bc, this._bcOffset);
+  factory ChatSendMessageRequestTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatSendMessageRequestTable> reader = _ChatSendMessageRequestTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get channelId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  bool get hasThreadRootId => const fb.BoolReader().vTableGet(_bc, _bcOffset, 6, false);
+  int get threadRootId => fbjs.readUint64(_bc, _bcOffset, 8, 0);
+  bool get alsoBroadcastToChannel => const fb.BoolReader().vTableGet(_bc, _bcOffset, 10, false);
+  ChatActorSpecTable? get sender => ChatActorSpecTable.reader.vTableGetNullable(_bc, _bcOffset, 12);
+  String? get body => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 14);
+  List<String>? get mentions => const fb.ListReader<String>(fb.StringReader()).vTableGetNullable(_bc, _bcOffset, 16);
+  bool get hasWake => const fb.BoolReader().vTableGet(_bc, _bcOffset, 18, false);
+  bool get wake => const fb.BoolReader().vTableGet(_bc, _bcOffset, 20, false);
+
+  @override
+  String toString() {
+    return 'ChatSendMessageRequestTable{channelId: ${channelId}, hasThreadRootId: ${hasThreadRootId}, threadRootId: ${threadRootId}, alsoBroadcastToChannel: ${alsoBroadcastToChannel}, sender: ${sender}, body: ${body}, mentions: ${mentions}, hasWake: ${hasWake}, wake: ${wake}}';
+  }
+}
+
+class _ChatSendMessageRequestTableReader extends fb.TableReader<ChatSendMessageRequestTable> {
+  const _ChatSendMessageRequestTableReader();
+
+  @override
+  ChatSendMessageRequestTable createObject(fb.BufferContext bc, int offset) => 
+    ChatSendMessageRequestTable._(bc, offset);
+}
+
+class ChatSendMessageRequestTableBuilder {
+  ChatSendMessageRequestTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(9);
+  }
+
+  int addChannelIdOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addHasThreadRootId(bool? hasThreadRootId) {
+    fbBuilder.addBool(1, hasThreadRootId);
+    return fbBuilder.offset;
+  }
+  int addThreadRootId(int? threadRootId) {
+    fbjs.addUint64(fbBuilder, 2, threadRootId);
+    return fbBuilder.offset;
+  }
+  int addAlsoBroadcastToChannel(bool? alsoBroadcastToChannel) {
+    fbBuilder.addBool(3, alsoBroadcastToChannel);
+    return fbBuilder.offset;
+  }
+  int addSenderOffset(int? offset) {
+    fbBuilder.addOffset(4, offset);
+    return fbBuilder.offset;
+  }
+  int addBodyOffset(int? offset) {
+    fbBuilder.addOffset(5, offset);
+    return fbBuilder.offset;
+  }
+  int addMentionsOffset(int? offset) {
+    fbBuilder.addOffset(6, offset);
+    return fbBuilder.offset;
+  }
+  int addHasWake(bool? hasWake) {
+    fbBuilder.addBool(7, hasWake);
+    return fbBuilder.offset;
+  }
+  int addWake(bool? wake) {
+    fbBuilder.addBool(8, wake);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatSendMessageRequestTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _channelId;
+  final bool? _hasThreadRootId;
+  final int? _threadRootId;
+  final bool? _alsoBroadcastToChannel;
+  final ChatActorSpecTableObjectBuilder? _sender;
+  final String? _body;
+  final List<String>? _mentions;
+  final bool? _hasWake;
+  final bool? _wake;
+
+  ChatSendMessageRequestTableObjectBuilder({
+    String? channelId,
+    bool? hasThreadRootId,
+    int? threadRootId,
+    bool? alsoBroadcastToChannel,
+    ChatActorSpecTableObjectBuilder? sender,
+    String? body,
+    List<String>? mentions,
+    bool? hasWake,
+    bool? wake,
+  })
+      : _channelId = channelId,
+        _hasThreadRootId = hasThreadRootId,
+        _threadRootId = threadRootId,
+        _alsoBroadcastToChannel = alsoBroadcastToChannel,
+        _sender = sender,
+        _body = body,
+        _mentions = mentions,
+        _hasWake = hasWake,
+        _wake = wake;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? channelIdOffset = _channelId == null ? null
+        : fbBuilder.writeString(_channelId!);
+    final int? senderOffset = _sender?.getOrCreateOffset(fbBuilder);
+    final int? bodyOffset = _body == null ? null
+        : fbBuilder.writeString(_body!);
+    final int? mentionsOffset = _mentions == null ? null
+        : fbBuilder.writeList(_mentions!.map(fbBuilder.writeString).toList());
+    fbBuilder.startTable(9);
+    fbBuilder.addOffset(0, channelIdOffset);
+    fbBuilder.addBool(1, _hasThreadRootId);
+    fbjs.addUint64(fbBuilder, 2, _threadRootId);
+    fbBuilder.addBool(3, _alsoBroadcastToChannel);
+    fbBuilder.addOffset(4, senderOffset);
+    fbBuilder.addOffset(5, bodyOffset);
+    fbBuilder.addOffset(6, mentionsOffset);
+    fbBuilder.addBool(7, _hasWake);
+    fbBuilder.addBool(8, _wake);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatReadMessagesRequestTable {
+  ChatReadMessagesRequestTable._(this._bc, this._bcOffset);
+  factory ChatReadMessagesRequestTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatReadMessagesRequestTable> reader = _ChatReadMessagesRequestTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get channelId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  bool get hasThreadRootId => const fb.BoolReader().vTableGet(_bc, _bcOffset, 6, false);
+  int get threadRootId => fbjs.readUint64(_bc, _bcOffset, 8, 0);
+  ChatActorSpecTable? get viewer => ChatActorSpecTable.reader.vTableGetNullable(_bc, _bcOffset, 10);
+  bool get hasAfterId => const fb.BoolReader().vTableGet(_bc, _bcOffset, 12, false);
+  int get afterId => fbjs.readUint64(_bc, _bcOffset, 14, 0);
+  bool get hasBeforeId => const fb.BoolReader().vTableGet(_bc, _bcOffset, 16, false);
+  int get beforeId => fbjs.readUint64(_bc, _bcOffset, 18, 0);
+  bool get unreadOnly => const fb.BoolReader().vTableGet(_bc, _bcOffset, 20, false);
+  int get limit => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 22, 0);
+  bool get markRead => const fb.BoolReader().vTableGet(_bc, _bcOffset, 24, false);
+  bool get hasLimit => const fb.BoolReader().vTableGet(_bc, _bcOffset, 26, false);
+
+  @override
+  String toString() {
+    return 'ChatReadMessagesRequestTable{channelId: ${channelId}, hasThreadRootId: ${hasThreadRootId}, threadRootId: ${threadRootId}, viewer: ${viewer}, hasAfterId: ${hasAfterId}, afterId: ${afterId}, hasBeforeId: ${hasBeforeId}, beforeId: ${beforeId}, unreadOnly: ${unreadOnly}, limit: ${limit}, markRead: ${markRead}, hasLimit: ${hasLimit}}';
+  }
+}
+
+class _ChatReadMessagesRequestTableReader extends fb.TableReader<ChatReadMessagesRequestTable> {
+  const _ChatReadMessagesRequestTableReader();
+
+  @override
+  ChatReadMessagesRequestTable createObject(fb.BufferContext bc, int offset) => 
+    ChatReadMessagesRequestTable._(bc, offset);
+}
+
+class ChatReadMessagesRequestTableBuilder {
+  ChatReadMessagesRequestTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(12);
+  }
+
+  int addChannelIdOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addHasThreadRootId(bool? hasThreadRootId) {
+    fbBuilder.addBool(1, hasThreadRootId);
+    return fbBuilder.offset;
+  }
+  int addThreadRootId(int? threadRootId) {
+    fbjs.addUint64(fbBuilder, 2, threadRootId);
+    return fbBuilder.offset;
+  }
+  int addViewerOffset(int? offset) {
+    fbBuilder.addOffset(3, offset);
+    return fbBuilder.offset;
+  }
+  int addHasAfterId(bool? hasAfterId) {
+    fbBuilder.addBool(4, hasAfterId);
+    return fbBuilder.offset;
+  }
+  int addAfterId(int? afterId) {
+    fbjs.addUint64(fbBuilder, 5, afterId);
+    return fbBuilder.offset;
+  }
+  int addHasBeforeId(bool? hasBeforeId) {
+    fbBuilder.addBool(6, hasBeforeId);
+    return fbBuilder.offset;
+  }
+  int addBeforeId(int? beforeId) {
+    fbjs.addUint64(fbBuilder, 7, beforeId);
+    return fbBuilder.offset;
+  }
+  int addUnreadOnly(bool? unreadOnly) {
+    fbBuilder.addBool(8, unreadOnly);
+    return fbBuilder.offset;
+  }
+  int addLimit(int? limit) {
+    fbBuilder.addUint32(9, limit);
+    return fbBuilder.offset;
+  }
+  int addMarkRead(bool? markRead) {
+    fbBuilder.addBool(10, markRead);
+    return fbBuilder.offset;
+  }
+  int addHasLimit(bool? hasLimit) {
+    fbBuilder.addBool(11, hasLimit);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatReadMessagesRequestTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _channelId;
+  final bool? _hasThreadRootId;
+  final int? _threadRootId;
+  final ChatActorSpecTableObjectBuilder? _viewer;
+  final bool? _hasAfterId;
+  final int? _afterId;
+  final bool? _hasBeforeId;
+  final int? _beforeId;
+  final bool? _unreadOnly;
+  final int? _limit;
+  final bool? _markRead;
+  final bool? _hasLimit;
+
+  ChatReadMessagesRequestTableObjectBuilder({
+    String? channelId,
+    bool? hasThreadRootId,
+    int? threadRootId,
+    ChatActorSpecTableObjectBuilder? viewer,
+    bool? hasAfterId,
+    int? afterId,
+    bool? hasBeforeId,
+    int? beforeId,
+    bool? unreadOnly,
+    int? limit,
+    bool? markRead,
+    bool? hasLimit,
+  })
+      : _channelId = channelId,
+        _hasThreadRootId = hasThreadRootId,
+        _threadRootId = threadRootId,
+        _viewer = viewer,
+        _hasAfterId = hasAfterId,
+        _afterId = afterId,
+        _hasBeforeId = hasBeforeId,
+        _beforeId = beforeId,
+        _unreadOnly = unreadOnly,
+        _limit = limit,
+        _markRead = markRead,
+        _hasLimit = hasLimit;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? channelIdOffset = _channelId == null ? null
+        : fbBuilder.writeString(_channelId!);
+    final int? viewerOffset = _viewer?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(12);
+    fbBuilder.addOffset(0, channelIdOffset);
+    fbBuilder.addBool(1, _hasThreadRootId);
+    fbjs.addUint64(fbBuilder, 2, _threadRootId);
+    fbBuilder.addOffset(3, viewerOffset);
+    fbBuilder.addBool(4, _hasAfterId);
+    fbjs.addUint64(fbBuilder, 5, _afterId);
+    fbBuilder.addBool(6, _hasBeforeId);
+    fbjs.addUint64(fbBuilder, 7, _beforeId);
+    fbBuilder.addBool(8, _unreadOnly);
+    fbBuilder.addUint32(9, _limit);
+    fbBuilder.addBool(10, _markRead);
+    fbBuilder.addBool(11, _hasLimit);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatSignalRequestTable {
+  ChatSignalRequestTable._(this._bc, this._bcOffset);
+  factory ChatSignalRequestTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatSignalRequestTable> reader = _ChatSignalRequestTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get channelId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  int get messageId => fbjs.readUint64(_bc, _bcOffset, 6, 0);
+  ChatActorSpecTable? get actor => ChatActorSpecTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+  String? get signal => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 10);
+  String? get note => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 12);
+  bool get remove => const fb.BoolReader().vTableGet(_bc, _bcOffset, 14, false);
+  bool get exclusiveClaim => const fb.BoolReader().vTableGet(_bc, _bcOffset, 16, false);
+
+  @override
+  String toString() {
+    return 'ChatSignalRequestTable{channelId: ${channelId}, messageId: ${messageId}, actor: ${actor}, signal: ${signal}, note: ${note}, remove: ${remove}, exclusiveClaim: ${exclusiveClaim}}';
+  }
+}
+
+class _ChatSignalRequestTableReader extends fb.TableReader<ChatSignalRequestTable> {
+  const _ChatSignalRequestTableReader();
+
+  @override
+  ChatSignalRequestTable createObject(fb.BufferContext bc, int offset) => 
+    ChatSignalRequestTable._(bc, offset);
+}
+
+class ChatSignalRequestTableBuilder {
+  ChatSignalRequestTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(7);
+  }
+
+  int addChannelIdOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addMessageId(int? messageId) {
+    fbjs.addUint64(fbBuilder, 1, messageId);
+    return fbBuilder.offset;
+  }
+  int addActorOffset(int? offset) {
+    fbBuilder.addOffset(2, offset);
+    return fbBuilder.offset;
+  }
+  int addSignalOffset(int? offset) {
+    fbBuilder.addOffset(3, offset);
+    return fbBuilder.offset;
+  }
+  int addNoteOffset(int? offset) {
+    fbBuilder.addOffset(4, offset);
+    return fbBuilder.offset;
+  }
+  int addRemove(bool? remove) {
+    fbBuilder.addBool(5, remove);
+    return fbBuilder.offset;
+  }
+  int addExclusiveClaim(bool? exclusiveClaim) {
+    fbBuilder.addBool(6, exclusiveClaim);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatSignalRequestTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _channelId;
+  final int? _messageId;
+  final ChatActorSpecTableObjectBuilder? _actor;
+  final String? _signal;
+  final String? _note;
+  final bool? _remove;
+  final bool? _exclusiveClaim;
+
+  ChatSignalRequestTableObjectBuilder({
+    String? channelId,
+    int? messageId,
+    ChatActorSpecTableObjectBuilder? actor,
+    String? signal,
+    String? note,
+    bool? remove,
+    bool? exclusiveClaim,
+  })
+      : _channelId = channelId,
+        _messageId = messageId,
+        _actor = actor,
+        _signal = signal,
+        _note = note,
+        _remove = remove,
+        _exclusiveClaim = exclusiveClaim;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? channelIdOffset = _channelId == null ? null
+        : fbBuilder.writeString(_channelId!);
+    final int? actorOffset = _actor?.getOrCreateOffset(fbBuilder);
+    final int? signalOffset = _signal == null ? null
+        : fbBuilder.writeString(_signal!);
+    final int? noteOffset = _note == null ? null
+        : fbBuilder.writeString(_note!);
+    fbBuilder.startTable(7);
+    fbBuilder.addOffset(0, channelIdOffset);
+    fbjs.addUint64(fbBuilder, 1, _messageId);
+    fbBuilder.addOffset(2, actorOffset);
+    fbBuilder.addOffset(3, signalOffset);
+    fbBuilder.addOffset(4, noteOffset);
+    fbBuilder.addBool(5, _remove);
+    fbBuilder.addBool(6, _exclusiveClaim);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatMarkReadRequestTable {
+  ChatMarkReadRequestTable._(this._bc, this._bcOffset);
+  factory ChatMarkReadRequestTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatMarkReadRequestTable> reader = _ChatMarkReadRequestTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get channelId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  ChatActorSpecTable? get viewer => ChatActorSpecTable.reader.vTableGetNullable(_bc, _bcOffset, 6);
+  bool get hasLastReadId => const fb.BoolReader().vTableGet(_bc, _bcOffset, 8, false);
+  int get lastReadId => fbjs.readUint64(_bc, _bcOffset, 10, 0);
+
+  @override
+  String toString() {
+    return 'ChatMarkReadRequestTable{channelId: ${channelId}, viewer: ${viewer}, hasLastReadId: ${hasLastReadId}, lastReadId: ${lastReadId}}';
+  }
+}
+
+class _ChatMarkReadRequestTableReader extends fb.TableReader<ChatMarkReadRequestTable> {
+  const _ChatMarkReadRequestTableReader();
+
+  @override
+  ChatMarkReadRequestTable createObject(fb.BufferContext bc, int offset) => 
+    ChatMarkReadRequestTable._(bc, offset);
+}
+
+class ChatMarkReadRequestTableBuilder {
+  ChatMarkReadRequestTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(4);
+  }
+
+  int addChannelIdOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addViewerOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addHasLastReadId(bool? hasLastReadId) {
+    fbBuilder.addBool(2, hasLastReadId);
+    return fbBuilder.offset;
+  }
+  int addLastReadId(int? lastReadId) {
+    fbjs.addUint64(fbBuilder, 3, lastReadId);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatMarkReadRequestTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _channelId;
+  final ChatActorSpecTableObjectBuilder? _viewer;
+  final bool? _hasLastReadId;
+  final int? _lastReadId;
+
+  ChatMarkReadRequestTableObjectBuilder({
+    String? channelId,
+    ChatActorSpecTableObjectBuilder? viewer,
+    bool? hasLastReadId,
+    int? lastReadId,
+  })
+      : _channelId = channelId,
+        _viewer = viewer,
+        _hasLastReadId = hasLastReadId,
+        _lastReadId = lastReadId;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? channelIdOffset = _channelId == null ? null
+        : fbBuilder.writeString(_channelId!);
+    final int? viewerOffset = _viewer?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(4);
+    fbBuilder.addOffset(0, channelIdOffset);
+    fbBuilder.addOffset(1, viewerOffset);
+    fbBuilder.addBool(2, _hasLastReadId);
+    fbjs.addUint64(fbBuilder, 3, _lastReadId);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatSearchRequestTable {
+  ChatSearchRequestTable._(this._bc, this._bcOffset);
+  factory ChatSearchRequestTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatSearchRequestTable> reader = _ChatSearchRequestTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get query => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  String? get channelId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 6);
+  String? get author => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 8);
+  String? get mention => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 10);
+  String? get signal => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 12);
+  bool get hasSinceMs => const fb.BoolReader().vTableGet(_bc, _bcOffset, 14, false);
+  int get sinceMs => fbjs.readUint64(_bc, _bcOffset, 16, 0);
+  int get limit => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 18, 0);
+  ChatActorSpecTable? get viewer => ChatActorSpecTable.reader.vTableGetNullable(_bc, _bcOffset, 20);
+  bool get hasLimit => const fb.BoolReader().vTableGet(_bc, _bcOffset, 22, false);
+
+  @override
+  String toString() {
+    return 'ChatSearchRequestTable{query: ${query}, channelId: ${channelId}, author: ${author}, mention: ${mention}, signal: ${signal}, hasSinceMs: ${hasSinceMs}, sinceMs: ${sinceMs}, limit: ${limit}, viewer: ${viewer}, hasLimit: ${hasLimit}}';
+  }
+}
+
+class _ChatSearchRequestTableReader extends fb.TableReader<ChatSearchRequestTable> {
+  const _ChatSearchRequestTableReader();
+
+  @override
+  ChatSearchRequestTable createObject(fb.BufferContext bc, int offset) => 
+    ChatSearchRequestTable._(bc, offset);
+}
+
+class ChatSearchRequestTableBuilder {
+  ChatSearchRequestTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(10);
+  }
+
+  int addQueryOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addChannelIdOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addAuthorOffset(int? offset) {
+    fbBuilder.addOffset(2, offset);
+    return fbBuilder.offset;
+  }
+  int addMentionOffset(int? offset) {
+    fbBuilder.addOffset(3, offset);
+    return fbBuilder.offset;
+  }
+  int addSignalOffset(int? offset) {
+    fbBuilder.addOffset(4, offset);
+    return fbBuilder.offset;
+  }
+  int addHasSinceMs(bool? hasSinceMs) {
+    fbBuilder.addBool(5, hasSinceMs);
+    return fbBuilder.offset;
+  }
+  int addSinceMs(int? sinceMs) {
+    fbjs.addUint64(fbBuilder, 6, sinceMs);
+    return fbBuilder.offset;
+  }
+  int addLimit(int? limit) {
+    fbBuilder.addUint32(7, limit);
+    return fbBuilder.offset;
+  }
+  int addViewerOffset(int? offset) {
+    fbBuilder.addOffset(8, offset);
+    return fbBuilder.offset;
+  }
+  int addHasLimit(bool? hasLimit) {
+    fbBuilder.addBool(9, hasLimit);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatSearchRequestTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _query;
+  final String? _channelId;
+  final String? _author;
+  final String? _mention;
+  final String? _signal;
+  final bool? _hasSinceMs;
+  final int? _sinceMs;
+  final int? _limit;
+  final ChatActorSpecTableObjectBuilder? _viewer;
+  final bool? _hasLimit;
+
+  ChatSearchRequestTableObjectBuilder({
+    String? query,
+    String? channelId,
+    String? author,
+    String? mention,
+    String? signal,
+    bool? hasSinceMs,
+    int? sinceMs,
+    int? limit,
+    ChatActorSpecTableObjectBuilder? viewer,
+    bool? hasLimit,
+  })
+      : _query = query,
+        _channelId = channelId,
+        _author = author,
+        _mention = mention,
+        _signal = signal,
+        _hasSinceMs = hasSinceMs,
+        _sinceMs = sinceMs,
+        _limit = limit,
+        _viewer = viewer,
+        _hasLimit = hasLimit;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? queryOffset = _query == null ? null
+        : fbBuilder.writeString(_query!);
+    final int? channelIdOffset = _channelId == null ? null
+        : fbBuilder.writeString(_channelId!);
+    final int? authorOffset = _author == null ? null
+        : fbBuilder.writeString(_author!);
+    final int? mentionOffset = _mention == null ? null
+        : fbBuilder.writeString(_mention!);
+    final int? signalOffset = _signal == null ? null
+        : fbBuilder.writeString(_signal!);
+    final int? viewerOffset = _viewer?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(10);
+    fbBuilder.addOffset(0, queryOffset);
+    fbBuilder.addOffset(1, channelIdOffset);
+    fbBuilder.addOffset(2, authorOffset);
+    fbBuilder.addOffset(3, mentionOffset);
+    fbBuilder.addOffset(4, signalOffset);
+    fbBuilder.addBool(5, _hasSinceMs);
+    fbjs.addUint64(fbBuilder, 6, _sinceMs);
+    fbBuilder.addUint32(7, _limit);
+    fbBuilder.addOffset(8, viewerOffset);
+    fbBuilder.addBool(9, _hasLimit);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
 class ClientMessage {
   ClientMessage._(this._bc, this._bcOffset);
   factory ClientMessage(List<int> bytes) {
@@ -4820,6 +7059,17 @@ class ClientMessage {
       case 34: return SyncTerminalRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
       case 35: return FetchTerminalRowsRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
       case 36: return AckTerminalSyncRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 37: return ChatRegisterProfileRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 38: return ChatListMembersRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 39: return ChatListChannelsRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 40: return ChatCreateChannelRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 41: return ChatOpenDmRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 42: return ChatJoinLeaveChannelRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 43: return ChatSendMessageRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 44: return ChatReadMessagesRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 45: return ChatSignalRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 46: return ChatMarkReadRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 47: return ChatSearchRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
       default: return null;
     }
   }
@@ -7589,6 +9839,645 @@ class FetchTerminalRowsResultObjectBuilder extends fb.ObjectBuilder {
     return fbBuilder.buffer;
   }
 }
+class ChatMemberProfileResult {
+  ChatMemberProfileResult._(this._bc, this._bcOffset);
+  factory ChatMemberProfileResult(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatMemberProfileResult> reader = _ChatMemberProfileResultReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  ChatMemberProfileTable? get profile => ChatMemberProfileTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'ChatMemberProfileResult{profile: ${profile}}';
+  }
+}
+
+class _ChatMemberProfileResultReader extends fb.TableReader<ChatMemberProfileResult> {
+  const _ChatMemberProfileResultReader();
+
+  @override
+  ChatMemberProfileResult createObject(fb.BufferContext bc, int offset) => 
+    ChatMemberProfileResult._(bc, offset);
+}
+
+class ChatMemberProfileResultBuilder {
+  ChatMemberProfileResultBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addProfileOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatMemberProfileResultObjectBuilder extends fb.ObjectBuilder {
+  final ChatMemberProfileTableObjectBuilder? _profile;
+
+  ChatMemberProfileResultObjectBuilder({
+    ChatMemberProfileTableObjectBuilder? profile,
+  })
+      : _profile = profile;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? profileOffset = _profile?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, profileOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatMembersResult {
+  ChatMembersResult._(this._bc, this._bcOffset);
+  factory ChatMembersResult(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatMembersResult> reader = _ChatMembersResultReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  List<ChatMemberProfileTable>? get members => const fb.ListReader<ChatMemberProfileTable>(ChatMemberProfileTable.reader).vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'ChatMembersResult{members: ${members}}';
+  }
+}
+
+class _ChatMembersResultReader extends fb.TableReader<ChatMembersResult> {
+  const _ChatMembersResultReader();
+
+  @override
+  ChatMembersResult createObject(fb.BufferContext bc, int offset) => 
+    ChatMembersResult._(bc, offset);
+}
+
+class ChatMembersResultBuilder {
+  ChatMembersResultBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addMembersOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatMembersResultObjectBuilder extends fb.ObjectBuilder {
+  final List<ChatMemberProfileTableObjectBuilder>? _members;
+
+  ChatMembersResultObjectBuilder({
+    List<ChatMemberProfileTableObjectBuilder>? members,
+  })
+      : _members = members;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? membersOffset = _members == null ? null
+        : fbBuilder.writeList(_members!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, membersOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatChannelsResult {
+  ChatChannelsResult._(this._bc, this._bcOffset);
+  factory ChatChannelsResult(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatChannelsResult> reader = _ChatChannelsResultReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  List<ChatChannelTable>? get channels => const fb.ListReader<ChatChannelTable>(ChatChannelTable.reader).vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'ChatChannelsResult{channels: ${channels}}';
+  }
+}
+
+class _ChatChannelsResultReader extends fb.TableReader<ChatChannelsResult> {
+  const _ChatChannelsResultReader();
+
+  @override
+  ChatChannelsResult createObject(fb.BufferContext bc, int offset) => 
+    ChatChannelsResult._(bc, offset);
+}
+
+class ChatChannelsResultBuilder {
+  ChatChannelsResultBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addChannelsOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatChannelsResultObjectBuilder extends fb.ObjectBuilder {
+  final List<ChatChannelTableObjectBuilder>? _channels;
+
+  ChatChannelsResultObjectBuilder({
+    List<ChatChannelTableObjectBuilder>? channels,
+  })
+      : _channels = channels;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? channelsOffset = _channels == null ? null
+        : fbBuilder.writeList(_channels!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, channelsOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatChannelResult {
+  ChatChannelResult._(this._bc, this._bcOffset);
+  factory ChatChannelResult(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatChannelResult> reader = _ChatChannelResultReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  ChatChannelTable? get channel => ChatChannelTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'ChatChannelResult{channel: ${channel}}';
+  }
+}
+
+class _ChatChannelResultReader extends fb.TableReader<ChatChannelResult> {
+  const _ChatChannelResultReader();
+
+  @override
+  ChatChannelResult createObject(fb.BufferContext bc, int offset) => 
+    ChatChannelResult._(bc, offset);
+}
+
+class ChatChannelResultBuilder {
+  ChatChannelResultBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addChannelOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatChannelResultObjectBuilder extends fb.ObjectBuilder {
+  final ChatChannelTableObjectBuilder? _channel;
+
+  ChatChannelResultObjectBuilder({
+    ChatChannelTableObjectBuilder? channel,
+  })
+      : _channel = channel;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? channelOffset = _channel?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, channelOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatSendMessageResult {
+  ChatSendMessageResult._(this._bc, this._bcOffset);
+  factory ChatSendMessageResult(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatSendMessageResult> reader = _ChatSendMessageResultReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  ChatMessageTable? get message => ChatMessageTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+  List<String>? get wokeSessionIds => const fb.ListReader<String>(fb.StringReader()).vTableGetNullable(_bc, _bcOffset, 6);
+
+  @override
+  String toString() {
+    return 'ChatSendMessageResult{message: ${message}, wokeSessionIds: ${wokeSessionIds}}';
+  }
+}
+
+class _ChatSendMessageResultReader extends fb.TableReader<ChatSendMessageResult> {
+  const _ChatSendMessageResultReader();
+
+  @override
+  ChatSendMessageResult createObject(fb.BufferContext bc, int offset) => 
+    ChatSendMessageResult._(bc, offset);
+}
+
+class ChatSendMessageResultBuilder {
+  ChatSendMessageResultBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(2);
+  }
+
+  int addMessageOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addWokeSessionIdsOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatSendMessageResultObjectBuilder extends fb.ObjectBuilder {
+  final ChatMessageTableObjectBuilder? _message;
+  final List<String>? _wokeSessionIds;
+
+  ChatSendMessageResultObjectBuilder({
+    ChatMessageTableObjectBuilder? message,
+    List<String>? wokeSessionIds,
+  })
+      : _message = message,
+        _wokeSessionIds = wokeSessionIds;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? messageOffset = _message?.getOrCreateOffset(fbBuilder);
+    final int? wokeSessionIdsOffset = _wokeSessionIds == null ? null
+        : fbBuilder.writeList(_wokeSessionIds!.map(fbBuilder.writeString).toList());
+    fbBuilder.startTable(2);
+    fbBuilder.addOffset(0, messageOffset);
+    fbBuilder.addOffset(1, wokeSessionIdsOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatReadMessagesResult {
+  ChatReadMessagesResult._(this._bc, this._bcOffset);
+  factory ChatReadMessagesResult(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatReadMessagesResult> reader = _ChatReadMessagesResultReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  ChatChannelTable? get channel => ChatChannelTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+  List<ChatMessageTable>? get messages => const fb.ListReader<ChatMessageTable>(ChatMessageTable.reader).vTableGetNullable(_bc, _bcOffset, 6);
+  int get lastReadId => fbjs.readUint64(_bc, _bcOffset, 8, 0);
+  bool get hasMore => const fb.BoolReader().vTableGet(_bc, _bcOffset, 10, false);
+
+  @override
+  String toString() {
+    return 'ChatReadMessagesResult{channel: ${channel}, messages: ${messages}, lastReadId: ${lastReadId}, hasMore: ${hasMore}}';
+  }
+}
+
+class _ChatReadMessagesResultReader extends fb.TableReader<ChatReadMessagesResult> {
+  const _ChatReadMessagesResultReader();
+
+  @override
+  ChatReadMessagesResult createObject(fb.BufferContext bc, int offset) => 
+    ChatReadMessagesResult._(bc, offset);
+}
+
+class ChatReadMessagesResultBuilder {
+  ChatReadMessagesResultBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(4);
+  }
+
+  int addChannelOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addMessagesOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addLastReadId(int? lastReadId) {
+    fbjs.addUint64(fbBuilder, 2, lastReadId);
+    return fbBuilder.offset;
+  }
+  int addHasMore(bool? hasMore) {
+    fbBuilder.addBool(3, hasMore);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatReadMessagesResultObjectBuilder extends fb.ObjectBuilder {
+  final ChatChannelTableObjectBuilder? _channel;
+  final List<ChatMessageTableObjectBuilder>? _messages;
+  final int? _lastReadId;
+  final bool? _hasMore;
+
+  ChatReadMessagesResultObjectBuilder({
+    ChatChannelTableObjectBuilder? channel,
+    List<ChatMessageTableObjectBuilder>? messages,
+    int? lastReadId,
+    bool? hasMore,
+  })
+      : _channel = channel,
+        _messages = messages,
+        _lastReadId = lastReadId,
+        _hasMore = hasMore;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? channelOffset = _channel?.getOrCreateOffset(fbBuilder);
+    final int? messagesOffset = _messages == null ? null
+        : fbBuilder.writeList(_messages!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    fbBuilder.startTable(4);
+    fbBuilder.addOffset(0, channelOffset);
+    fbBuilder.addOffset(1, messagesOffset);
+    fbjs.addUint64(fbBuilder, 2, _lastReadId);
+    fbBuilder.addBool(3, _hasMore);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatSignalResult {
+  ChatSignalResult._(this._bc, this._bcOffset);
+  factory ChatSignalResult(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatSignalResult> reader = _ChatSignalResultReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  bool get applied => const fb.BoolReader().vTableGet(_bc, _bcOffset, 4, false);
+  ChatMessageTable? get message => ChatMessageTable.reader.vTableGetNullable(_bc, _bcOffset, 6);
+  String? get existingClaimHolder => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 8);
+
+  @override
+  String toString() {
+    return 'ChatSignalResult{applied: ${applied}, message: ${message}, existingClaimHolder: ${existingClaimHolder}}';
+  }
+}
+
+class _ChatSignalResultReader extends fb.TableReader<ChatSignalResult> {
+  const _ChatSignalResultReader();
+
+  @override
+  ChatSignalResult createObject(fb.BufferContext bc, int offset) => 
+    ChatSignalResult._(bc, offset);
+}
+
+class ChatSignalResultBuilder {
+  ChatSignalResultBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(3);
+  }
+
+  int addApplied(bool? applied) {
+    fbBuilder.addBool(0, applied);
+    return fbBuilder.offset;
+  }
+  int addMessageOffset(int? offset) {
+    fbBuilder.addOffset(1, offset);
+    return fbBuilder.offset;
+  }
+  int addExistingClaimHolderOffset(int? offset) {
+    fbBuilder.addOffset(2, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatSignalResultObjectBuilder extends fb.ObjectBuilder {
+  final bool? _applied;
+  final ChatMessageTableObjectBuilder? _message;
+  final String? _existingClaimHolder;
+
+  ChatSignalResultObjectBuilder({
+    bool? applied,
+    ChatMessageTableObjectBuilder? message,
+    String? existingClaimHolder,
+  })
+      : _applied = applied,
+        _message = message,
+        _existingClaimHolder = existingClaimHolder;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? messageOffset = _message?.getOrCreateOffset(fbBuilder);
+    final int? existingClaimHolderOffset = _existingClaimHolder == null ? null
+        : fbBuilder.writeString(_existingClaimHolder!);
+    fbBuilder.startTable(3);
+    fbBuilder.addBool(0, _applied);
+    fbBuilder.addOffset(1, messageOffset);
+    fbBuilder.addOffset(2, existingClaimHolderOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatMessagesResult {
+  ChatMessagesResult._(this._bc, this._bcOffset);
+  factory ChatMessagesResult(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatMessagesResult> reader = _ChatMessagesResultReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  List<ChatMessageTable>? get messages => const fb.ListReader<ChatMessageTable>(ChatMessageTable.reader).vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'ChatMessagesResult{messages: ${messages}}';
+  }
+}
+
+class _ChatMessagesResultReader extends fb.TableReader<ChatMessagesResult> {
+  const _ChatMessagesResultReader();
+
+  @override
+  ChatMessagesResult createObject(fb.BufferContext bc, int offset) => 
+    ChatMessagesResult._(bc, offset);
+}
+
+class ChatMessagesResultBuilder {
+  ChatMessagesResultBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addMessagesOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatMessagesResultObjectBuilder extends fb.ObjectBuilder {
+  final List<ChatMessageTableObjectBuilder>? _messages;
+
+  ChatMessagesResultObjectBuilder({
+    List<ChatMessageTableObjectBuilder>? messages,
+  })
+      : _messages = messages;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? messagesOffset = _messages == null ? null
+        : fbBuilder.writeList(_messages!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, messagesOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
 class ResponsePayload {
   ResponsePayload._(this._bc, this._bcOffset);
   factory ResponsePayload(List<int> bytes) {
@@ -7628,6 +10517,14 @@ class ResponsePayload {
       case 21: return DaemonStatsResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
       case 22: return SyncTerminalResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
       case 23: return FetchTerminalRowsResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 24: return ChatMemberProfileResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 25: return ChatMembersResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 26: return ChatChannelsResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 27: return ChatChannelResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 28: return ChatSendMessageResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 29: return ChatReadMessagesResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 30: return ChatSignalResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 31: return ChatMessagesResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
       default: return null;
     }
   }
@@ -9294,6 +12191,222 @@ class SessionTerminatedPayloadObjectBuilder extends fb.ObjectBuilder {
     return fbBuilder.buffer;
   }
 }
+class ChatMessagePostedPayload {
+  ChatMessagePostedPayload._(this._bc, this._bcOffset);
+  factory ChatMessagePostedPayload(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatMessagePostedPayload> reader = _ChatMessagePostedPayloadReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  ChatMessageTable? get message => ChatMessageTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'ChatMessagePostedPayload{message: ${message}}';
+  }
+}
+
+class _ChatMessagePostedPayloadReader extends fb.TableReader<ChatMessagePostedPayload> {
+  const _ChatMessagePostedPayloadReader();
+
+  @override
+  ChatMessagePostedPayload createObject(fb.BufferContext bc, int offset) => 
+    ChatMessagePostedPayload._(bc, offset);
+}
+
+class ChatMessagePostedPayloadBuilder {
+  ChatMessagePostedPayloadBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addMessageOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatMessagePostedPayloadObjectBuilder extends fb.ObjectBuilder {
+  final ChatMessageTableObjectBuilder? _message;
+
+  ChatMessagePostedPayloadObjectBuilder({
+    ChatMessageTableObjectBuilder? message,
+  })
+      : _message = message;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? messageOffset = _message?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, messageOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatMessageUpdatedPayload {
+  ChatMessageUpdatedPayload._(this._bc, this._bcOffset);
+  factory ChatMessageUpdatedPayload(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatMessageUpdatedPayload> reader = _ChatMessageUpdatedPayloadReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  ChatMessageTable? get message => ChatMessageTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'ChatMessageUpdatedPayload{message: ${message}}';
+  }
+}
+
+class _ChatMessageUpdatedPayloadReader extends fb.TableReader<ChatMessageUpdatedPayload> {
+  const _ChatMessageUpdatedPayloadReader();
+
+  @override
+  ChatMessageUpdatedPayload createObject(fb.BufferContext bc, int offset) => 
+    ChatMessageUpdatedPayload._(bc, offset);
+}
+
+class ChatMessageUpdatedPayloadBuilder {
+  ChatMessageUpdatedPayloadBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addMessageOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatMessageUpdatedPayloadObjectBuilder extends fb.ObjectBuilder {
+  final ChatMessageTableObjectBuilder? _message;
+
+  ChatMessageUpdatedPayloadObjectBuilder({
+    ChatMessageTableObjectBuilder? message,
+  })
+      : _message = message;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? messageOffset = _message?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, messageOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ChatChannelUpdatedPayload {
+  ChatChannelUpdatedPayload._(this._bc, this._bcOffset);
+  factory ChatChannelUpdatedPayload(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ChatChannelUpdatedPayload> reader = _ChatChannelUpdatedPayloadReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  ChatChannelTable? get channel => ChatChannelTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'ChatChannelUpdatedPayload{channel: ${channel}}';
+  }
+}
+
+class _ChatChannelUpdatedPayloadReader extends fb.TableReader<ChatChannelUpdatedPayload> {
+  const _ChatChannelUpdatedPayloadReader();
+
+  @override
+  ChatChannelUpdatedPayload createObject(fb.BufferContext bc, int offset) => 
+    ChatChannelUpdatedPayload._(bc, offset);
+}
+
+class ChatChannelUpdatedPayloadBuilder {
+  ChatChannelUpdatedPayloadBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addChannelOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ChatChannelUpdatedPayloadObjectBuilder extends fb.ObjectBuilder {
+  final ChatChannelTableObjectBuilder? _channel;
+
+  ChatChannelUpdatedPayloadObjectBuilder({
+    ChatChannelTableObjectBuilder? channel,
+  })
+      : _channel = channel;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? channelOffset = _channel?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, channelOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
 class ServerMessage {
   ServerMessage._(this._bc, this._bcOffset);
   factory ServerMessage(List<int> bytes) {
@@ -9321,6 +12434,9 @@ class ServerMessage {
       case 10: return SessionCustomLabelUpdatedPayload.reader.vTableGetNullable(_bc, _bcOffset, 6);
       case 11: return SessionStartedPayload.reader.vTableGetNullable(_bc, _bcOffset, 6);
       case 12: return SessionTerminatedPayload.reader.vTableGetNullable(_bc, _bcOffset, 6);
+      case 13: return ChatMessagePostedPayload.reader.vTableGetNullable(_bc, _bcOffset, 6);
+      case 14: return ChatMessageUpdatedPayload.reader.vTableGetNullable(_bc, _bcOffset, 6);
+      case 15: return ChatChannelUpdatedPayload.reader.vTableGetNullable(_bc, _bcOffset, 6);
       default: return null;
     }
   }

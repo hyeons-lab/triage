@@ -432,6 +432,13 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
     //
     // The way to shrink the wait is to make the restore itself cheaper or lazy,
     // not to move it past the commit point.
+    #[cfg(unix)]
+    let manager = if has_inherited_sessions {
+        Arc::new(SessionManager::new_for_handover())
+    } else {
+        Arc::new(SessionManager::default())
+    };
+    #[cfg(not(unix))]
     let manager = Arc::new(SessionManager::default());
 
     // Arm the rescue as soon as a manager exists, which is deliberately *before*
@@ -582,6 +589,13 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
                     }
                     adopted_sessions = true;
                 }
+            }
+            if let Err(error) = manager.reload_chat_from_disk() {
+                tracing::error!(
+                    ?error,
+                    adopted_sessions,
+                    "failed reloading persisted chat state after handover"
+                );
             }
             if !manager.has_unresolved_adoptions() {
                 triaged::handover::finish_handover_adoption();
