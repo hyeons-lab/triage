@@ -875,6 +875,7 @@ mod tests {
                     snippet: None,
                     snippet_detail: None,
                     agent: None,
+                    exited_live: false,
                 },
                 snapshot_error: None,
                 inbox: RefCell::new(Vec::new()),

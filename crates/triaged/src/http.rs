@@ -772,6 +772,7 @@ where
             "styled_rows_start": history.styled_rows_start,
             "cursor": history.cursor,
             "exited": history.exited,
+            "exited_live": history.exited_live,
             "bracketed_paste_enabled": history.bracketed_paste_enabled,
             "current_working_directory": history
                 .current_working_directory

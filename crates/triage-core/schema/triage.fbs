@@ -117,6 +117,9 @@ table SessionSnapshot {
     // null here is "unknown", not "absent": clients must preserve their
     // last known attachment rather than clear it.
     agent: AgentAttachment;
+    // True when a live session actor observed its child exit during the
+    // current daemon lifetime; false for cold-restorable historical sessions.
+    exited_live: bool;
 }
 
 enum AgentKind : byte { Claude = 0, Codex = 1, Antigravity = 2, Muse = 3, Grok = 4 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
+
 import 'package:archive/archive.dart';
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
@@ -1911,6 +1912,7 @@ class TriageWebSocketClient {
       'context': _parseSessionContext(snap.context),
       'bracketed_paste_enabled': snap.bracketedPasteEnabled,
       'exited': snap.exited,
+      'exited_live': snap.exitedLive,
       // Raw output-history tail for client-side re-emulation (empty from old
       // hosts). raw_output_start is its byte offset in the full output log.
       'raw_output': snap.rawOutput == null

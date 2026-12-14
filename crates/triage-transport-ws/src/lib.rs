@@ -1522,6 +1522,7 @@ mod tests {
             snippet: None,
             snippet_detail: None,
             agent: None,
+            exited_live: false,
         }
     }
 

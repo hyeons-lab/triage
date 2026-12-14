@@ -763,6 +763,9 @@ class SessionVm {
   final TerminalController terminalController;
   final bool isRemote;
   bool isExited;
+  bool exitedLive = false;
+  bool restarting = false;
+  String? restartError;
   // True once this remote session has been subscribed/attached (lazy-loaded).
   // Non-selected sessions stay unloaded until the user opens them.
   bool loaded = false;
@@ -1474,6 +1477,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
   // in-flight refresh lands, so the history baseline is never silently
   // skipped while the caller reports success.
   final Set<String> _refreshHistoryFollowUp = {};
+  final Set<String> _refreshForceRestoreFollowUp = {};
+  final Map<String, Completer<void>> _refreshCompletions = {};
   // Session ids with an in-flight resubscribe. Generation-tagged like the
   // load and lease claims above.
   final GenerationClaims _resubscribeClaims = GenerationClaims();
@@ -1876,6 +1881,13 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     _subscriptionIds.clear();
     _refreshClaims.clear();
     _refreshHistoryFollowUp.clear();
+    _refreshForceRestoreFollowUp.clear();
+    for (final completer in _refreshCompletions.values) {
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+    _refreshCompletions.clear();
     _resubscribeClaims.clear();
     _loadingClaims.clear();
     _pendingInput.clear();
@@ -4493,31 +4505,39 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
               : null);
       Map<String, dynamic>? preparedSnapshot;
       (int, int)? drivenSize;
+      final isExitedLive =
+          existing?.exitedLive == true ||
+          preAttachSnapshot['exited_live'] == true;
+      if (isExitedLive && existing != null) {
+        existing.exitedLive = true;
+      }
       if (preAttachSnapshot['exited'] == true) {
         // Drop any keystrokes buffered for the dead incarnation so the
         // post-restore attach cannot flush them into the freshly spawned shell.
         _pendingInput.forget(sid);
         existing?.hasInputLease = false;
-        final sizeObj = preAttachSnapshot['size'] as Map<String, dynamic>?;
-        final restoreSize =
-            replayTargetSize ?? _savedOrEstimatedTerminalRestoreSize(sizeObj);
-        // Every daemon write below is guarded the same way: a switch
-        // mid-load must not restore, resize, subscribe, or attach on the
-        // new daemon under this colliding id.
-        if (_isStale(owningGeneration)) throw const _StaleLoad();
-        try {
-          preparedSnapshot = _snapshotFromResponse(
-            await _client.restoreSession(
-              sessionId: sid,
-              rows: restoreSize.$1,
-              cols: restoreSize.$2,
-            ),
-          );
-          drivenSize = restoreSize;
-          if (preparedSnapshot != null) {
-            preAttachSnapshot = preparedSnapshot;
-          }
-        } catch (_) {}
+        if (!isExitedLive) {
+          final sizeObj = preAttachSnapshot['size'] as Map<String, dynamic>?;
+          final restoreSize =
+              replayTargetSize ?? _savedOrEstimatedTerminalRestoreSize(sizeObj);
+          // Every daemon write below is guarded the same way: a switch
+          // mid-load must not restore, resize, subscribe, or attach on the
+          // new daemon under this colliding id.
+          if (_isStale(owningGeneration)) throw const _StaleLoad();
+          try {
+            preparedSnapshot = _snapshotFromResponse(
+              await _client.restoreSession(
+                sessionId: sid,
+                rows: restoreSize.$1,
+                cols: restoreSize.$2,
+              ),
+            );
+            drivenSize = restoreSize;
+            if (preparedSnapshot != null) {
+              preAttachSnapshot = preparedSnapshot;
+            }
+          } catch (_) {}
+        }
       }
 
       // Subscribe to events before resizing a live session so we do not miss
@@ -4623,6 +4643,12 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         isExited: exited,
       );
       session.hasInputLease = !exited && _attachGrantsInputLease(attachRes);
+      if (exited &&
+          (existing?.exitedLive == true ||
+              snapshot?['exited_live'] == true ||
+              preAttachSnapshot['exited_live'] == true)) {
+        session.exitedLive = true;
+      }
       final sizeObj = snapshot?['size'] as Map<String, dynamic>?;
       final reportedRows = sizeObj?['rows'] as int?;
       final reportedCols = sizeObj?['cols'] as int?;
@@ -5185,6 +5211,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         }
         _pendingInput.forget(sessionId);
         session.hasInputLease = false;
+        session.exitedLive = true;
+        session.restartError = null;
         session.markExited();
         if (mounted) {
           setState(() {
@@ -5192,6 +5220,10 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
             session.statusColor = const Color(0xff7f8b8d);
             session.isExited = true;
           });
+        } else {
+          session.status = 'exited';
+          session.statusColor = const Color(0xff7f8b8d);
+          session.isExited = true;
         }
       } else if (event.containsKey('Snapshot')) {
         // Resize-driven snapshot broadcast. Raw clients re-emulate from the live
@@ -5481,6 +5513,13 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       session.isExited = exited;
       session.status = nextStatus;
       session.statusColor = nextStatusColor;
+      if (!exited) {
+        session.exitedLive = false;
+        session.restartError = null;
+      } else if (snapshot['exited_live'] == true ||
+          (wasLoaded && !prevExited)) {
+        session.exitedLive = true;
+      }
     }
 
     if (uiChanged && mounted) {
@@ -6080,6 +6119,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
   Future<void> _refreshSessionSnapshot(
     SessionVm session, {
     bool includeHistory = false,
+    bool forceRestore = false,
+    bool rethrowReviveFailure = false,
     required int owningGeneration,
   }) async {
     if (!_client.isConnected || !session.isRemote) return;
@@ -6093,13 +6134,18 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     // clear the terminal and replay history underneath the first, blanking it.
     final refreshAttempt = _refreshClaims.claim(sessionId, owningGeneration);
     if (refreshAttempt == null) {
-      if (includeHistory) _refreshHistoryFollowUp.add(sessionId);
+      if (includeHistory || forceRestore) {
+        _refreshHistoryFollowUp.add(sessionId);
+      }
+      if (forceRestore) _refreshForceRestoreFollowUp.add(sessionId);
       debugPrint(
         'Skipping ${includeHistory ? 'history' : 'metadata'} refresh for '
         '$sessionId: refresh already in flight',
       );
       return;
     }
+    final refreshDone = Completer<void>();
+    _refreshCompletions[sessionId] = refreshDone;
     final needsHistory =
         includeHistory ||
         !session.loaded ||
@@ -6148,74 +6194,82 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           // reviving the session id with a fresh shell.
           _pendingInput.forget(sessionId);
           session.hasInputLease = false;
-          debugPrint(
-            'Session $sessionId is exited/historical during snapshot refresh; calling restoreSession',
-          );
-          final restoreSize = replayTargetSize;
-          var reviveStep = _ResubStep.restore;
-          try {
-            final restoredSnapshot = _snapshotFromResponse(
-              await _client.restoreSession(
-                sessionId: sessionId,
-                rows: restoreSize.$1,
-                cols: restoreSize.$2,
-              ),
-            );
-            // A restore re-spawns the process at this size, so the host is
-            // genuinely here now whatever the snapshot says.
-            drivenSize = restoreSize;
-            if (restoredSnapshot != null) {
-              finalSnapshot = restoredSnapshot;
-            }
-            // A restore re-spawns the daemon actor, orphaning our subscription;
-            // re-subscribe before the fresh attach. The actor replacement
-            // requires it even when another path holds the resubscribe claim;
-            // a racing holder at worst orphans one dead-actor id.
-            reviveStep = _ResubStep.resubscribe;
-            await _resubscribeSessionEvents(
-              sessionId,
-              owningGeneration: owningGeneration,
-            );
-            // The resubscribe above bails silently when stale; without this
-            // recheck the fresh attach would fire at the new daemon under a
-            // colliding id.
-            if (_isStale(owningGeneration)) return;
-            reviveStep = _ResubStep.attach;
-            final freshAttachRes = await _client.attachSession(
-              sessionId: sessionId,
-              clientId: _clientId,
-              mode: 'Observer',
-              historyBytes: useHttpHistory
-                  ? kHistoryLeaseProbeBytes
-                  : session.historyWindowBytes,
-            );
-            if (_isStale(owningGeneration)) return;
-            session.hasInputLease = _attachGrantsInputLease(freshAttachRes);
-            final freshResponseObj =
-                freshAttachRes['response'] as Map<String, dynamic>?;
-            final freshSnapshot =
-                freshResponseObj?['snapshot'] as Map<String, dynamic>?;
-            if (freshSnapshot != null) {
-              if (freshSnapshot['exited'] == true ||
-                  _snapshotSizeMatches(freshSnapshot, replayTargetSize)) {
-                finalSnapshot = freshSnapshot;
-              }
-            }
-          } on TriageAuthException {
-            rethrow;
-          } catch (e) {
-            // Any resubscribe-step failure rolls back like every other
-            // checked-subscribe caller: without a subscription the revive
-            // cannot hear live events, so logging-and-continuing would strand
-            // an unsubscribed session behind an 'attached' status.
-            // Restore/attach-step failures instead log and render the
-            // pre-revive snapshot; the session still reads exited, so the
-            // next refresh retries the revive.
-            if (reviveStep == _ResubStep.resubscribe) rethrow;
+          if (snapshot['exited_live'] == true) {
+            session.exitedLive = true;
+          }
+          if (forceRestore || !session.exitedLive) {
             debugPrint(
-              'Failed to revive session $sessionId during refresh '
-              '(${reviveStep.name}): ${e.toString()}',
+              'Session $sessionId is exited/historical during snapshot refresh; calling restoreSession',
             );
+            final restoreSize = replayTargetSize;
+            var reviveStep = _ResubStep.restore;
+            try {
+              final restoredSnapshot = _snapshotFromResponse(
+                await _client.restoreSession(
+                  sessionId: sessionId,
+                  rows: restoreSize.$1,
+                  cols: restoreSize.$2,
+                ),
+              );
+              // A restore re-spawns the process at this size, so the host is
+              // genuinely here now whatever the snapshot says.
+              drivenSize = restoreSize;
+              if (restoredSnapshot != null) {
+                finalSnapshot = restoredSnapshot;
+              }
+              // A restore re-spawns the daemon actor, orphaning our subscription;
+              // re-subscribe before the fresh attach. The actor replacement
+              // requires it even when another path holds the resubscribe claim;
+              // a racing holder at worst orphans one dead-actor id.
+              reviveStep = _ResubStep.resubscribe;
+              await _resubscribeSessionEvents(
+                sessionId,
+                owningGeneration: owningGeneration,
+              );
+              // The resubscribe above bails silently when stale; without this
+              // recheck the fresh attach would fire at the new daemon under a
+              // colliding id.
+              if (_isStale(owningGeneration)) return;
+              reviveStep = _ResubStep.attach;
+              final freshAttachRes = await _client.attachSession(
+                sessionId: sessionId,
+                clientId: _clientId,
+                mode: 'Observer',
+                historyBytes: useHttpHistory
+                    ? kHistoryLeaseProbeBytes
+                    : session.historyWindowBytes,
+              );
+              if (_isStale(owningGeneration)) return;
+              session.hasInputLease = _attachGrantsInputLease(freshAttachRes);
+              final freshResponseObj =
+                  freshAttachRes['response'] as Map<String, dynamic>?;
+              final freshSnapshot =
+                  freshResponseObj?['snapshot'] as Map<String, dynamic>?;
+              if (freshSnapshot != null) {
+                if (freshSnapshot['exited'] == true ||
+                    _snapshotSizeMatches(freshSnapshot, replayTargetSize)) {
+                  finalSnapshot = freshSnapshot;
+                }
+              }
+            } on TriageAuthException {
+              rethrow;
+            } catch (e) {
+              // Any resubscribe-step failure rolls back like every other
+              // checked-subscribe caller: without a subscription the revive
+              // cannot hear live events, so logging-and-continuing would strand
+              // an unsubscribed session behind an 'attached' status.
+              // Restore/attach-step failures instead log and render the
+              // pre-revive snapshot; the session still reads exited, so the
+              // next refresh retries the revive.
+              if (reviveStep == _ResubStep.resubscribe ||
+                  rethrowReviveFailure) {
+                rethrow;
+              }
+              debugPrint(
+                'Failed to revive session $sessionId during refresh '
+                '(${reviveStep.name}): ${e.toString()}',
+              );
+            }
           }
         } else if (_clientForeground &&
             !_snapshotSizeMatches(snapshot, replayTargetSize)) {
@@ -6325,6 +6379,12 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         session.store.endHistoryRefresh();
       }
       _refreshClaims.release(sessionId, refreshAttempt);
+      if (identical(_refreshCompletions[sessionId], refreshDone)) {
+        _refreshCompletions.remove(sessionId);
+      }
+      if (!refreshDone.isCompleted) {
+        refreshDone.complete();
+      }
       _scheduleHistoryFollowUp(session, sessionId);
     }
   }
@@ -6343,11 +6403,13 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       return;
     }
     _refreshHistoryFollowUp.remove(sessionId);
+    final forceRestore = _refreshForceRestoreFollowUp.remove(sessionId);
     final followUpGeneration = _connectGeneration;
     unawaited(
       _refreshSessionSnapshot(
         session,
         includeHistory: true,
+        forceRestore: forceRestore,
         owningGeneration: followUpGeneration,
       ).catchError((Object e, StackTrace stack) {
         if (e is! TriageAuthException) {
@@ -6674,6 +6736,63 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       _sessions.insert(0, session);
       _selectedIndex = 0;
     });
+  }
+
+  Future<void> _restartExitedSession(SessionVm session) async {
+    if (!_client.isConnected || !session.isRemote || session.restarting) return;
+    final sid = _sessionIdFor(session);
+    if (sid == null) return;
+    final restartGeneration = _connectGeneration;
+    setState(() {
+      session.restarting = true;
+      session.restartError = null;
+    });
+    try {
+      var waited = 0;
+      while (waited < 4) {
+        final inFlight = _refreshCompletions[sid];
+        if (inFlight == null || inFlight.isCompleted) break;
+        waited += 1;
+        await inFlight.future;
+        if (_isStale(restartGeneration) ||
+            _disposed ||
+            !_client.isConnected ||
+            !_sessions.contains(session)) {
+          return;
+        }
+      }
+      if (session.isExited) {
+        await _refreshSessionSnapshot(
+          session,
+          includeHistory: true,
+          forceRestore: true,
+          rethrowReviveFailure: true,
+          owningGeneration: restartGeneration,
+        );
+      }
+      if (!_isStale(restartGeneration) &&
+          _sessions.contains(session) &&
+          !session.isExited) {
+        session.exitedLive = false;
+        session.restartError = null;
+        session.focusCursorOnNextDisplay();
+      }
+    } on TriageAuthException {
+      _routeStaleAuthFailure(restartGeneration);
+    } catch (e, stack) {
+      if (!_isStale(restartGeneration)) {
+        debugPrint('Failed to restart exited session $sid: $e\n$stack');
+        session.restartError = 'Failed to restart session';
+      }
+    } finally {
+      if (!_disposed && mounted && _sessions.contains(session)) {
+        setState(() {
+          session.restarting = false;
+        });
+      } else {
+        session.restarting = false;
+      }
+    }
   }
 
   Future<void> _closeSession(SessionVm session) async {
@@ -7203,6 +7322,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
               connected: _client.isConnected,
               interactionEnabled: workspaceInteractive,
               onCloseSession: () => _closeSession(currentSession),
+              onRestartSession: () => _restartExitedSession(currentSession),
               onViewFit: (cols, rows) =>
                   _onSessionViewFit(currentSession, cols, rows),
               onNearTop: () {
@@ -11839,6 +11959,7 @@ class SessionWorkspace extends StatelessWidget {
     required this.connected,
     this.interactionEnabled = true,
     this.onCloseSession,
+    this.onRestartSession,
     this.onViewFit,
     this.onNearTop,
     this.onOpenRail,
@@ -11853,6 +11974,7 @@ class SessionWorkspace extends StatelessWidget {
   final bool connected;
   final bool interactionEnabled;
   final VoidCallback? onCloseSession;
+  final VoidCallback? onRestartSession;
   final void Function(int cols, int rows)? onViewFit;
   // The terminal scrolled near the top of its scrollback: page older
   // history by re-attaching with a wider window. Returns whether a page
@@ -11874,6 +11996,8 @@ class SessionWorkspace extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isSessionExited = session.isExited || session.status == 'exited';
+    final hasRestartError = !session.restarting && session.restartError != null;
     return Column(
       children: [
         WorkspaceHeader(
@@ -11886,6 +12010,55 @@ class SessionWorkspace extends StatelessWidget {
           softKeyboardEnabled: softKeyboardEnabled,
           onToggleSoftKeyboard: onToggleSoftKeyboard,
         ),
+        if (isSessionExited)
+          Container(
+            key: const ValueKey<String>('exited-session-banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: const BoxDecoration(
+              color: Color(0xff1e242b),
+              border: Border(bottom: BorderSide(color: Color(0xff2c343d))),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  hasRestartError
+                      ? Icons.error_outline
+                      : Icons.stop_circle_outlined,
+                  size: 16,
+                  color: hasRestartError
+                      ? const Color(0xffffb4a9)
+                      : const Color(0xff9aa5a7),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    session.restarting
+                        ? 'Restarting session...'
+                        : (session.restartError ?? 'Session exited'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: hasRestartError
+                          ? const Color(0xffffb4a9)
+                          : const Color(0xffd0d7de),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                if (connected && session.isRemote && onRestartSession != null)
+                  TextButton(
+                    onPressed: session.restarting ? null : onRestartSession,
+                    child: const Text('Restart'),
+                  ),
+                if (onCloseSession != null)
+                  TextButton(
+                    onPressed: session.restarting ? null : onCloseSession,
+                    child: const Text('Close'),
+                  ),
+              ],
+            ),
+          ),
         Expanded(
           child: TerminalPane(
             key: ValueKey(session.title),
@@ -11903,7 +12076,7 @@ class SessionWorkspace extends StatelessWidget {
             onNearTop: onNearTop,
             focusCursorRevision: session.focusCursorRevision,
             bracketedPasteEnabled: session.bracketedPasteEnabled,
-            isExited: session.status == 'exited',
+            isExited: isSessionExited,
             isLoading: session.status == 'loading' || !session.loaded,
             isObscured: isObscured,
             interactionEnabled: interactionEnabled,
