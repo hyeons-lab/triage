@@ -9809,5 +9809,52 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'closing chat clears stale search results and sending during search preserves unread badges',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byTooltip('Search chat'));
+        await tester.pump();
+        await tester.enterText(
+          find.widgetWithText(TextField, 'Search all channels & threads...'),
+          'Initial',
+        );
+        await tester.tap(find.widgetWithText(FilledButton, 'Search'));
+        await tester.pumpAndSettle();
+        expect(find.widgetWithText(TextButton, 'Clear'), findsOneWidget);
+
+        // Posting while search results are active reloads with markRead: false.
+        await tester.enterText(
+          find.widgetWithText(
+            TextField,
+            'Message #general (@mention to notify idle agents)',
+          ),
+          'Post behind search',
+        );
+        await tester.tap(find.byTooltip('Send message'));
+        await tester.pumpAndSettle();
+        expect(client.chatReadCalls.last.markRead, isFalse);
+
+        // Exiting chat clears search state so reopening shows normal channel view.
+        await tester.tap(find.text('Terminal'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.widgetWithText(TextButton, 'Clear'), findsNothing);
+      },
+    );
   });
 }

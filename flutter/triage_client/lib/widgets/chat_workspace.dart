@@ -353,10 +353,17 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
                   children: [
                     _PresenceDot(presence: m.presence),
                     const SizedBox(width: 8),
-                    Text('@${m.handle}'),
+                    Flexible(
+                      flex: 2,
+                      child: Text(
+                        '@${m.handle}',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                     if (m.role != null && m.role!.isNotEmpty) ...[
                       const SizedBox(width: 8),
                       Expanded(
+                        flex: 3,
                         child: Text(
                           m.role!,
                           overflow: TextOverflow.ellipsis,
@@ -441,7 +448,10 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
                     if (isWide && widget.threadRootId != null)
                       const VerticalDivider(width: 1, color: Color(0xff263033)),
                     if (isWide && widget.threadRootId != null)
-                      SizedBox(width: 340, child: _buildThreadPane()),
+                      SizedBox(
+                        width: 340,
+                        child: _buildThreadPane(activeChannel != null),
+                      ),
                   ],
                 ),
                 if (!isWide && widget.threadRootId != null && _mobileThreadOpen)
@@ -466,7 +476,7 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
                                   top: Radius.circular(14),
                                 ),
                               ),
-                              child: _buildThreadPane(),
+                              child: _buildThreadPane(activeChannel != null),
                             ),
                           ),
                         ],
@@ -789,6 +799,8 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
                   child: Text(
                     widget.errorMessage != null
                         ? 'Unable to load channel messages.'
+                        : widget.searchResults != null
+                        ? 'No matching messages.'
                         : 'No messages yet. Mention an @agent or start a thread.',
                     style: const TextStyle(color: Color(0xff7f8b8d)),
                   ),
@@ -885,7 +897,8 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
     );
   }
 
-  Widget _buildThreadPane() {
+  Widget _buildThreadPane(bool hasActiveChannel) {
+    final canCompose = widget.connected && hasActiveChannel;
     return Column(
       children: [
         Container(
@@ -939,7 +952,7 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
                 children: [
                   Checkbox(
                     value: _composerAlsoBroadcast,
-                    onChanged: widget.connected
+                    onChanged: canCompose
                         ? (v) => setState(
                             () => _composerAlsoBroadcast = v ?? false,
                           )
@@ -958,7 +971,7 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
                   Expanded(
                     child: TextField(
                       controller: _threadComposerController,
-                      enabled: widget.connected,
+                      enabled: canCompose,
                       onSubmitted: (_) => _submitThreadComposer(),
                       decoration: const InputDecoration(
                         hintText: 'Reply in thread...',
@@ -969,7 +982,7 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
                   ),
                   const SizedBox(width: 6),
                   IconButton.filled(
-                    onPressed: widget.connected && !_submittingThread
+                    onPressed: canCompose && !_submittingThread
                         ? _submitThreadComposer
                         : null,
                     icon: const Icon(Icons.send, size: 18),
@@ -1021,6 +1034,7 @@ class _CreateChannelDialogState extends State<_CreateChannelDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      scrollable: true,
       backgroundColor: const Color(0xff161b1d),
       title: const Text('Create channel'),
       content: Column(
@@ -1223,27 +1237,38 @@ class _MessageCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              InkWell(
-                onTap: onJumpToSession,
-                child: Text(
-                  '@${message.authorHandle}',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w700,
-                    color: message.authorKind == 'human'
-                        ? const Color(0xff7fd1c7)
-                        : const Color(0xffffc857),
-                    decoration: onJumpToSession != null
-                        ? TextDecoration.underline
-                        : null,
-                  ),
+              Expanded(
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: InkWell(
+                        onTap: onJumpToSession,
+                        child: Text(
+                          '@${message.authorHandle}',
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            color: message.authorKind == 'human'
+                                ? const Color(0xff7fd1c7)
+                                : const Color(0xffffc857),
+                            decoration: onJumpToSession != null
+                                ? TextDecoration.underline
+                                : null,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '#${message.id}',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Color(0xff6b7779),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(width: 8),
-              Text(
-                '#${message.id}',
-                style: const TextStyle(fontSize: 11, color: Color(0xff6b7779)),
-              ),
-              const Spacer(),
               if (!inThread && onOpenThread != null)
                 TextButton.icon(
                   onPressed: onOpenThread,
@@ -1267,10 +1292,14 @@ class _MessageCard extends StatelessWidget {
               for (final s in message.signals)
                 Chip(
                   visualDensity: VisualDensity.compact,
-                  label: Text(
-                    '${s.kind} @${s.actorHandle}'
-                    '${s.note != null && s.note!.isNotEmpty ? ': ${s.note}' : ''}',
-                    style: const TextStyle(fontSize: 11),
+                  label: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 260),
+                    child: Text(
+                      '${s.kind} @${s.actorHandle}'
+                      '${s.note != null && s.note!.isNotEmpty ? ': ${s.note}' : ''}',
+                      softWrap: true,
+                      style: const TextStyle(fontSize: 11),
+                    ),
                   ),
                 ),
               ActionChip(

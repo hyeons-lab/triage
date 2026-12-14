@@ -138,19 +138,6 @@ impl ChatUiState {
         }
     }
 
-    fn clear_chat_error_note(&mut self) {
-        if self.status_note.as_deref().is_some_and(|n| {
-            n.starts_with("chat error:")
-                || n.starts_with("send failed:")
-                || n.starts_with("signal failed:")
-                || n.starts_with("join failed:")
-                || n.starts_with("dm failed:")
-                || n.starts_with("search failed:")
-        }) {
-            self.status_note = None;
-        }
-    }
-
     fn clear_thread_error_note(&mut self) {
         if self
             .status_note
@@ -163,6 +150,15 @@ impl ChatUiState {
 
     pub fn maybe_poll(&mut self, app: &dyn ChatBackend) -> bool {
         app.sync_chat_poll_target(self.open, &self.selected_channel_id, self.thread_root_id);
+        app.set_chat_poll_searching(self.search_results.is_some());
+
+        if app.background_chat_poller_stopped() {
+            if self.open && self.status_note.is_none() {
+                self.status_note = Some("chat poller stopped; press r to refresh".to_string());
+                return true;
+            }
+            return false;
+        }
 
         if app.has_background_chat_poller() {
             let Some(snapshot) = app.drain_chat_poll() else {
@@ -263,7 +259,7 @@ impl ChatUiState {
         let prev_note = self.status_note.clone();
 
         if self.open {
-            self.refresh_active_internal(app, true);
+            self.refresh_active_internal(app, self.search_results.is_none());
         } else {
             let ok = self.refresh_summary_with_members(app, false);
             if ok {
@@ -293,7 +289,9 @@ impl ChatUiState {
         self.open = false;
         self.search_results = None;
         self.search_selected_idx = None;
+        self.status_note = None;
         app.sync_chat_poll_target(self.open, &self.selected_channel_id, self.thread_root_id);
+        app.set_chat_poll_searching(false);
     }
 
     fn refresh_summary_with_members(&mut self, app: &dyn ChatBackend, fetch_members: bool) -> bool {
@@ -342,12 +340,14 @@ impl ChatUiState {
         self.refresh_active_internal(app, mark_read);
         self.last_poll = Some(Instant::now());
         app.sync_chat_poll_target(self.open, &self.selected_channel_id, self.thread_root_id);
+        app.set_chat_poll_searching(self.search_results.is_some());
     }
 
     fn refresh_active_internal(&mut self, app: &dyn ChatBackend, mark_read: bool) {
         let summary_ok = self.refresh_summary_with_members(app, true);
         let ch_id = self.selected_channel_id.clone();
         let mut had_error = !summary_ok;
+        let mut main_read_ok = false;
 
         match app.chat_read_messages(ChatReadMessagesRequest {
             channel_id: ch_id.clone(),
@@ -360,6 +360,7 @@ impl ChatUiState {
             mark_read,
         }) {
             Ok(resp) => {
+                main_read_ok = true;
                 replace_messages_preserving_selection(
                     &mut self.messages,
                     &mut self.selected_message_idx,
@@ -376,7 +377,7 @@ impl ChatUiState {
             }
         }
 
-        if !had_error && let Some(root_id) = self.thread_root_id {
+        if main_read_ok && let Some(root_id) = self.thread_root_id {
             match app.chat_read_messages(ChatReadMessagesRequest {
                 channel_id: ch_id,
                 thread_root_id: Some(root_id),
@@ -487,6 +488,9 @@ impl ChatUiState {
         else {
             return false;
         };
+        if at_pos + 1 + first_handle.len() + 1 > CHAT_MESSAGE_MAX_BODY_LEN {
+            return false;
+        }
         self.composer.truncate(at_pos);
         self.composer.push('@');
         self.composer.push_str(&first_handle);
@@ -572,6 +576,9 @@ impl ChatUiState {
             KeyCode::Char('j') if no_ctrl_alt => self.move_selection(1, app),
             KeyCode::Enter => {
                 if self.focus == ChatFocus::Channels {
+                    self.search_results = None;
+                    self.search_selected_idx = None;
+                    self.status_note = None;
                     self.focus = ChatFocus::Messages;
                     self.refresh_active(app, true);
                 } else if self.focus == ChatFocus::Messages {
@@ -775,7 +782,7 @@ impl ChatUiState {
                 } else {
                     None
                 };
-                self.clear_chat_error_note();
+                self.status_note = None;
                 self.refresh_active(app, false);
                 if note.is_some()
                     && !self.status_note.as_deref().is_some_and(|n| {
@@ -824,7 +831,7 @@ impl ChatUiState {
                                 return false;
                             }
                             self.switch_channel(ch.id);
-                            self.clear_chat_error_note();
+                            self.status_note = None;
                             self.refresh_active(app, true);
                             return true;
                         }
@@ -836,7 +843,7 @@ impl ChatUiState {
                 }
                 "dm" => {
                     let targets: Vec<String> = rest
-                        .split_whitespace()
+                        .split(|c: char| c.is_whitespace() || c == ',')
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
@@ -850,7 +857,7 @@ impl ChatUiState {
                     }) {
                         Ok(ch) => {
                             self.switch_channel(ch.id);
-                            self.clear_chat_error_note();
+                            self.status_note = None;
                             self.refresh_active(app, true);
                             return true;
                         }
@@ -931,7 +938,9 @@ impl ChatUiState {
                 } else {
                     None
                 };
-                self.clear_chat_error_note();
+                self.search_results = None;
+                self.search_selected_idx = None;
+                self.status_note = None;
                 self.refresh_active(app, true);
                 if wake_note.is_some()
                     && !self.status_note.as_deref().is_some_and(|n| {
@@ -1323,15 +1332,20 @@ fn wrap_styled_line(line: Line<'static>, max_width: usize) -> Vec<Line<'static>>
             cur_w = tok_w;
             continue;
         }
-        for ch in tok.chars() {
-            let mut buf = [0u8; 4];
-            let ch_str: &str = ch.encode_utf8(&mut buf);
-            let ch_w = Span::raw(ch_str).width();
+        let mut chunk_start = 0usize;
+        for (idx, ch) in tok.char_indices() {
+            let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
             if cur_w > 0 && cur_w + ch_w > max_width {
+                if idx > chunk_start {
+                    cur_spans.push(Span::styled(tok[chunk_start..idx].to_string(), style));
+                }
                 flush(&mut rows, &mut cur_spans, &mut cur_w);
+                chunk_start = idx;
             }
-            cur_spans.push(Span::styled(ch_str.to_string(), style));
             cur_w += ch_w;
+        }
+        if chunk_start < tok.len() {
+            cur_spans.push(Span::styled(tok[chunk_start..].to_string(), style));
         }
     }
     flush(&mut rows, &mut cur_spans, &mut cur_w);
@@ -1517,6 +1531,7 @@ mod tests {
         selected_session: RefCell<Option<SessionId>>,
         valid_session: Option<SessionId>,
         has_poller: bool,
+        poller_stopped: bool,
         polled_snapshots: RefCell<VecDeque<ChatPollSnapshot>>,
         poll_targets: RefCell<Vec<(bool, ChannelId, Option<u64>)>>,
     }
@@ -1540,6 +1555,7 @@ mod tests {
                 selected_session: RefCell::new(None),
                 valid_session: Some(SessionId::new("s1").unwrap()),
                 has_poller: false,
+                poller_stopped: false,
                 polled_snapshots: RefCell::new(VecDeque::new()),
                 poll_targets: RefCell::new(Vec::new()),
             }
@@ -1753,6 +1769,10 @@ mod tests {
 
         fn has_background_chat_poller(&self) -> bool {
             self.has_poller
+        }
+
+        fn background_chat_poller_stopped(&self) -> bool {
+            self.poller_stopped
         }
 
         fn sync_chat_poll_target(
@@ -2789,5 +2809,39 @@ mod tests {
         let req = backend.read_requests.borrow().last().unwrap().clone();
         assert_eq!(req.channel_id.as_str(), "room-19");
         assert!(req.mark_read);
+    }
+
+    #[test]
+    fn comma_separated_dm_search_clear_and_search_mark_read_guard() {
+        let mut state = sample_state();
+        state.open = true;
+        state.status_note = Some("Usage: old note".to_string());
+        state.search_results = Some(("needle".to_string(), Vec::new()));
+        let mut backend = MockChatBackend::new(&state);
+
+        // Background/fallback poll while search overlay is visible passes `mark_read: false`.
+        state.maybe_poll(&backend);
+        assert!(!backend.read_requests.borrow().last().unwrap().mark_read);
+
+        // `/dm @alpha, @beta` accepts comma-separated handles and clears prior info notice.
+        state.focus = ChatFocus::Composer;
+        state.composer = "/dm @alpha, @beta".to_string();
+        state.handle_key(KeyEvent::from(KeyCode::Enter), &mut backend);
+        assert_eq!(state.status_note, None);
+
+        // Posting a normal message clears search overlay so the new message is visible.
+        state.search_results = Some(("needle".to_string(), Vec::new()));
+        state.composer = "fresh timeline post".to_string();
+        state.handle_key(KeyEvent::from(KeyCode::Enter), &mut backend);
+        assert!(state.search_results.is_none());
+
+        // Stopped background poller surfaces a refresh notice instead of falling back to sync IPC.
+        backend.poller_stopped = true;
+        state.status_note = None;
+        assert!(state.maybe_poll(&backend));
+        assert_eq!(
+            state.status_note.as_deref(),
+            Some("chat poller stopped; press r to refresh")
+        );
     }
 }

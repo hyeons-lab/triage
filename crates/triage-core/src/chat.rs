@@ -80,6 +80,10 @@ impl ChannelId {
 
     fn normalize_and_validate(raw: &str) -> Result<&str> {
         ensure!(
+            raw.len() <= CHAT_TARGET_MAX_LEN,
+            "channel id input exceeds maximum {CHAT_TARGET_MAX_LEN} bytes"
+        );
+        ensure!(
             !raw.chars().any(char::is_control),
             "channel id must not contain control characters"
         );
@@ -146,12 +150,16 @@ pub fn sanitize_id_segment(raw: &str) -> String {
 }
 
 fn normalize_slug_token(raw: &str, prefix: char, max_len: usize, label: &str) -> Result<String> {
-    let trimmed = raw.trim().trim_start_matches(prefix);
-    ensure!(!trimmed.is_empty(), "{label} must not be empty");
     ensure!(
-        trimmed.len() <= CHAT_MAX_RAW_SLUG_BYTES,
+        raw.len() <= CHAT_MAX_RAW_SLUG_BYTES,
         "{label} input exceeds {CHAT_MAX_RAW_SLUG_BYTES} bytes"
     );
+    ensure!(
+        !raw.chars().any(char::is_control),
+        "{label} must not contain control characters"
+    );
+    let trimmed = raw.trim().trim_start_matches(prefix);
+    ensure!(!trimmed.is_empty(), "{label} must not be empty");
     let mut slug = String::with_capacity(trimmed.len().min(max_len));
     let mut last_dash = false;
     for ch in trimmed.chars() {
@@ -459,6 +467,10 @@ impl ChatSignalKind {
 
     /// Parse a typed signal or validate and lowercase a custom tag (`1..=CHAT_SIGNAL_TAG_MAX_LEN` bytes).
     pub fn parse(raw: &str) -> Result<Self> {
+        ensure!(
+            raw.len() <= CHAT_TARGET_MAX_LEN,
+            "signal tag input exceeds maximum {CHAT_TARGET_MAX_LEN} bytes"
+        );
         ensure!(
             !raw.chars().any(|c| c.is_control()),
             "signal tag must not contain control characters"
@@ -939,5 +951,9 @@ mod tests {
         assert!(serde_json::from_str::<ChatSignalKind>(r#""\u001b[31mack""#).is_err());
         assert!(serde_json::from_str::<ChatSignalKind>(r#"{"custom":""}"#).is_err());
         assert!(serde_json::from_str::<ChatSignalKind>(r#"{"custom":"bad\n"}"#).is_err());
+        assert!(ChannelId::parse(&format!("{}general", " ".repeat(CHAT_TARGET_MAX_LEN))).is_err());
+        assert!(ChatSignalKind::parse(&format!("{}ack", " ".repeat(CHAT_TARGET_MAX_LEN))).is_err());
+        assert!(normalize_channel_slug("ops\n").is_err());
+        assert!(normalize_handle("agent\x1b[31m").is_err());
     }
 }

@@ -19,7 +19,7 @@ use triage_core::session::{
     StartSessionRequest, StyledRowsRequest, SyncTerminalRequest, WriteInputRequest,
 };
 
-const CHAT_CHANNEL_NAME_MAX_LEN: usize = CHAT_TARGET_MAX_LEN;
+const CHAT_CHANNEL_RAW_NAME_MAX_LEN: usize = CHAT_TARGET_MAX_LEN;
 
 /// Host percent to the wire: unknown encodes as -1 (0 is a valid reading).
 fn percent_to_wire(percent: Option<u8>) -> i16 {
@@ -61,7 +61,10 @@ fn battery_state_from_fb(state: fb::BatteryState) -> triage_core::host::BatteryS
 pub fn parse_client_message(
     msg: fb::ClientMessage<'_>,
 ) -> Result<ClientMessage, crate::ProtocolError> {
-    let id = msg.id().map(|s| serde_json::Value::String(s.to_string()));
+    let id = msg
+        .id()
+        .filter(|s| !s.is_empty())
+        .map(|s| serde_json::Value::String(s.to_string()));
     let request = match msg.payload_type() {
         fb::ClientRequestPayload::HelloRequest => {
             let req = msg.payload_as_hello_request().ok_or_else(|| {
@@ -755,7 +758,7 @@ pub fn parse_client_message(
             let raw_name = req
                 .name()
                 .ok_or_else(|| crate::ProtocolError::new("missing_field", "name is missing"))?;
-            let name = check_fb_str_len(raw_name, CHAT_CHANNEL_NAME_MAX_LEN, "name")?;
+            let name = check_fb_str_len(raw_name, CHAT_CHANNEL_RAW_NAME_MAX_LEN, "name")?;
             let kind = if req.has_kind() {
                 Some(try_channel_kind_from_fb(req.kind())?)
             } else {
@@ -3664,7 +3667,7 @@ pub(crate) fn validate_chat_client_request(
             }
         }
         ClientRequest::ChatCreateChannel { request } => {
-            check_str_len(&request.name, CHAT_CHANNEL_NAME_MAX_LEN, "name")?;
+            check_str_len(&request.name, CHAT_CHANNEL_RAW_NAME_MAX_LEN, "name")?;
             if let Some(topic) = &request.topic {
                 check_str_len(topic, CHAT_TOPIC_MAX_LEN * 4, "topic")?;
             }

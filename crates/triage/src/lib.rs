@@ -71,6 +71,7 @@ struct ChatPollTarget {
     open: bool,
     channel_id: ChannelId,
     thread_root_id: Option<u64>,
+    searching: bool,
     closed: bool,
     stopped: bool,
     next_poll_at: Option<Instant>,
@@ -90,6 +91,7 @@ impl ChatPollControl {
                     open: false,
                     channel_id,
                     thread_root_id: None,
+                    searching: false,
                     closed: false,
                     stopped: false,
                     next_poll_at: None,
@@ -114,12 +116,25 @@ impl ChatPollControl {
         }
     }
 
+    fn set_searching(&self, searching: bool) {
+        if let Ok(mut guard) = self.shared.0.lock()
+            && guard.searching != searching
+        {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.searching = searching;
+            guard.next_poll_at = Some(Instant::now() + chat_poll_interval(guard.open));
+            self.shared.1.notify_all();
+        }
+    }
+
     fn invalidate(&self) {
         if let Ok(mut guard) = self.shared.0.lock() {
             guard.generation = guard.generation.wrapping_add(1);
             // Defer the next background poll instead of waking immediately so
-            // synchronous refresh_active(mark_read: true) completes first.
+            // synchronous refresh_active(mark_read: true) completes first, while
+            // still waking any thread parked in a long error backoff wait.
             guard.next_poll_at = Some(Instant::now() + chat_poll_interval(guard.open));
+            self.shared.1.notify_all();
         }
     }
 
@@ -195,6 +210,12 @@ pub trait ChatBackend {
     fn has_background_chat_poller(&self) -> bool {
         false
     }
+
+    fn background_chat_poller_stopped(&self) -> bool {
+        false
+    }
+
+    fn set_chat_poll_searching(&self, _searching: bool) {}
 
     fn sync_chat_poll_target(
         &self,
@@ -1084,6 +1105,18 @@ impl ChatBackend for LocalSessionApp {
                 .is_some_and(|ctrl| !ctrl.0.is_stopped())
     }
 
+    fn background_chat_poller_stopped(&self) -> bool {
+        self.chat_poll_control
+            .as_ref()
+            .is_some_and(|ctrl| ctrl.0.is_stopped())
+    }
+
+    fn set_chat_poll_searching(&self, searching: bool) {
+        if let Some(ctrl) = &self.chat_poll_control {
+            ctrl.0.set_searching(searching);
+        }
+    }
+
     fn sync_chat_poll_target(
         &self,
         open: bool,
@@ -1157,7 +1190,7 @@ fn poll_chat_snapshot_once(
                     before_id: None,
                     unread_only: false,
                     limit: Some(100),
-                    mark_read: true,
+                    mark_read: !target.searching,
                 }) {
                     Ok(resp) => {
                         if let Some(ch) = channels.iter_mut().find(|c| c.id == resp.channel.id) {
@@ -1178,7 +1211,7 @@ fn poll_chat_snapshot_once(
                         before_id: None,
                         unread_only: false,
                         limit: Some(100),
-                        mark_read: true,
+                        mark_read: !target.searching,
                     }) {
                         Ok(resp) => {
                             if let Some(ch) = channels.iter_mut().find(|c| c.id == resp.channel.id)
@@ -1301,23 +1334,14 @@ fn spawn_chat_poller(
                         .min(MAX_CHAT_POLL_BACKOFF)
                 };
 
-                let Ok(guard) = thread_control.shared.0.lock() else {
+                let Ok(mut guard) = thread_control.shared.0.lock() else {
                     break;
                 };
                 if guard.closed {
                     break;
                 }
-                if guard.generation != target.generation {
-                    continue;
-                }
-                let res = thread_control.shared.1.wait_timeout(guard, wait);
-                match res {
-                    Ok((guard, _)) => {
-                        if guard.closed {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+                if guard.generation == target.generation {
+                    guard.next_poll_at = Some(Instant::now() + wait);
                 }
             }
         });
@@ -3629,6 +3653,7 @@ mod tests {
             open: true,
             channel_id: general.clone(),
             thread_root_id: Some(7),
+            searching: false,
             closed: false,
             stopped: false,
             next_poll_at: None,
@@ -3685,6 +3710,29 @@ mod tests {
         );
         assert_eq!(thread_poll_calls, vec![(None, true), (Some(7), true)]);
         assert_eq!(thread_snap.channels.unwrap()[0].unread_mention_count, 0);
+
+        // When search is active, background poller sends `mark_read: false` so hidden unread msgs
+        // keep their badges.
+        let mut search_target = ops_target.clone();
+        search_target.searching = true;
+        let mut search_calls = Vec::new();
+        let _ = poll_chat_snapshot_once(
+            &actor,
+            &search_target,
+            &mut ops_failures,
+            |_| Ok(vec![general_ch.clone()]),
+            || Ok(Vec::new()),
+            |req| {
+                search_calls.push((req.thread_root_id, req.mark_read));
+                Ok(ChatReadMessagesResponse {
+                    channel: general_ch.clone(),
+                    messages: Vec::new(),
+                    last_read_id: 10,
+                    has_more: false,
+                })
+            },
+        );
+        assert_eq!(search_calls, vec![(None, false), (Some(7), false)]);
 
         // ChatPollGuard drop closes control cleanly and mark_stopped flips liveness.
         assert!(!ctrl.is_stopped());
@@ -3784,6 +3832,20 @@ mod tests {
         assert_eq!(ctrl.current_generation(), Some(gen_before_send + 1));
         let send_deadline = ctrl.shared.0.lock().unwrap().next_poll_at;
         assert!(send_deadline.is_some_and(|d| d >= before_send + ACTIVE_CHAT_POLL_INTERVAL));
+
+        // invalidate() shrinks a far-future backoff deadline and wakes a parked waiter.
+        ctrl.shared.0.lock().unwrap().next_poll_at = Some(Instant::now() + Duration::from_secs(60));
+        let ctrl_wake = ctrl.clone();
+        let started_wait = Instant::now();
+        let wake_waiter = std::thread::spawn(move || ctrl_wake.next_target());
+        std::thread::sleep(Duration::from_millis(20));
+        ctrl.invalidate();
+        let woke = wake_waiter
+            .join()
+            .unwrap()
+            .expect("target after invalidate");
+        assert!(woke.open);
+        assert!(started_wait.elapsed() < Duration::from_secs(10));
 
         // Waiter stays deferred in next_target until closed.
         let ctrl_wait = ctrl.clone();

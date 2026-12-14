@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentAttachment;
 
+const MAX_SESSION_OR_CLIENT_ID_LEN: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct SessionId(String);
@@ -14,13 +16,18 @@ pub struct SessionId(String);
 impl SessionId {
     pub fn new(id: impl Into<String>) -> Result<Self> {
         let id = id.into();
-        ensure!(!id.trim().is_empty(), "session id must be set");
+        ensure!(
+            id.len() <= MAX_SESSION_OR_CLIENT_ID_LEN,
+            "session id exceeds {MAX_SESSION_OR_CLIENT_ID_LEN} bytes"
+        );
+        let trimmed = id.trim();
+        ensure!(!trimmed.is_empty(), "session id must be set");
         ensure!(
             !id.chars().any(char::is_control),
             "session id must not contain control characters"
         );
         ensure!(
-            !id.contains('/') && !id.contains('\\') && id != "." && !id.contains(".."),
+            !id.contains('/') && !id.contains('\\') && trimmed != "." && !id.contains(".."),
             "session id must not contain path separators or traversal segments"
         );
         Ok(Self(id))
@@ -58,6 +65,10 @@ pub struct ClientId(String);
 impl ClientId {
     pub fn new(id: impl Into<String>) -> Result<Self> {
         let id = id.into();
+        ensure!(
+            id.len() <= MAX_SESSION_OR_CLIENT_ID_LEN,
+            "client id exceeds {MAX_SESSION_OR_CLIENT_ID_LEN} bytes"
+        );
         ensure!(!id.trim().is_empty(), "client id must be set");
         ensure!(
             !id.chars().any(|c| c.is_control()),
@@ -2046,6 +2057,7 @@ mod tests {
         for (invalid, expected_err) in [
             ("", "session id must be set"),
             ("   ", "session id must be set"),
+            (" . ", "path separators or traversal segments"),
             (".", "path separators or traversal segments"),
             ("..", "path separators or traversal segments"),
             ("../etc/passwd", "path separators or traversal segments"),

@@ -8023,7 +8023,9 @@ fn replace_manifest_with_backup(temp_path: &Path, manifest_path: &Path, label: &
         }
     }
 
-    let backup_path = manifest_path.with_extension("json.bak");
+    let mut backup_os = manifest_path.as_os_str().to_os_string();
+    backup_os.push(".bak");
+    let backup_path = PathBuf::from(backup_os);
     remove_path_if_exists(&backup_path)
         .with_context(|| format!("removing stale {label} backup {}", backup_path.display()))?;
     fs::rename(manifest_path, &backup_path).with_context(|| {
@@ -8036,8 +8038,14 @@ fn replace_manifest_with_backup(temp_path: &Path, manifest_path: &Path, label: &
 
     match fs::rename(temp_path, manifest_path) {
         Ok(()) => {
-            remove_path_if_exists(&backup_path)
-                .with_context(|| format!("removing {label} backup {}", backup_path.display()))?;
+            if let Err(err) = remove_path_if_exists(&backup_path) {
+                tracing::warn!(
+                    error = ?err,
+                    backup = %backup_path.display(),
+                    label = %label,
+                    "replaced target file, but failed removing backup"
+                );
+            }
             Ok(())
         }
         Err(error) => {

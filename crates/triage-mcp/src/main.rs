@@ -1583,8 +1583,27 @@ fn chat_identity(
 ) -> std::result::Result<Value, ToolCallError> {
     let arguments = arguments_object(&arguments)?;
     let session_id = optional_session_id_arg(arguments, "session_id")?;
-    let handle = optional_non_empty_string(arguments, "handle")?.map(str::to_string);
-    let role = optional_string_allow_empty(arguments, "role")?.map(str::to_string);
+    let handle = match optional_non_empty_string(arguments, "handle")? {
+        Some(raw) => Some(
+            triage_core::chat::normalize_handle(raw)
+                .map_err(|e| JsonRpcError::invalid_params(format!("invalid handle: {e}")))?,
+        ),
+        None => None,
+    };
+    let role = match optional_string_allow_empty(arguments, "role")? {
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                return Err(JsonRpcError::invalid_params(
+                    "role must not contain control characters",
+                )
+                .into());
+            }
+            validate_mcp_str_len(raw, triage_core::chat::CHAT_ROLE_MAX_LEN * 4, "role")?;
+            validate_mcp_str_len(raw.trim(), triage_core::chat::CHAT_ROLE_MAX_LEN, "role")?;
+            Some(raw.to_string())
+        }
+        None => None,
+    };
     let include_members = optional_bool(arguments, "include_members")?.unwrap_or(true);
 
     if (handle.is_some() || role.is_some()) && session_id.is_none() {
@@ -1646,8 +1665,17 @@ fn chat_channels(
                 )
                 .into());
             }
-            let name = trim_no_control_non_empty(required_string(arguments, "name")?, "name")?
-                .to_string();
+            let raw_name = required_string(arguments, "name")?;
+            validate_mcp_str_len(raw_name, triage_core::chat::CHAT_TARGET_MAX_LEN, "name")?;
+            let name = trim_no_control_non_empty(raw_name, "name")?.to_string();
+            let slug = triage_core::chat::normalize_channel_slug(&name)
+                .map_err(|e| JsonRpcError::invalid_params(format!("invalid name: {e}")))?;
+            if slug.starts_with("dm-") {
+                return Err(JsonRpcError::invalid_params(
+                    "channel names starting with 'dm-' are reserved for direct message channels",
+                )
+                .into());
+            }
             let kind = match optional_non_empty_string(arguments, "kind")? {
                 None | Some("public") => Some(ChannelKind::Public),
                 Some("repo") => Some(ChannelKind::Repo),
@@ -1666,12 +1694,19 @@ fn chat_channels(
                         )
                         .into());
                     }
+                    validate_mcp_str_len(raw, triage_core::chat::CHAT_TOPIC_MAX_LEN * 4, "topic")?;
+                    validate_mcp_str_len(
+                        raw.trim(),
+                        triage_core::chat::CHAT_TOPIC_MAX_LEN,
+                        "topic",
+                    )?;
                     Some(raw.to_string())
                 }
                 None => None,
             };
             let member_targets =
                 optional_string_list(arguments, "member_targets")?.unwrap_or_default();
+            validate_mcp_chat_string_vec(&member_targets, "member_targets")?;
             let channel = api
                 .chat_create_channel(ChatCreateChannelRequest {
                     name,
@@ -1700,6 +1735,7 @@ fn chat_channels(
                 ))
                 .into());
             }
+            validate_mcp_chat_string_vec(&targets, "targets")?;
             let channel = api
                 .chat_open_dm(ChatOpenDmRequest {
                     requester: actor,
@@ -1750,10 +1786,26 @@ fn chat_send(api: &impl SessionApi, arguments: Value) -> std::result::Result<Val
         })?,
     };
     let body = required_string(arguments, "body")?.to_string();
+    validate_mcp_str_len(&body, triage_core::chat::CHAT_MESSAGE_MAX_BODY_LEN, "body")?;
     let thread_root_id = optional_positive_u64(arguments, "thread_root_id")?;
     let also_broadcast_to_channel =
         optional_bool(arguments, "also_broadcast_to_channel")?.unwrap_or(false);
     let mentions = optional_string_list(arguments, "mentions")?.unwrap_or_default();
+    validate_mcp_chat_string_vec(&mentions, "mentions")?;
+    for mention in &mentions {
+        let target = mention.trim().trim_start_matches('@');
+        if target.is_empty() {
+            return Err(JsonRpcError::invalid_params("mention target must not be empty").into());
+        }
+        if target.chars().any(char::is_whitespace) {
+            return Err(
+                JsonRpcError::invalid_params("mention target must not contain whitespace").into(),
+            );
+        }
+        if target.len() > 192 {
+            return Err(JsonRpcError::invalid_params("mention target exceeds 192 bytes").into());
+        }
+    }
     let wake = optional_bool(arguments, "wake")?;
 
     let response = api
@@ -1895,6 +1947,13 @@ fn chat_signal(
                 )
                 .into());
             }
+            validate_mcp_str_len(raw, triage_core::chat::CHAT_SIGNAL_NOTE_MAX_LEN * 4, "note")?;
+            let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+            validate_mcp_str_len(
+                normalized.trim(),
+                triage_core::chat::CHAT_SIGNAL_NOTE_MAX_LEN,
+                "note",
+            )?;
             Some(raw.to_string())
         }
         None => None,
@@ -1925,9 +1984,18 @@ fn chat_search(
     let viewer =
         actor_spec_from_optional_session(optional_session_id_arg(arguments, "session_id")?);
     let query = optional_non_empty_string(arguments, "query")?.map(str::to_string);
+    if let Some(ref q) = query {
+        validate_mcp_str_len(q, triage_core::chat::CHAT_SEARCH_QUERY_MAX_LEN, "query")?;
+    }
     let channel_id = optional_channel_id_arg(arguments, "channel_id")?;
     let author = optional_non_empty_string(arguments, "author")?.map(str::to_string);
+    if let Some(ref a) = author {
+        validate_mcp_str_len(a, triage_core::chat::CHAT_TARGET_MAX_LEN, "author")?;
+    }
     let mention = optional_non_empty_string(arguments, "mention")?.map(str::to_string);
+    if let Some(ref m) = mention {
+        validate_mcp_str_len(m, triage_core::chat::CHAT_TARGET_MAX_LEN, "mention")?;
+    }
     let signal = match optional_non_empty_string(arguments, "signal")? {
         Some(raw) => Some(
             ChatSignalKind::parse(raw)
@@ -2023,6 +2091,26 @@ fn session_id_arg(
     named_session_id_arg(arguments, "session_id")
 }
 
+fn validate_mcp_str_len(
+    raw: &str,
+    max_len: usize,
+    field: &str,
+) -> std::result::Result<(), ToolCallError> {
+    triage_core::chat::validate_str_byte_len(raw, max_len, field)
+        .map_err(|e| JsonRpcError::invalid_params(e.to_string()).into())
+}
+
+fn validate_mcp_chat_string_vec(
+    items: &[String],
+    field: &str,
+) -> std::result::Result<(), ToolCallError> {
+    for item in items {
+        trim_no_control_non_empty(item, field)?;
+    }
+    triage_core::chat::validate_string_vec_bounds(items, field)
+        .map_err(|e| JsonRpcError::invalid_params(e.to_string()).into())
+}
+
 fn named_session_id_arg(
     arguments: &serde_json::Map<String, Value>,
     field: &str,
@@ -2030,8 +2118,7 @@ fn named_session_id_arg(
     let raw = required_string(arguments, field)?;
     let trimmed = trim_no_control_non_empty(raw, field)?;
     SessionId::new(trimmed)
-        .with_context(|| format!("validating {field}"))
-        .map_err(ToolCallError::Tool)
+        .map_err(|err| JsonRpcError::invalid_params(format!("invalid {field}: {err}")).into())
 }
 
 fn required_string<'a>(
@@ -2073,8 +2160,7 @@ fn required_usize(
         JsonRpcError::invalid_params(format!("{field} must be a non-negative integer"))
     })?;
     usize::try_from(value)
-        .with_context(|| format!("{field} must fit in usize"))
-        .map_err(ToolCallError::Tool)
+        .map_err(|_| JsonRpcError::invalid_params(format!("{field} must fit in usize")).into())
 }
 
 fn optional_bool(
@@ -2141,9 +2227,8 @@ fn optional_usize(
         return Ok(None);
     };
     usize::try_from(value)
-        .with_context(|| format!("{field} must fit in usize"))
         .map(Some)
-        .map_err(ToolCallError::Tool)
+        .map_err(|_| JsonRpcError::invalid_params(format!("{field} must fit in usize")).into())
 }
 
 fn optional_non_empty_string<'a>(
@@ -2201,9 +2286,8 @@ fn optional_session_id_arg(
     match optional_non_empty_string(arguments, field)? {
         None => Ok(None),
         Some(raw) => SessionId::new(raw)
-            .with_context(|| format!("validating {field}"))
             .map(Some)
-            .map_err(ToolCallError::Tool),
+            .map_err(|err| JsonRpcError::invalid_params(format!("invalid {field}: {err}")).into()),
     }
 }
 
@@ -2211,8 +2295,7 @@ fn parse_channel_id_str(raw: &str, field: &str) -> std::result::Result<ChannelId
     let trimmed = trim_no_control_non_empty(raw, field)?;
     let normalized = trimmed.strip_prefix('#').unwrap_or(trimmed);
     ChannelId::parse(normalized)
-        .with_context(|| format!("validating {field}"))
-        .map_err(ToolCallError::Tool)
+        .map_err(|err| JsonRpcError::invalid_params(format!("invalid {field}: {err}")).into())
 }
 
 fn channel_id_arg(
@@ -4906,6 +4989,88 @@ mod tests {
             &server,
             "chat_search",
             json!({ "signal": &"x".repeat(triage_core::chat::CHAT_SIGNAL_TAG_MAX_LEN + 1) }),
+        );
+        assert_invalid_params(&server, "chat_read", json!({ "channel_id": "a/b" }));
+        assert_invalid_params(
+            &server,
+            "chat_send",
+            json!({ "channel_id": "general", "from_session_id": "../bad", "body": "hi" }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "create", "session_id": "session-1", "name": "!!!" }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "create", "session_id": "session-1", "name": "dm-ops" }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "dm", "session_id": "session-1", "targets": ["  "] }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_identity",
+            json!({ "session_id": "session-1", "role": "bad\nrole" }),
+        );
+        let role_too_padded = format!("{}x", " ".repeat(triage_core::chat::CHAT_ROLE_MAX_LEN * 4));
+        assert_invalid_params(
+            &server,
+            "chat_identity",
+            json!({ "session_id": "session-1", "role": role_too_padded }),
+        );
+        let name_too_padded = format!("{}ops", " ".repeat(triage_core::chat::CHAT_TARGET_MAX_LEN));
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "create", "session_id": "session-1", "name": name_too_padded }),
+        );
+        let topic_too_padded = format!(
+            "{}topic",
+            " ".repeat(triage_core::chat::CHAT_TOPIC_MAX_LEN * 4)
+        );
+        assert_invalid_params(
+            &server,
+            "chat_channels",
+            json!({ "action": "create", "session_id": "session-1", "name": "ops", "topic": topic_too_padded }),
+        );
+        let note_too_padded = format!(
+            "{}note",
+            " ".repeat(triage_core::chat::CHAT_SIGNAL_NOTE_MAX_LEN * 4)
+        );
+        assert_invalid_params(
+            &server,
+            "chat_signal",
+            json!({
+                "channel_id": "general",
+                "message_id": 1,
+                "session_id": "session-1",
+                "signal": "ack",
+                "note": note_too_padded,
+            }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_send",
+            json!({
+                "channel_id": "general",
+                "from_session_id": "session-1",
+                "body": "hi",
+                "mentions": ["bad target"],
+            }),
+        );
+        assert_invalid_params(
+            &server,
+            "chat_send",
+            json!({
+                "channel_id": "general",
+                "from_session_id": "session-1",
+                "body": "hi",
+                "mentions": ["x".repeat(193)],
+            }),
         );
     }
 }

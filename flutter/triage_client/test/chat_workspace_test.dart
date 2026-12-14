@@ -850,4 +850,147 @@ void main() {
       expect(controller.text, 'Ask @backend  about logs');
     },
   );
+
+  testWidgets(
+    'ChatWorkspace handles long handles/notes without overflow, gates thread on activeChannel, and shows empty search copy',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final longMsg = ChatMessageVm(
+        id: 11,
+        channelId: 'general',
+        authorId: 'session:long',
+        authorHandle: 'a' * 48,
+        authorKind: 'agent',
+        authorSessionId: 'long',
+        body: 'Overflow check body',
+        signals: [
+          ChatSignalVm(
+            kind: 'blocked',
+            actorId: 'session:long',
+            actorHandle: 'b' * 48,
+            note: 'note ' * 60,
+          ),
+        ],
+      );
+
+      Widget buildTest({
+        required String selectedChannelId,
+        int? threadRootId,
+        List<ChatMessageVm>? searchResults,
+      }) {
+        return MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: ChatWorkspace(
+              connected: true,
+              channels: sampleChannels,
+              members: sampleMembers,
+              selectedChannelId: selectedChannelId,
+              messages: [longMsg],
+              threadRootId: threadRootId,
+              threadMessages: [longMsg],
+              searchResults: searchResults,
+              searchQuery: searchResults == null ? null : 'missing',
+              loading: false,
+              errorMessage: null,
+              onBackToTerminal: () {},
+              onSelectChannel: (_) {},
+              onCreateChannel: (_, _) async {},
+              onOpenDm: (_) async {},
+              onSendMessage:
+                  (
+                    _, {
+                    threadRootId,
+                    alsoBroadcastToChannel = false,
+                    wake,
+                  }) async {},
+              onOpenThread: (_) {},
+              onCloseThread: () {},
+              onApplySignal: (_, _, {exclusiveClaim = false}) async {},
+              onSearch: (_) async {},
+              onClearSearch: () {},
+              onJumpToSession: (_) {},
+            ),
+          ),
+        );
+      }
+
+      // 360px mobile card with 48-byte handle and 300-byte signal note renders cleanly.
+      await tester.pumpWidget(buildTest(selectedChannelId: 'general'));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      // Empty search results shows search-specific copy.
+      await tester.pumpWidget(
+        buildTest(selectedChannelId: 'general', searchResults: const []),
+      );
+      await tester.pump();
+      expect(find.text('No matching messages.'), findsOneWidget);
+
+      // Thread composer is disabled when selectedChannelId has no matching activeChannel.
+      await tester.pumpWidget(
+        buildTest(selectedChannelId: 'missing-room', threadRootId: 11),
+      );
+      await tester.pump();
+      final threadField = tester.widget<TextField>(
+        find.widgetWithText(TextField, 'Reply in thread...'),
+      );
+      expect(threadField.enabled, isFalse);
+
+      // Long member role and handle in New DM dialog render without overflow on 360px mobile.
+      final longRoleMember = ChatMemberVm(
+        actorId: 'session:long',
+        kind: 'agent',
+        handle: 'h' * 48,
+        role: 'role-segment ' * 7,
+        presence: 'idle_ready',
+        sessionId: 'long',
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: ChatWorkspace(
+              connected: true,
+              channels: sampleChannels,
+              members: [longRoleMember],
+              selectedChannelId: 'general',
+              messages: [longMsg],
+              threadRootId: null,
+              threadMessages: const [],
+              searchResults: null,
+              searchQuery: null,
+              errorMessage: null,
+              loading: false,
+              onBackToTerminal: () {},
+              onSelectChannel: (_) {},
+              onCreateChannel: (_, _) async {},
+              onOpenDm: (_) async {},
+              onSendMessage:
+                  (
+                    _, {
+                    threadRootId,
+                    alsoBroadcastToChannel = false,
+                    wake,
+                  }) async {},
+              onOpenThread: (_) {},
+              onCloseThread: () {},
+              onApplySignal: (_, _, {exclusiveClaim = false}) async {},
+              onSearch: (_) async {},
+              onClearSearch: () {},
+              onJumpToSession: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.byTooltip('New DM'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

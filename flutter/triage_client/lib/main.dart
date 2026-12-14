@@ -3765,6 +3765,13 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     _chatError = null;
   }
 
+  void _closeChatWorkspace() {
+    _chatOpen = false;
+    _chatSearchSeq++;
+    _chatSearchResults = null;
+    _chatSearchQuery = null;
+  }
+
   Future<bool> _seedChatState(
     int generation, {
     bool loadSelectedChannel = true,
@@ -3821,7 +3828,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         }
       });
       if (loadSelectedChannel && _chatOpen) {
-        await _loadSelectedChatChannel(markRead: true);
+        await _loadSelectedChatChannel(markRead: _chatSearchResults == null);
       }
       return true;
     } on TriageAuthException {
@@ -3899,7 +3906,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         !_chatOpen) {
       return;
     }
-    await _loadSelectedChatChannel(markRead: true);
+    await _loadSelectedChatChannel(markRead: _chatSearchResults == null);
   }
 
   Future<void> _runChatAction(
@@ -3942,7 +3949,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         _chatSelectedChannelId != vm.id) {
       return;
     }
-    await _loadSelectedChatChannel(markRead: true);
+    await _loadSelectedChatChannel(markRead: _chatSearchResults == null);
   }
 
   List<ChatMessageVm> _decodeChatMessages(Map<String, dynamic> resp) {
@@ -3965,7 +3972,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     final newerById = <int, ChatMessageVm>{};
     for (final m in liveList) {
       final msgSeq = _chatMessagePushSeq[m.id] ?? 0;
-      if (m.id > maxId || (m.id >= minId && msgSeq > pushSeqAtStart)) {
+      if ((snapshot.isNotEmpty && m.id > maxId) ||
+          (m.id >= minId && msgSeq > pushSeqAtStart)) {
         newerById[m.id] = m;
       }
     }
@@ -4108,6 +4116,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     }
     final channelIds = {for (final ch in _chatChannels) ch.id};
     _chatChannelPushSeq.removeWhere((id, _) => !channelIds.contains(id));
+    _chatMarkedReadIds.removeWhere((id, _) => !channelIds.contains(id));
     if (_chatChannelPushSeq.length > _maxChatPushSeqEntries) {
       final entries = _chatChannelPushSeq.entries.toList()
         ..sort((a, b) => a.value.compareTo(b.value));
@@ -4239,7 +4248,12 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
             next[idx] = msg;
             _chatMessages = next;
           } else if (isNewPost) {
-            _chatMessages = [..._chatMessages, msg];
+            final trimmed = _chatMessages.length >= _maxChatPushSeqEntries
+                ? _chatMessages.sublist(
+                    _chatMessages.length - (_maxChatPushSeqEntries - 1),
+                  )
+                : _chatMessages;
+            _chatMessages = [...trimmed, msg];
           }
         }
         if (_chatThreadRootId != null &&
@@ -4251,7 +4265,12 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
             next[idx] = msg;
             _chatThreadMessages = next;
           } else if (isNewPost) {
-            _chatThreadMessages = [..._chatThreadMessages, msg];
+            final trimmed = _chatThreadMessages.length >= _maxChatPushSeqEntries
+                ? _chatThreadMessages.sublist(
+                    _chatThreadMessages.length - (_maxChatPushSeqEntries - 1),
+                  )
+                : _chatThreadMessages;
+            _chatThreadMessages = [...trimmed, msg];
           }
         }
       }
@@ -4327,6 +4346,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
               _chatMarkedReadIds[ch.id] = ackedId;
             }
             setState(() {
+              _chatChannelPushSeq[ch.id] = ++_chatPushSeq;
               final idx = _chatChannels.indexWhere((c) => c.id == ch.id);
               if (idx != -1) {
                 final existing = _chatChannels[idx];
@@ -4364,7 +4384,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       (s) => s.remoteSessionId == sessionId || s.sessionId == sessionId,
     );
     if (idx != -1) {
-      setState(() => _chatOpen = false);
+      setState(_closeChatWorkspace);
       _selectSession(idx);
     }
   }
@@ -6131,6 +6151,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       _connectionStatus = 'Error';
       _connectionStatusColor = const Color(0xffff6b6b);
       _daemonStats = null;
+      _chatLoading = false;
       _markAttachedSessionsDisconnected();
     });
     _scheduleReconnect();
@@ -6227,7 +6248,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         session.isRemote &&
         _sessionIdFor(session) != null;
     setState(() {
-      _chatOpen = false;
+      _closeChatWorkspace();
       if (_isClientConnected &&
           session.isRemote &&
           !session.unsupportedSyncDaemon &&
@@ -7115,7 +7136,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
               _sessions[existingIndex].dispose();
               _sessions[existingIndex] = session;
               _selectedIndex = existingIndex;
-              _chatOpen = false;
+              _closeChatWorkspace();
               // Same controller swap as the load path: a pane mounted for the
               // placeholder keeps listening to its controller otherwise.
               TerminalPane.rebindSessionController(
@@ -7125,7 +7146,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
             } else {
               _sessions.insert(0, session);
               _selectedIndex = 0;
-              _chatOpen = false;
+              _closeChatWorkspace();
             }
             _connectionStatus = 'Connected to Daemon';
             _connectionStatusColor = const Color(0xff7fd1c7);
@@ -7205,7 +7226,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     _setupSessionInputListener(session);
 
     setState(() {
-      _chatOpen = false;
+      _closeChatWorkspace();
       _createdSessionCount = scratchId;
       _sessions.insert(0, session);
       _selectedIndex = 0;
@@ -7709,7 +7730,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         ),
         onToggleChat: () {
           if (_chatOpen) {
-            setState(() => _chatOpen = false);
+            setState(_closeChatWorkspace);
           } else {
             _openChatWorkspace();
           }
@@ -7777,10 +7798,14 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
                     _chatError?.startsWith('Failed to load chat:') == true) {
                   unawaited(_seedChatState(_connectGeneration));
                 } else {
-                  unawaited(_loadSelectedChatChannel(markRead: true));
+                  unawaited(
+                    _loadSelectedChatChannel(
+                      markRead: _chatSearchResults == null,
+                    ),
+                  );
                 }
               },
-              onBackToTerminal: () => setState(() => _chatOpen = false),
+              onBackToTerminal: () => setState(_closeChatWorkspace),
               onOpenRail: isMobile ? openRail : null,
               onSelectChannel: (channelId) {
                 setState(() => _switchSelectedChatChannel(channelId));
@@ -7821,7 +7846,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
                         targetChannelId != _chatSelectedChannelId) {
                       return;
                     }
-                    await _loadSelectedChatChannel(markRead: true);
+                    await _loadSelectedChatChannel(
+                      markRead: _chatSearchResults == null,
+                    );
                   }),
               onOpenThread: (message) {
                 final rootId = message.threadRootId ?? message.id;
@@ -7834,7 +7861,11 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
                   _chatThreadMessages = const [];
                 });
                 if (_isClientConnected) {
-                  unawaited(_loadSelectedChatChannel(markRead: true));
+                  unawaited(
+                    _loadSelectedChatChannel(
+                      markRead: _chatSearchResults == null,
+                    ),
+                  );
                 }
               },
               onCloseThread: () {
@@ -7893,7 +7924,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
                     _chatSearchQuery = null;
                   });
                   if (_isClientConnected) {
-                    await _loadSelectedChatChannel(markRead: true);
+                    await _loadSelectedChatChannel(
+                      markRead: _chatSearchResults == null,
+                    );
                   }
                   return;
                 }
@@ -7966,7 +7999,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
                     child: workspace,
                   ),
                 ),
-                if (_sidebarCollapsed && _sessions.isEmpty)
+                if (_sidebarCollapsed && _sessions.isEmpty && !_chatOpen)
                   Positioned(
                     top: 4,
                     left: 4,

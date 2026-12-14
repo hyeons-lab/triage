@@ -554,6 +554,13 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut LocalSession
             Event::Key(key) if chat_ui.open => {
                 needs_draw = true;
                 pending_confirmation = None;
+                #[cfg(windows)]
+                if chat_ui.focus == chat_ui::ChatFocus::Composer && is_explicit_paste_chord(key) {
+                    if let Some(text) = read_windows_clipboard() {
+                        chat_ui.handle_paste(&text);
+                    }
+                    continue;
+                }
                 match chat_ui.handle_key(key, app) {
                     chat_ui::ChatKeyOutcome::Consumed => {}
                     chat_ui::ChatKeyOutcome::CloseChat

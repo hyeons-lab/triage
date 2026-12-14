@@ -339,44 +339,24 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
     }
 
     pub fn handle_binary_message(&mut self, message: &[u8]) -> Vec<u8> {
-        let response = match ::flatbuffers::root::<
-            triage_core::generated::triage::generated::ClientMessage,
-        >(message)
-        {
-            Ok(fb_msg) => {
-                let id = fb_msg
-                    .id()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| Value::String(s.to_string()));
-                let payload_type = fb_msg.payload_type();
-                let auth_exempt = matches!(
-                    payload_type,
-                    triage_core::generated::triage::generated::ClientRequestPayload::HelloRequest
-                        | triage_core::generated::triage::generated::ClientRequestPayload::PairingChallengeRequest
-                        | triage_core::generated::triage::generated::ClientRequestPayload::PairRequest
-                        | triage_core::generated::triage::generated::ClientRequestPayload::PairViaTailscaleRequest
-                );
-                if let Some(err) = self.unauthorized_if_unauthenticated(&id, auth_exempt) {
-                    err
-                } else {
-                    match flatbuffers_proto::parse_client_message(fb_msg) {
-                        Ok(parsed) => self.handle_message(parsed),
-                        Err(error) => ServerMessage::Error { id, error },
-                    }
-                }
-            }
-            Err(error) => ServerMessage::Error {
-                id: None,
-                error: ProtocolError::new("invalid_flatbuffer", error.to_string()),
-            },
-        };
-
+        let response = self
+            .process_binary_message(message, false)
+            .expect("handle_binary_message never suppresses responses");
         flatbuffers_proto::serialize_server_message(&response)
     }
 
     /// Handles a FlatBuffers binary message, returning `None` for fire-and-forget
     /// `AckTerminalSync` frames that omit `id` and succeed cleanly.
     pub fn handle_binary_message_optional(&mut self, message: &[u8]) -> Option<Vec<u8>> {
+        self.process_binary_message(message, true)
+            .map(|response| flatbuffers_proto::serialize_server_message(&response))
+    }
+
+    fn process_binary_message(
+        &mut self,
+        message: &[u8],
+        suppress_ack: bool,
+    ) -> Option<ServerMessage> {
         let response = match ::flatbuffers::root::<
             triage_core::generated::triage::generated::ClientMessage,
         >(message)
@@ -399,7 +379,8 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                 } else {
                     match flatbuffers_proto::parse_client_message(fb_msg) {
                         Ok(parsed) => {
-                            let is_fire_and_forget_ack = is_absent_id(&parsed.id)
+                            let is_fire_and_forget_ack = suppress_ack
+                                && is_absent_id(&parsed.id)
                                 && matches!(parsed.request, ClientRequest::AckTerminalSync { .. });
                             let resp = self.handle_message(parsed);
                             if is_fire_and_forget_ack
@@ -419,7 +400,7 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
             },
         };
 
-        Some(flatbuffers_proto::serialize_server_message(&response))
+        Some(response)
     }
 
     pub fn handle_message(&mut self, message: ClientMessage) -> ServerMessage {

@@ -172,6 +172,8 @@ impl ChatState {
     }
 
     fn apply_reloaded(&mut self, reloaded: ChatState) {
+        let mut touched: HashSet<ChannelId> = self.channels.keys().cloned().collect();
+        touched.extend(reloaded.channels.keys().cloned());
         self.next_message_id = reloaded.next_message_id;
         self.channels = reloaded.channels;
         self.profiles = reloaded.profiles;
@@ -179,6 +181,10 @@ impl ChatState {
         self.messages = reloaded.messages;
         self.repo_channel_by_root = reloaded.repo_channel_by_root;
         self.metadata_load_error = reloaded.metadata_load_error;
+        for ch_id in touched {
+            let entry = self.channel_log_seq.entry(ch_id).or_default();
+            *entry = entry.wrapping_add(1);
+        }
     }
 
     fn has_active_waiters(&self, actor_id: &str) -> bool {
@@ -207,7 +213,7 @@ impl ChatState {
             messages: HashMap::new(),
             active_waiters: HashMap::new(),
             last_wake_at: HashMap::new(),
-            removed_actors: HashSet::new(),
+            removed_actors: self.removed_actors.clone(),
             repo_channel_by_root: self.repo_channel_by_root.clone(),
             channel_log_seq: HashMap::new(),
             metadata_load_error: self.metadata_load_error.clone(),
@@ -388,6 +394,10 @@ impl ChatHub {
 
         let now = now_unix_millis();
         let mut state = self.lock_state()?;
+        ensure!(
+            !state.removed_actors.contains(&actor_id),
+            "session '{actor_id}' has been removed"
+        );
         let prev_handle = state.profiles.get(&actor_id).map(|p| p.handle.clone());
         let mut staged = state.stage_catalog();
         ensure_actor_profile(&mut staged, &request.actor, session_info, now);
@@ -411,7 +421,7 @@ impl ChatHub {
         let committed_profile = state
             .profiles
             .get(&actor_id)
-            .expect("profile inserted above");
+            .with_context(|| format!("missing profile for '{actor_id}' after commit"))?;
         let handle_changed = prev_handle.as_deref() != Some(committed_profile.handle.as_str());
         let profile = build_member_profile(
             committed_profile,
@@ -447,7 +457,9 @@ impl ChatHub {
         for info in sessions.values() {
             if !info.exited {
                 let actor = ChatActorSpec::for_session(info.session_id.clone());
-                changed |= ensure_actor_profile(&mut staged, &actor, Some(info), now);
+                if !state.removed_actors.contains(&actor.canonical_actor_id()) {
+                    changed |= ensure_actor_profile(&mut staged, &actor, Some(info), now);
+                }
             }
         }
         if changed {
@@ -459,7 +471,9 @@ impl ChatHub {
             .profiles
             .values()
             .map(|p| {
-                let info = p.session_id.as_ref().and_then(|sid| sessions.get(sid));
+                let info = (!state.removed_actors.contains(&p.actor_id))
+                    .then(|| p.session_id.as_ref().and_then(|sid| sessions.get(sid)))
+                    .flatten();
                 let waiting = state.has_active_waiters(&p.actor_id);
                 build_member_profile(p, info, waiting, &state.channels)
             })
@@ -476,16 +490,18 @@ impl ChatHub {
     ) -> Result<Vec<ChatChannel>> {
         let now = now_unix_millis();
         let mut state = self.lock_state()?;
+        let viewer_id = request.viewer.canonical_actor_id();
         let mut staged = state.stage_catalog();
         let mut changed = ensure_defaults(&mut staged);
-        if request.viewer.session_id.is_some() || request.viewer.client_id.is_some() {
+        if (request.viewer.session_id.is_some() || request.viewer.client_id.is_some())
+            && !state.removed_actors.contains(&viewer_id)
+        {
             changed |= ensure_actor_profile(&mut staged, &request.viewer, viewer_info, now);
         }
         if changed {
             self.save_metadata(&staged)?;
             state.commit_catalog(staged);
         }
-        let viewer_id = request.viewer.canonical_actor_id();
 
         let mut out: Vec<ChatChannel> = state
             .channels
@@ -530,9 +546,13 @@ impl ChatHub {
         let topic = validate_optional_text(request.topic.as_deref(), CHAT_TOPIC_MAX_LEN, "topic")?;
 
         let mut state = self.lock_state()?;
+        let creator_id = request.creator.canonical_actor_id();
+        ensure!(
+            !state.removed_actors.contains(&creator_id),
+            "session '{creator_id}' has been removed"
+        );
         let mut staged = state.stage_catalog();
         ensure_actor_profile(&mut staged, &request.creator, creator_info, now);
-        let creator_id = request.creator.canonical_actor_id();
 
         if let Some(existing) = staged.channels.get(&channel_id) {
             ensure!(
@@ -581,7 +601,10 @@ impl ChatHub {
 
         self.save_metadata(&staged)?;
         state.commit_catalog(staged);
-        let ch_ref = state.channels.get(&channel_id).expect("channel inserted");
+        let ch_ref = state
+            .channels
+            .get(&channel_id)
+            .with_context(|| format!("missing created channel '{channel_id}'"))?;
         let ch_view = build_channel_view(&state, ch_ref, &creator_id);
         let mut dispatch = ChatDispatch::default();
         if is_human_visible_channel(ch_ref) {
@@ -601,11 +624,18 @@ impl ChatHub {
     ) -> Result<(ChatChannel, ChatDispatch)> {
         let mut state = self.lock_state()?;
         let requester_id = request.requester.canonical_actor_id();
+        ensure!(
+            !state.removed_actors.contains(&requester_id),
+            "session '{requester_id}' has been removed"
+        );
         let mut staged = state.stage_catalog();
         let (channel_id, is_new) =
             self.open_dm_into(&mut staged, request, requester_info, sessions, true)?;
         state.commit_catalog(staged);
-        let ch_ref = state.channels.get(&channel_id).expect("dm inserted");
+        let ch_ref = state
+            .channels
+            .get(&channel_id)
+            .with_context(|| format!("missing DM channel '{channel_id}'"))?;
         let view = build_channel_view(&state, ch_ref, &requester_id);
         let mut dispatch = ChatDispatch::default();
         if is_new && is_human_visible_channel(ch_ref) {
@@ -687,9 +717,13 @@ impl ChatHub {
     ) -> Result<(ChatChannel, ChatDispatch)> {
         let now = now_unix_millis();
         let mut state = self.lock_state()?;
+        let actor_id = request.actor.canonical_actor_id();
+        ensure!(
+            !state.removed_actors.contains(&actor_id),
+            "session '{actor_id}' has been removed"
+        );
         let mut staged = state.stage_catalog();
         ensure_actor_profile(&mut staged, &request.actor, actor_info, now);
-        let actor_id = request.actor.canonical_actor_id();
         {
             let channel = staged
                 .channels
@@ -722,10 +756,9 @@ impl ChatHub {
         }
         self.save_metadata(&staged)?;
         state.commit_catalog(staged);
-        let ch_ref = state
-            .channels
-            .get(&request.channel_id)
-            .expect("channel exists");
+        let ch_ref = state.channels.get(&request.channel_id).with_context(|| {
+            format!("channel '{}' missing after join/leave", request.channel_id)
+        })?;
         let view = build_channel_view(&state, ch_ref, &actor_id);
         let mut dispatch = ChatDispatch::default();
         if is_human_visible_channel(ch_ref) {
@@ -848,14 +881,18 @@ impl ChatHub {
         validate_string_vec_bounds(&request.mentions, "mentions")?;
 
         let now = now_unix_millis();
+        let sender_id = request.sender.canonical_actor_id();
+        ensure!(
+            !state.removed_actors.contains(&sender_id),
+            "session '{sender_id}' has been removed"
+        );
         ensure_defaults(&mut staged);
         ensure_actor_profile(&mut staged, &request.sender, sender_info, now);
-        let sender_id = request.sender.canonical_actor_id();
         let (sender_handle, sender_kind, sender_session_id) = {
             let p = staged
                 .profiles
                 .get(&sender_id)
-                .expect("sender profile ensured");
+                .with_context(|| format!("missing sender profile '{sender_id}'"))?;
             (p.handle.clone(), p.kind, p.session_id.clone())
         };
 
@@ -974,7 +1011,7 @@ impl ChatHub {
             let ch = staged
                 .channels
                 .get_mut(&request.channel_id)
-                .expect("channel exists");
+                .with_context(|| format!("channel '{}' not found", request.channel_id))?;
             is_dm = ch.kind == ChannelKind::Direct;
             prev_last_message_id = ch.last_message_id;
             if !is_dm && !ch.member_ids.contains(&sender_id) {
@@ -1126,7 +1163,7 @@ impl ChatHub {
         let channel_ref = state
             .channels
             .get(&request.channel_id)
-            .expect("channel exists");
+            .with_context(|| format!("channel '{}' missing after commit", request.channel_id))?;
         for target_actor in candidate_actors {
             if state.removed_actors.contains(&target_actor) {
                 continue;
@@ -1170,7 +1207,7 @@ impl ChatHub {
         let ch_ref = state
             .channels
             .get(&request.channel_id)
-            .expect("channel exists");
+            .with_context(|| format!("channel '{}' missing after commit", request.channel_id))?;
         let human_visible = is_human_visible_channel(ch_ref);
         let mut dispatch = ChatDispatch {
             wake_targets,
@@ -1355,16 +1392,19 @@ impl ChatHub {
 
         let mut staged = state.stage_catalog();
         let mut profile_dirty = ensure_defaults(&mut staged);
-        if request.viewer.session_id.is_some() || request.viewer.client_id.is_some() {
+        if (request.viewer.session_id.is_some() || request.viewer.client_id.is_some())
+            && !state.removed_actors.contains(&viewer_id)
+        {
             profile_dirty |= ensure_actor_profile(&mut staged, &request.viewer, viewer_info, now);
         }
-        {
+        let ch_is_dm = {
             let ch = staged
                 .channels
                 .get(&request.channel_id)
                 .with_context(|| format!("channel '{}' not found", request.channel_id))?;
             ensure_channel_access(ch, &viewer_id)?;
-        }
+            ch.kind == ChannelKind::Direct
+        };
 
         let current_cursor = staged
             .cursors
@@ -1429,6 +1469,7 @@ impl ChatHub {
         // while still clearing mentions inside thread-only replies after the latest stream msg.
         if request.mark_read
             && request.before_id.is_none()
+            && !state.removed_actors.contains(&viewer_id)
             && let Some(max_seen) = filtered.iter().map(|m| m.id).max()
             && max_seen > new_cursor
         {
@@ -1441,10 +1482,12 @@ impl ChatHub {
             let target_cursor = if request.thread_root_id.is_none() {
                 if let Some(after) = effective_after.filter(|&a| a > new_cursor) {
                     let has_skipped_unread = source_msgs.iter().copied().any(|m| {
-                        (m.thread_root_id.is_none() || m.also_broadcast_to_channel)
-                            && m.id > new_cursor
+                        m.id > new_cursor
                             && m.id <= after
                             && m.author_id != viewer_id
+                            && ((m.thread_root_id.is_none() || m.also_broadcast_to_channel)
+                                || (m.thread_root_id.is_some()
+                                    && is_unread_mention_for_viewer(m, ch_is_dm, &viewer_id)))
                     });
                     if has_skipped_unread || history_incomplete {
                         new_cursor
@@ -1455,6 +1498,19 @@ impl ChatHub {
                     max_seen
                 }
             } else {
+                let has_skipped_in_thread = effective_after
+                    .filter(|&a| a > new_cursor)
+                    .is_some_and(|after| {
+                        source_msgs.iter().copied().any(|m| {
+                            let in_requested_thread = request
+                                .thread_root_id
+                                .is_some_and(|root| m.id == root || m.thread_root_id == Some(root));
+                            in_requested_thread
+                                && m.id > new_cursor
+                                && m.id <= after
+                                && m.author_id != viewer_id
+                        })
+                    });
                 let has_unread_other = source_msgs.iter().copied().any(|m| {
                     let in_requested_thread = request.thread_root_id.is_some_and(|root_id| {
                         m.id == root_id || m.thread_root_id == Some(root_id)
@@ -1464,7 +1520,7 @@ impl ChatHub {
                         && m.id <= max_seen
                         && m.author_id != viewer_id
                 });
-                if has_unread_other || history_incomplete {
+                if has_unread_other || has_skipped_in_thread || history_incomplete {
                     new_cursor
                 } else {
                     max_seen
@@ -1492,7 +1548,7 @@ impl ChatHub {
         let ch_ref = state
             .channels
             .get(&request.channel_id)
-            .expect("channel exists");
+            .with_context(|| format!("channel '{}' missing after read", request.channel_id))?;
         let ch_view = build_channel_view(&state, ch_ref, &viewer_id);
         let mut dispatch = ChatDispatch::default();
         if cursor_changed && viewer_id == HUMAN_ACTOR_ID && is_human_visible_channel(ch_ref) {
@@ -1726,6 +1782,10 @@ impl ChatHub {
         let now = now_unix_millis();
         let mut state = self.lock_state()?;
         let actor_id = request.actor.canonical_actor_id();
+        ensure!(
+            !state.removed_actors.contains(&actor_id),
+            "session '{actor_id}' has been removed"
+        );
         let prefetched_disk_msg = loop {
             let seq_before = state
                 .channel_log_seq
@@ -1899,9 +1959,13 @@ impl ChatHub {
     ) -> Result<(ChatChannel, ChatDispatch)> {
         let now = now_unix_millis();
         let mut state = self.lock_state()?;
+        let viewer_id = request.viewer.canonical_actor_id();
+        ensure!(
+            !state.removed_actors.contains(&viewer_id),
+            "session '{viewer_id}' has been removed"
+        );
         let mut staged = state.stage_catalog();
         let mut profile_dirty = ensure_defaults(&mut staged);
-        let viewer_id = request.viewer.canonical_actor_id();
         let ch_last_id = {
             let ch = staged
                 .channels
@@ -1937,7 +2001,7 @@ impl ChatHub {
         let ch_ref = state
             .channels
             .get(&request.channel_id)
-            .expect("channel exists");
+            .with_context(|| format!("channel '{}' missing after mark_read", request.channel_id))?;
         let view = build_channel_view(&state, ch_ref, &viewer_id);
         let mut dispatch = ChatDispatch::default();
         if changed && viewer_id == HUMAN_ACTOR_ID && is_human_visible_channel(ch_ref) {
@@ -2350,7 +2414,6 @@ fn ensure_actor_profile(
     let actor_id = actor.canonical_actor_id();
     let general_id = ChannelId::default();
     if let Some(session_id) = &actor.session_id {
-        state.removed_actors.remove(&actor_id);
         let is_new_profile = !state.profiles.contains_key(&actor_id);
         if let Some(existing) = state.profiles.get_mut(&actor_id) {
             // Preserve existing Agent classification when a caller has no live session_info
@@ -2549,7 +2612,9 @@ fn resolve_target_actor_id(
             if state.profiles.contains_key(&canonical) {
                 return Some(canonical);
             }
-            if let Some(info) = sessions.get(&exact_sid) {
+            if !state.removed_actors.contains(&canonical)
+                && let Some(info) = sessions.get(&exact_sid)
+            {
                 ensure_actor_profile(
                     state,
                     &ChatActorSpec::for_session(exact_sid),
@@ -2570,6 +2635,11 @@ fn resolve_target_actor_id(
         let mut ci_sids: Vec<&SessionId> = sessions
             .keys()
             .filter(|s| s.as_str().eq_ignore_ascii_case(session_key))
+            .filter(|s| {
+                !state
+                    .removed_actors
+                    .contains(&format!("session:{}", s.as_str()))
+            })
             .collect();
         ci_sids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         if let Some(sid) = ci_sids.into_iter().next().cloned()
@@ -2597,9 +2667,8 @@ fn resolve_target_actor_id(
         .values()
         .filter(|info| !info.exited)
         .filter(|info| {
-            !state
-                .profiles
-                .contains_key(&format!("session:{}", info.session_id.as_str()))
+            let canonical = format!("session:{}", info.session_id.as_str());
+            !state.profiles.contains_key(&canonical) && !state.removed_actors.contains(&canonical)
         })
         .filter(|info| {
             default_session_handle(&info.session_id, Some(info)).eq_ignore_ascii_case(&lower)
@@ -2685,6 +2754,15 @@ fn build_member_profile(
         joined_channels,
         updated_at_ms: p.updated_at_ms,
     }
+}
+
+fn is_unread_mention_for_viewer(msg: &ChatMessage, is_dm: bool, viewer_id: &str) -> bool {
+    msg.author_id != viewer_id
+        && (is_dm
+            || msg
+                .mentions
+                .iter()
+                .any(|m| mention_matches_actor(m, viewer_id)))
 }
 
 fn mention_matches_actor(mention: &ChatMention, actor_id: &str) -> bool {
@@ -2978,6 +3056,29 @@ fn finalize_wait_result(
                 .and_then(|m| m.get(&msg.channel_id))
                 .copied()
                 .unwrap_or(0);
+            if let Some(after) = request.after_id.filter(|&a| a > current) {
+                let in_mem = state.messages.get(&msg.channel_id);
+                let has_skipped = in_mem.is_some_and(|msgs| {
+                    msgs.iter().any(|m| {
+                        m.id > current
+                            && m.id <= after
+                            && m.author_id != actor_id
+                            && ((m.thread_root_id.is_none() || m.also_broadcast_to_channel)
+                                || (m.thread_root_id.is_some()
+                                    && is_unread_mention_for_viewer(m, is_dm, actor_id)))
+                    })
+                });
+                let history_incomplete = match in_mem {
+                    None => true,
+                    Some(d) => {
+                        d.len() >= MAX_IN_MEMORY_MESSAGES_PER_CHANNEL
+                            && d.front().is_some_and(|f| current.saturating_add(1) < f.id)
+                    }
+                };
+                if has_skipped || history_incomplete {
+                    continue;
+                }
+            }
             let pending = cursor_updates
                 .get(&msg.channel_id)
                 .copied()
@@ -3168,8 +3269,9 @@ fn channel_log_path(chat_dir: &Path, channel_id: &ChannelId) -> PathBuf {
             acc
         },
     );
+    let first_dot_stem = encoded.split('.').next().unwrap_or("");
     let is_win_reserved = matches!(
-        encoded.to_ascii_uppercase().as_str(),
+        first_dot_stem.to_ascii_uppercase().as_str(),
         "CON"
             | "PRN"
             | "AUX"
@@ -3193,18 +3295,21 @@ fn channel_log_path(chat_dir: &Path, channel_id: &ChannelId) -> PathBuf {
             | "LPT8"
             | "LPT9"
     );
-    let stem = if is_win_reserved {
+    let safe_encoded = if is_win_reserved {
         format!(".{:02x}{}", encoded.as_bytes()[0], &encoded[1..])
-    } else if encoded.len() > 200 {
-        use sha2::{Digest, Sha256};
-        let digest = hex::encode(&Sha256::digest(channel_id.as_str().as_bytes())[..8]);
-        let mut prefix_len = 160.min(encoded.len());
-        while !encoded.is_char_boundary(prefix_len) {
-            prefix_len -= 1;
-        }
-        format!("{}-{digest}", &encoded[..prefix_len])
     } else {
         encoded
+    };
+    let stem = if safe_encoded.len() > 200 {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(&Sha256::digest(channel_id.as_str().as_bytes())[..8]);
+        let mut prefix_len = 160.min(safe_encoded.len());
+        while !safe_encoded.is_char_boundary(prefix_len) {
+            prefix_len -= 1;
+        }
+        format!("{}-{digest}", &safe_encoded[..prefix_len])
+    } else {
+        safe_encoded
     };
     chat_dir.join("channels").join(format!("{stem}.jsonl"))
 }
@@ -3227,19 +3332,55 @@ fn ensure_metadata_writable(state: &ChatState) -> Result<()> {
 
 fn load_metadata_classified(chat_dir: &Path) -> Result<MetadataLoad> {
     let path = metadata_path(chat_dir);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(MetadataLoad::Missing),
+    let mut backup_os = path.as_os_str().to_os_string();
+    backup_os.push(".bak");
+    let backup_path = PathBuf::from(backup_os);
+    let (raw, recovered_from_backup) = match fs::read_to_string(&path) {
+        Ok(raw) => (raw, false),
+        Err(err) if err.kind() == ErrorKind::NotFound => match fs::read_to_string(&backup_path) {
+            Ok(raw) => (raw, true),
+            Err(bak_err) if bak_err.kind() == ErrorKind::NotFound => {
+                return Ok(MetadataLoad::Missing);
+            }
+            Err(bak_err) => {
+                return Err(bak_err).with_context(|| {
+                    format!("reading chat metadata backup {}", backup_path.display())
+                });
+            }
+        },
         Err(err) => {
             return Err(err).with_context(|| format!("reading chat metadata {}", path.display()));
         }
     };
-    match serde_json::from_str(&raw) {
-        Ok(meta) => Ok(MetadataLoad::Loaded(meta)),
-        Err(err) => Ok(MetadataLoad::Corrupt(
-            anyhow::Error::new(err)
-                .context(format!("decoding chat metadata JSON {}", path.display())),
-        )),
+    match serde_json::from_str::<PersistedChatMetadata>(&raw) {
+        Ok(meta) => {
+            if recovered_from_backup {
+                tracing::warn!(
+                    path = %path.display(),
+                    backup = %backup_path.display(),
+                    "recovered missing chat metadata from backup file"
+                );
+                if let Err(err) = fs::rename(&backup_path, &path) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        backup = %backup_path.display(),
+                        error = ?err,
+                        "failed to promote recovered chat metadata backup"
+                    );
+                }
+            }
+            Ok(MetadataLoad::Loaded(meta))
+        }
+        Err(err) => {
+            let corrupt_path = if recovered_from_backup {
+                &backup_path
+            } else {
+                &path
+            };
+            Ok(MetadataLoad::Corrupt(anyhow::Error::new(err).context(
+                format!("decoding chat metadata JSON {}", corrupt_path.display()),
+            )))
+        }
     }
 }
 
@@ -3281,20 +3422,31 @@ fn load_chat_state_from_disk(chat_dir: &Path, phase: &str) -> Result<ChatState> 
 fn preserve_corrupt_metadata(chat_dir: &Path) -> Result<()> {
     static BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = metadata_path(chat_dir);
-    if !path.exists() {
+    let mut bak_os = path.as_os_str().to_os_string();
+    bak_os.push(".bak");
+    let bak_path = PathBuf::from(bak_os);
+    let target = if path.exists() {
+        path
+    } else if bak_path.exists() {
+        bak_path
+    } else {
         return Ok(());
-    }
+    };
     let ts = now_unix_millis();
     let mut seq = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut backup = chat_dir.join(format!("metadata.json.corrupt-{ts}-{seq}"));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("metadata.json");
+    let mut backup = chat_dir.join(format!("{file_name}.corrupt-{ts}-{seq}"));
     while backup.exists() {
         seq = BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        backup = chat_dir.join(format!("metadata.json.corrupt-{ts}-{seq}"));
+        backup = chat_dir.join(format!("{file_name}.corrupt-{ts}-{seq}"));
     }
-    fs::rename(&path, &backup).with_context(|| {
+    fs::rename(&target, &backup).with_context(|| {
         format!(
             "backing up corrupt chat metadata {} to {}",
-            path.display(),
+            target.display(),
             backup.display()
         )
     })?;
@@ -7396,17 +7548,29 @@ mod tests {
     #[test]
     fn channel_log_path_escapes_windows_reserved_device_stems() {
         let dir = Path::new("/tmp/chat-test");
-        for reserved in ["con", "nul", "prn", "aux", "com1", "lpt9"] {
+        for reserved in [
+            "con", "nul", "prn", "aux", "com1", "lpt9", "con.1", "nul:ops", "aux.txt",
+        ] {
             let ch = ChannelId::new(reserved).unwrap();
             let path = channel_log_path(dir, &ch);
             let stem = path.file_stem().unwrap().to_string_lossy();
+            let first_dot = stem.split('.').next().unwrap_or("");
             assert_ne!(
-                stem.to_ascii_uppercase(),
-                reserved.to_ascii_uppercase(),
+                first_dot.to_ascii_uppercase(),
+                reserved
+                    .split(['.', ':'])
+                    .next()
+                    .unwrap()
+                    .to_ascii_uppercase(),
                 "stem {stem} would collide with Windows DOS device"
             );
             assert!(stem.starts_with('.'));
         }
+        let long_reserved = ChannelId::new(format!("con.{}", "a:".repeat(90))).unwrap();
+        let long_path = channel_log_path(dir, &long_reserved);
+        let long_filename = long_path.file_name().unwrap().to_string_lossy();
+        assert!(long_filename.starts_with('.'));
+        assert!(long_filename.len() <= 200);
     }
 
     #[test]
@@ -7647,5 +7811,242 @@ mod tests {
             .unwrap();
         assert_eq!(full_read.last_read_id, m3.id);
         assert_eq!(full_read.channel.unread_mention_count, 0);
+    }
+
+    #[test]
+    fn metadata_loader_recovers_from_backup_and_replace_survives_locked_bak() {
+        let temp = TestTempDir::new();
+        let hub = ChatHub::open(temp.path());
+        let chat_dir = hub.chat_dir.clone();
+        let (sid, info) = test_session("s-bak", Some("bak"));
+        hub.register_profile(
+            ChatRegisterProfileRequest {
+                actor: ChatActorSpec::for_session(sid.clone()),
+                handle: None,
+                role: None,
+            },
+            Some(&info),
+        )
+        .unwrap();
+        hub.send_message(
+            ChatSendMessageRequest {
+                channel_id: ChannelId::default(),
+                thread_root_id: None,
+                also_broadcast_to_channel: false,
+                sender: ChatActorSpec::for_session(sid),
+                body: "persisted before backup".into(),
+                mentions: Vec::new(),
+                wake: Some(false),
+            },
+            Some(&info),
+            &HashMap::new(),
+        )
+        .unwrap();
+        drop(hub);
+
+        // Simulate crash between `manifest -> .bak` and `tmp -> manifest`.
+        let meta_path = metadata_path(&chat_dir);
+        let bak_path = chat_dir.join("metadata.json.bak");
+        fs::rename(&meta_path, &bak_path).unwrap();
+        let recovered = ChatHub::open(temp.path());
+        assert!(
+            recovered
+                .lock_state()
+                .unwrap()
+                .channels
+                .contains_key(&ChannelId::default())
+        );
+        assert!(!recovered.lock_state().unwrap().profiles.is_empty());
+        assert!(meta_path.exists());
+        assert!(!bak_path.exists());
+        drop(recovered);
+
+        // Corrupt `.bak` when `metadata.json` is missing names `.bak` and is quarantined cleanly.
+        fs::remove_file(&meta_path).unwrap();
+        fs::write(&bak_path, "{corrupt backup json").unwrap();
+        match load_metadata_classified(&chat_dir) {
+            Ok(MetadataLoad::Corrupt(err)) => {
+                assert!(
+                    err.to_string().contains("metadata.json.bak"),
+                    "unexpected corrupt backup context: {err}"
+                );
+            }
+            Ok(MetadataLoad::Loaded(_)) => panic!("expected corrupt backup failure"),
+            Ok(MetadataLoad::Missing) => panic!("expected corrupt backup failure, got Missing"),
+            Err(err) => panic!("expected Corrupt, got Err: {err}"),
+        }
+        let after_corrupt_bak = ChatHub::open(temp.path());
+        assert!(!bak_path.exists());
+        assert!(
+            fs::read_dir(&chat_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("metadata.json.bak.corrupt-")
+                })
+        );
+        drop(after_corrupt_bak);
+    }
+
+    #[test]
+    fn thread_read_and_stream_mention_guards_block_after_id_skips_and_removed_actor_rejects_writes()
+    {
+        let temp = TestTempDir::new();
+        let hub = ChatHub::open(temp.path());
+        let (sid1, info1) = test_session("s-alpha", Some("alpha"));
+        let (sid2, info2) = test_session("s-beta", Some("beta"));
+        let sessions =
+            HashMap::from([(sid1.clone(), info1.clone()), (sid2.clone(), info2.clone())]);
+
+        let (root, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1.clone()),
+                    body: "root".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+        let (t1, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: Some(root.id),
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1.clone()),
+                    body: "@beta skipped thread mention".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+        let (t2, _) = hub
+            .send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: Some(root.id),
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid1.clone()),
+                    body: "later thread msg".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info1),
+                &sessions,
+            )
+            .unwrap();
+
+        // Main-stream read with `after_id: Some(t1.id)` must not skip unread non-broadcast thread `@beta` mention `t1`.
+        let (stream_skip, _) = hub
+            .read_messages(
+                ChatReadMessagesRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    viewer: ChatActorSpec::for_session(sid2.clone()),
+                    after_id: Some(t1.id),
+                    before_id: None,
+                    unread_only: false,
+                    limit: None,
+                    mark_read: true,
+                },
+                Some(&info2),
+            )
+            .unwrap();
+        assert_eq!(stream_skip.last_read_id, 0);
+        assert_eq!(stream_skip.channel.unread_mention_count, 1);
+
+        // Thread read with `after_id: Some(t1.id)` must not skip earlier unread root/`t1` inside same thread.
+        let (thread_skip, _) = hub
+            .read_messages(
+                ChatReadMessagesRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: Some(root.id),
+                    viewer: ChatActorSpec::for_session(sid2.clone()),
+                    after_id: Some(t1.id),
+                    before_id: None,
+                    unread_only: false,
+                    limit: None,
+                    mark_read: true,
+                },
+                Some(&info2),
+            )
+            .unwrap();
+        assert_eq!(thread_skip.messages.len(), 1);
+        assert_eq!(thread_skip.messages[0].id, t2.id);
+        assert_eq!(thread_skip.last_read_id, 0);
+
+        // Removed session cannot resurrect, advance cursors, or send via stale SessionChatInfo.
+        let (sid3, info3) = test_session("s-gamma", Some("gamma"));
+        let stale_sessions = HashMap::from([
+            (sid1, info1),
+            (sid2.clone(), info2.clone()),
+            (sid3.clone(), info3),
+        ]);
+        hub.on_session_removed(&sid2);
+        hub.on_session_removed(&sid3);
+        let (removed_read, _) = hub
+            .read_messages(
+                ChatReadMessagesRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    viewer: ChatActorSpec::for_session(sid2.clone()),
+                    after_id: None,
+                    before_id: None,
+                    unread_only: false,
+                    limit: None,
+                    mark_read: true,
+                },
+                Some(&info2),
+            )
+            .unwrap();
+        assert_eq!(removed_read.last_read_id, 0);
+        assert!(
+            hub.send_message(
+                ChatSendMessageRequest {
+                    channel_id: ChannelId::default(),
+                    thread_root_id: None,
+                    also_broadcast_to_channel: false,
+                    sender: ChatActorSpec::for_session(sid2),
+                    body: "after shutdown".into(),
+                    mentions: Vec::new(),
+                    wake: Some(false),
+                },
+                Some(&info2),
+                &stale_sessions,
+            )
+            .is_err()
+        );
+        assert!(
+            hub.open_dm(
+                ChatOpenDmRequest {
+                    requester: ChatActorSpec::for_human(None),
+                    targets: vec![format!("session:{}", sid3.as_str())],
+                },
+                None,
+                &stale_sessions,
+            )
+            .is_err()
+        );
+        assert!(
+            hub.open_dm(
+                ChatOpenDmRequest {
+                    requester: ChatActorSpec::for_human(None),
+                    targets: vec!["gamma".into()],
+                },
+                None,
+                &stale_sessions,
+            )
+            .is_err()
+        );
     }
 }
