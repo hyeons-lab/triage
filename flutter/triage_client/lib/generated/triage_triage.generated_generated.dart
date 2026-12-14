@@ -1091,10 +1091,11 @@ class SessionSnapshot {
   String? get snippetDetail => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 32);
   List<int>? get rawOutputPrefix => const fb.Uint8ListReader().vTableGetNullable(_bc, _bcOffset, 34);
   AgentAttachment? get agent => AgentAttachment.reader.vTableGetNullable(_bc, _bcOffset, 36);
+  bool get exitedLive => const fb.BoolReader().vTableGet(_bc, _bcOffset, 38, false);
 
   @override
   String toString() {
-    return 'SessionSnapshot{outputSeq: ${outputSeq}, bytesLogged: ${bytesLogged}, size: ${size}, visibleRows: ${visibleRows}, styledRowsStart: ${styledRowsStart}, styledRows: ${styledRows}, cursor: ${cursor}, currentWorkingDirectory: ${currentWorkingDirectory}, context: ${context}, bracketedPasteEnabled: ${bracketedPasteEnabled}, exited: ${exited}, rawOutput: ${rawOutput}, rawOutputStart: ${rawOutputStart}, snippet: ${snippet}, snippetDetail: ${snippetDetail}, rawOutputPrefix: ${rawOutputPrefix}, agent: ${agent}}';
+    return 'SessionSnapshot{outputSeq: ${outputSeq}, bytesLogged: ${bytesLogged}, size: ${size}, visibleRows: ${visibleRows}, styledRowsStart: ${styledRowsStart}, styledRows: ${styledRows}, cursor: ${cursor}, currentWorkingDirectory: ${currentWorkingDirectory}, context: ${context}, bracketedPasteEnabled: ${bracketedPasteEnabled}, exited: ${exited}, rawOutput: ${rawOutput}, rawOutputStart: ${rawOutputStart}, snippet: ${snippet}, snippetDetail: ${snippetDetail}, rawOutputPrefix: ${rawOutputPrefix}, agent: ${agent}, exitedLive: ${exitedLive}}';
   }
 }
 
@@ -1112,7 +1113,7 @@ class SessionSnapshotBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(17);
+    fbBuilder.startTable(18);
   }
 
   int addOutputSeq(int? outputSeq) {
@@ -1183,6 +1184,10 @@ class SessionSnapshotBuilder {
     fbBuilder.addOffset(16, offset);
     return fbBuilder.offset;
   }
+  int addExitedLive(bool? exitedLive) {
+    fbBuilder.addBool(17, exitedLive);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -1207,6 +1212,7 @@ class SessionSnapshotObjectBuilder extends fb.ObjectBuilder {
   final String? _snippetDetail;
   final List<int>? _rawOutputPrefix;
   final AgentAttachmentObjectBuilder? _agent;
+  final bool? _exitedLive;
 
   SessionSnapshotObjectBuilder({
     int? outputSeq,
@@ -1226,6 +1232,7 @@ class SessionSnapshotObjectBuilder extends fb.ObjectBuilder {
     String? snippetDetail,
     List<int>? rawOutputPrefix,
     AgentAttachmentObjectBuilder? agent,
+    bool? exitedLive,
   })
       : _outputSeq = outputSeq,
         _bytesLogged = bytesLogged,
@@ -1243,7 +1250,8 @@ class SessionSnapshotObjectBuilder extends fb.ObjectBuilder {
         _snippet = snippet,
         _snippetDetail = snippetDetail,
         _rawOutputPrefix = rawOutputPrefix,
-        _agent = agent;
+        _agent = agent,
+        _exitedLive = exitedLive;
 
   /// Finish building, and store into the [fbBuilder].
   @override
@@ -1264,7 +1272,7 @@ class SessionSnapshotObjectBuilder extends fb.ObjectBuilder {
     final int? rawOutputPrefixOffset = _rawOutputPrefix == null ? null
         : fbBuilder.writeListUint8(_rawOutputPrefix!);
     final int? agentOffset = _agent?.getOrCreateOffset(fbBuilder);
-    fbBuilder.startTable(17);
+    fbBuilder.startTable(18);
     fbjs.addUint64(fbBuilder, 0, _outputSeq);
     fbjs.addUint64(fbBuilder, 1, _bytesLogged);
     if (_size != null) {
@@ -1286,6 +1294,7 @@ class SessionSnapshotObjectBuilder extends fb.ObjectBuilder {
     fbBuilder.addOffset(14, snippetDetailOffset);
     fbBuilder.addOffset(15, rawOutputPrefixOffset);
     fbBuilder.addOffset(16, agentOffset);
+    fbBuilder.addBool(17, _exitedLive);
     return fbBuilder.endTable();
   }
 

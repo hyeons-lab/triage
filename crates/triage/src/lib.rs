@@ -1018,6 +1018,7 @@ mod tests {
             snippet: None,
             snippet_detail: None,
             agent: None,
+            exited_live: false,
         };
 
         let mut app = LocalSessionApp::start_with_manager(
@@ -1753,6 +1754,7 @@ mod tests {
                 snippet: None,
                 snippet_detail: None,
                 agent: None,
+                exited_live: false,
             },
             lease: InputLeaseState::default(),
             last_completed: None,
@@ -1847,6 +1849,7 @@ mod tests {
                     snippet: None,
                     snippet_detail: None,
                     agent: None,
+                    exited_live: false,
                 },
                 lease: InputLeaseState {
                     holder: request.mode.controller_kind().map(|kind| InputLeaseHolder {
@@ -2030,6 +2033,7 @@ mod tests {
                     snippet: None,
                     snippet_detail: None,
                     agent: None,
+                    exited_live: false,
                 },
                 lease: InputLeaseState {
                     holder: request.mode.controller_kind().map(|kind| InputLeaseHolder {

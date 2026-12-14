@@ -1144,7 +1144,18 @@ impl SessionManager {
                 if !Arc::ptr_eq(&actor.last_activity_ms, &actor_token) {
                     continue;
                 }
-                let agent = if actor.clean_exit() { None } else { agent };
+                let agent = if actor.clean_exit() {
+                    if let Some(ref discarded) = agent {
+                        tracing::debug!(
+                            session_id = %session_id,
+                            discarded_agent = ?discarded,
+                            "discarding late foreground agent update after clean child exit",
+                        );
+                    }
+                    None
+                } else {
+                    agent
+                };
                 // Any received update from the current generation confirms it,
                 // even a compared-equal one: the tracker is alive and reporting.
                 *observed = true;
@@ -2178,6 +2189,7 @@ impl SessionManager {
                 styled_rows_start: coords.styled_rows_start,
                 cursor: coords.cursor.clone(),
                 exited: coords.exited,
+                exited_live: coords.exited_live,
                 bracketed_paste_enabled: coords.bracketed_paste_enabled,
                 current_working_directory: coords.current_working_directory.clone(),
                 context: coords.context.clone(),
@@ -2302,6 +2314,7 @@ impl SessionManager {
             snippet: None,
             snippet_detail: None,
             agent: None,
+            exited_live: coords.exited_live,
         };
         let mut overlaid = overlay_raw_output_history(
             base,
@@ -2548,12 +2561,16 @@ impl SessionManager {
                 last_known_cwd.clone(),
                 actor.last_activity_ms(),
                 actor.last_input_ms(),
-                // Gate on the carried attachment: the phase-3 swap below
-                // reapplies the unconfirmed-seed drop to refreshed values,
-                // so dropping here would only blind the gate and strand
-                // wrapper-launched agent sessions as dead-Live with an
-                // "already live" error.
-                agent.clone(),
+                // Clear the attachment in Phase 1 as well on a clean exit so a
+                // wrapper-launched agent session doesn't look restorable here
+                // only to be cleared in Phase 3 after replaying its log. Non-clean
+                // exits still pass through to Phase 3 where unconfirmed-seed
+                // drops apply.
+                if actor.clean_exit() {
+                    None
+                } else {
+                    agent.clone()
+                },
             )
         };
 
@@ -6839,6 +6856,7 @@ impl HistoricalSession {
             self.current_working_directory.clone(),
             self.context.clone(),
             true,
+            false,
         )
     }
 
@@ -6849,6 +6867,7 @@ impl HistoricalSession {
             self.current_working_directory.clone(),
             self.context.clone(),
             true,
+            false,
         )
     }
 
@@ -6869,6 +6888,7 @@ impl HistoricalSession {
             styled_rows_start,
             cursor: terminal_cursor(&self.output.terminal),
             exited: true,
+            exited_live: false,
             bracketed_paste_enabled: self.output.terminal.bracketed_paste_enabled(),
             is_alt_screen_active,
             is_mouse_grabbed,
@@ -8176,6 +8196,7 @@ impl ActorState {
             self.current_working_directory.clone(),
             self.context.clone(),
             self.exited,
+            self.exited,
         )
     }
 
@@ -8185,6 +8206,7 @@ impl ActorState {
             &self.size,
             self.current_working_directory.clone(),
             self.context.clone(),
+            self.exited,
             self.exited,
         )
     }
@@ -8206,6 +8228,7 @@ impl ActorState {
             styled_rows_start,
             cursor: terminal_cursor(&self.output.terminal),
             exited: self.exited,
+            exited_live: self.exited,
             bracketed_paste_enabled: self.output.terminal.bracketed_paste_enabled(),
             is_alt_screen_active,
             is_mouse_grabbed,
@@ -8431,6 +8454,13 @@ impl ActorState {
         }
         match self.child.try_wait() {
             Ok(Some(status)) => {
+                // Note: for `AdoptedChild` after a daemon handover, POSIX
+                // reparenting prevents waitpid(2) on the child, so
+                // `AdoptedChild::try_wait` synthesizes exit code 0 when the
+                // child disappears. We still treat `status.success()` as a
+                // clean exit here so `/exit` after a reload continues to clear
+                // the agent attachment; daemon crash/reboot recovery does not
+                // pass through `reap_child` before termination.
                 if status.success() {
                     self.clean_exit.store(true, Ordering::Release);
                     if let (Some(session_id), Some(tx)) = (
@@ -9819,6 +9849,7 @@ fn snapshot_from_output(
     current_working_directory: Option<PathBuf>,
     context: Option<SessionContext>,
     exited: bool,
+    exited_live: bool,
 ) -> SessionSnapshot {
     let visible_rows = visible_rows(&output.terminal);
     let styled_rows_start = visible_rows.len().saturating_sub(size.rows);
@@ -9851,6 +9882,7 @@ fn snapshot_from_output(
         // Likewise populated by the manager from the live attachment (or the
         // persisted one for historical sessions); see `overlay_agent`.
         agent: None,
+        exited_live,
     }
 }
 
@@ -9860,6 +9892,7 @@ fn metadata_snapshot_from_output(
     current_working_directory: Option<PathBuf>,
     context: Option<SessionContext>,
     exited: bool,
+    exited_live: bool,
 ) -> SessionSnapshot {
     SessionSnapshot {
         output_seq: output.logged_output_seq,
@@ -9879,6 +9912,7 @@ fn metadata_snapshot_from_output(
         snippet: None,
         snippet_detail: None,
         agent: None,
+        exited_live,
     }
 }
 
@@ -9912,6 +9946,7 @@ pub struct SessionHistoryResponse {
     pub styled_rows_start: usize,
     pub cursor: TerminalCursor,
     pub exited: bool,
+    pub exited_live: bool,
     pub bracketed_paste_enabled: bool,
     pub current_working_directory: Option<PathBuf>,
     pub context: Option<SessionContext>,
@@ -9929,6 +9964,7 @@ struct SessionHistoryCoordinates {
     styled_rows_start: usize,
     cursor: TerminalCursor,
     exited: bool,
+    exited_live: bool,
     bracketed_paste_enabled: bool,
     is_alt_screen_active: bool,
     is_mouse_grabbed: bool,
@@ -11225,6 +11261,13 @@ pub(crate) fn run_command_with_timeout(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                // Note: for `AdoptedChild` after a daemon handover, POSIX
+                // reparenting prevents waitpid(2) on the child, so
+                // `AdoptedChild::try_wait` synthesizes exit code 0 when the
+                // child disappears. We still treat `status.success()` as a
+                // clean exit here so `/exit` after a reload continues to clear
+                // the agent attachment; daemon crash/reboot recovery does not
+                // pass through `reap_child` before termination.
                 if status.success() {
                     let stdout = reader_thread.join().unwrap_or_default();
                     return Some(stdout);
@@ -17104,7 +17147,8 @@ mod tests {
         let missing = path.with_extension("missing");
         // Start from a snapshot that genuinely claims coverage, so the
         // failure arm's zeroing is observable rather than vacuous.
-        let mut claimed = snapshot_from_output(&output, &SessionSize::default(), None, None, false);
+        let mut claimed =
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false);
         assert_eq!(claimed.output_seq, 1);
         claimed.raw_output = b"stale".to_vec();
         claimed.raw_output_start = 5;
@@ -17134,7 +17178,8 @@ mod tests {
         log_file.set_len(3).expect("truncate log");
         drop(log_file);
 
-        let claimed = snapshot_from_output(&output, &SessionSize::default(), None, None, false);
+        let claimed =
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false);
         assert_eq!(claimed.output_seq, 1);
         let snapshot = overlay_raw_output_history(
             claimed,
@@ -17169,7 +17214,7 @@ mod tests {
             .ingest(&vec![b'x'; RAW_OUTPUT_TAIL_CAP as usize + 1024])
             .expect("ingest over-cap payload");
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -17194,7 +17239,7 @@ mod tests {
             .ingest(b"0123456789abcdef")
             .expect("ingest fixed payload");
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -17364,7 +17409,7 @@ mod tests {
         // journaled offsets, so the overlay must split.
         let cap = 32768;
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -17427,7 +17472,7 @@ mod tests {
         let cap = 65536;
         assert!(output.bytes_logged < cap);
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -17475,7 +17520,7 @@ mod tests {
         let cap = 32768;
         assert!(output.bytes_logged > cap);
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -17509,7 +17554,7 @@ mod tests {
         output.scrollback.as_mut().expect("journal").flush_buffer();
 
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -18359,7 +18404,7 @@ mod tests {
         assert_eq!(output.output_seq, 2);
 
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -18381,7 +18426,7 @@ mod tests {
             .expect("reopen log writable");
         output.ingest(b"third\r\n").expect("resumed ingest");
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -18426,7 +18471,7 @@ mod tests {
         );
         assert_eq!(output.logged_tail_bytes, 7);
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -18447,7 +18492,7 @@ mod tests {
         output.ingest(b"third\r\n").expect("resumed ingest");
         assert_eq!(output.logged_tail_bytes, output.bytes_logged);
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -18609,7 +18654,7 @@ mod tests {
             .ingest(b"second\r\n")
             .expect("ingest must survive a log write failure");
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -18625,7 +18670,7 @@ mod tests {
             .expect("reopen segment writable");
         output.ingest(b"third\r\n").expect("resumed ingest");
         let snapshot = overlay_raw_output_history(
-            snapshot_from_output(&output, &SessionSize::default(), None, None, false),
+            snapshot_from_output(&output, &SessionSize::default(), None, None, false, false),
             &path,
             output.logged_tail_bytes,
             output.logged_output_seq,
@@ -22215,7 +22260,7 @@ mod tests {
             .ingest(b"\x1b[Halt-frame-0123456789")
             .expect("write alt frame");
 
-        let base = snapshot_from_output(&output, &size, None, None, false);
+        let base = snapshot_from_output(&output, &size, None, None, false, false);
         // Request a small history_cap that only covers the trailing frame,
         // dropping the startup `\x1b[?1049h\x1b[?1000h\x1b[?1006h` from `raw_output`.
         let snap = output_snapshot_with_history(&output, base, &path, 16);
@@ -22436,6 +22481,278 @@ mod tests {
         manager
             .shutdown_session(session_id)
             .expect("shutdown session");
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn non_zero_exit_preserves_agent_attachment_across_snapshot_and_restore() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_log_dir();
+        let fake_agent_exe = dir.join("codex-fake-resume");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(&fake_agent_exe, b"#!/bin/sh\nsleep 30\n").expect("write fake agent script");
+        std::fs::set_permissions(&fake_agent_exe, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake agent script");
+
+        let log_dir = unique_log_dir();
+        let manager = std::sync::Arc::new(SessionManager::new(SessionManagerConfig::new(
+            log_dir.clone(),
+        )));
+        manager.start_agent_persistence();
+
+        let session_id = manager
+            .start_session(StartSessionRequest::new("/bin/sh"))
+            .expect("start shell session");
+        let attachment = AgentAttachment {
+            kind: triage_core::agent::AgentKind::Codex,
+            conversation_id: Some("non-zero-exit-conv".to_string()),
+            transcript_path: None,
+            exe_path: Some(fake_agent_exe),
+            last_seen_ms: 1,
+        };
+        manager.flush_agent_updates(HashMap::from([(
+            session_id.clone(),
+            Some(attachment.clone()),
+        )]));
+        assert!(agent_observed(&manager, &session_id));
+
+        let client_id = ClientId::new("non-zero-exit-controller").expect("client id");
+        manager
+            .attach_session(AttachSessionRequest {
+                history_bytes: None,
+                session_id: session_id.clone(),
+                client_id: client_id.clone(),
+                mode: triage_core::session::AttachMode::InteractiveController,
+            })
+            .expect("attach interactive");
+        manager
+            .write_input(WriteInputRequest {
+                session_id: session_id.clone(),
+                client_id,
+                bytes: b"exit 1\n".to_vec(),
+            })
+            .expect("write exit 1");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let exited_snap = loop {
+            let snap = manager
+                .snapshot_session(session_id.clone())
+                .expect("snapshot session");
+            if snap.exited {
+                break snap;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shell never exited with status 1"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert!(exited_snap.exited_live);
+        assert_eq!(exited_snap.agent.as_ref(), Some(&attachment));
+        assert_eq!(live_agent(&manager, &session_id), Some(attachment.clone()));
+
+        let persist_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while manifest_agent(&log_dir, &session_id).as_ref() != Some(&attachment) {
+            assert!(
+                std::time::Instant::now() < persist_deadline,
+                "manifest lost agent attachment after non-zero exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let restored_snap = manager
+            .restore_session(RestoreSessionRequest {
+                session_id: session_id.clone(),
+                size: SessionSize::default(),
+            })
+            .expect("restore resumes agent after non-zero exit");
+        assert!(!restored_snap.exited);
+        assert!(!restored_snap.exited_live);
+        assert_eq!(restored_snap.agent.as_ref(), Some(&attachment));
+
+        manager
+            .shutdown_session(session_id)
+            .expect("shutdown session");
+        let _ = fs::remove_dir_all(&log_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn serialize_active_sessions_clears_agent_on_clean_exit_and_preserves_on_running() {
+        let log_dir = unique_log_dir();
+        let manager = std::sync::Arc::new(SessionManager::new(SessionManagerConfig::new(
+            log_dir.clone(),
+        )));
+
+        let clean_id = manager
+            .start_session(StartSessionRequest::new("/bin/sh"))
+            .expect("start clean-exit shell");
+        let running_id = manager
+            .start_session(StartSessionRequest::new("/bin/sh"))
+            .expect("start running shell");
+
+        manager.flush_agent_updates(HashMap::from([
+            (clean_id.clone(), Some(test_attachment())),
+            (running_id.clone(), Some(test_attachment())),
+        ]));
+
+        let client_id = ClientId::new("handover-controller").expect("client id");
+        manager
+            .attach_session(AttachSessionRequest {
+                history_bytes: None,
+                session_id: clean_id.clone(),
+                client_id: client_id.clone(),
+                mode: triage_core::session::AttachMode::InteractiveController,
+            })
+            .expect("attach clean-exit session");
+        manager
+            .write_input(WriteInputRequest {
+                session_id: clean_id.clone(),
+                client_id,
+                bytes: b"exit 0\n".to_vec(),
+            })
+            .expect("write exit 0");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snap = manager
+                .snapshot_session(clean_id.clone())
+                .expect("snapshot clean session");
+            if snap.exited {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "clean session never exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let handover = manager
+            .serialize_active_sessions()
+            .expect("serialize active sessions");
+        let clean_entry = handover
+            .state
+            .sessions
+            .iter()
+            .find(|s| s.id == clean_id)
+            .expect("clean session in handover");
+        let running_entry = handover
+            .state
+            .sessions
+            .iter()
+            .find(|s| s.id == running_id)
+            .expect("running session in handover");
+        assert!(clean_entry.agent.is_none());
+        assert_eq!(running_entry.agent.as_ref(), Some(&test_attachment()));
+
+        for fd in handover.fds {
+            unsafe { libc::close(fd) };
+        }
+        manager.shutdown_session(clean_id).expect("shutdown clean");
+        manager
+            .shutdown_session(running_id)
+            .expect("shutdown running");
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn exited_live_distinguishes_live_exited_actor_from_historical_session() {
+        let log_dir = unique_log_dir();
+        std::fs::create_dir_all(&log_dir).expect("create log dir");
+        let hist_id = SessionId::new("session-historical").expect("hist id");
+        let hist_log = log_dir.join("session-historical.log");
+        std::fs::write(&hist_log, b"old output\r\n").expect("write hist log");
+        write_manifest(
+            &log_dir,
+            PersistedSession {
+                id: hist_id.clone(),
+                command: long_running_shell_command().to_string(),
+                args: Vec::new(),
+                cwd: None,
+                size: SessionSize::default(),
+                log_path: hist_log,
+                exited: false,
+                last_known_cwd: None,
+                last_activity_ms: 0,
+                last_input_ms: 0,
+                agent: None,
+            },
+        );
+
+        let manager = std::sync::Arc::new(SessionManager::new(SessionManagerConfig::new(
+            log_dir.clone(),
+        )));
+
+        let hist_snap = manager
+            .snapshot_session(hist_id.clone())
+            .expect("snapshot historical");
+        assert!(hist_snap.exited);
+        assert!(!hist_snap.exited_live);
+        let hist_history = manager
+            .fetch_session_history(&SessionHistoryQuery {
+                session_id: hist_id,
+                window_bytes: None,
+                after_byte: None,
+                after_seq: None,
+                before_byte: None,
+            })
+            .expect("history historical");
+        assert!(hist_history.exited);
+        assert!(!hist_history.exited_live);
+
+        let live_id = manager
+            .start_session(StartSessionRequest::new("/bin/sh"))
+            .expect("start live session");
+        let client_id = ClientId::new("live-exit-controller").expect("client id");
+        manager
+            .attach_session(AttachSessionRequest {
+                history_bytes: None,
+                session_id: live_id.clone(),
+                client_id: client_id.clone(),
+                mode: triage_core::session::AttachMode::InteractiveController,
+            })
+            .expect("attach live session");
+        manager
+            .write_input(WriteInputRequest {
+                session_id: live_id.clone(),
+                client_id,
+                bytes: b"exit 0\n".to_vec(),
+            })
+            .expect("write exit 0");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let live_exited_snap = loop {
+            let snap = manager
+                .snapshot_session(live_id.clone())
+                .expect("snapshot live");
+            if snap.exited {
+                break snap;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "live shell never exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert!(live_exited_snap.exited_live);
+        let live_history = manager
+            .fetch_session_history(&SessionHistoryQuery {
+                session_id: live_id.clone(),
+                window_bytes: None,
+                after_byte: None,
+                after_seq: None,
+                before_byte: None,
+            })
+            .expect("history live");
+        assert!(live_history.exited);
+        assert!(live_history.exited_live);
+
+        manager.shutdown_session(live_id).expect("shutdown live");
         let _ = fs::remove_dir_all(&log_dir);
     }
 }

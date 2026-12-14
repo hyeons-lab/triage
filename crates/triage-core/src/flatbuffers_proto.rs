@@ -170,6 +170,7 @@ pub fn build_session_snapshot<'a>(
             snippet,
             snippet_detail,
             agent,
+            exited_live: snap.exited_live,
         },
     )
 }
@@ -357,6 +358,7 @@ mod tests {
             snippet: None,
             snippet_detail: None,
             agent: None,
+            exited_live: false,
         }
     }
 
@@ -397,6 +399,7 @@ mod tests {
         assert_eq!(fb::SessionSnapshot::VT_SNIPPET_DETAIL, 32);
         assert_eq!(fb::SessionSnapshot::VT_RAW_OUTPUT_PREFIX, 34);
         assert_eq!(fb::SessionSnapshot::VT_AGENT, 36);
+        assert_eq!(fb::SessionSnapshot::VT_EXITED_LIVE, 38);
     }
 
     #[test]
@@ -428,5 +431,19 @@ mod tests {
         builder.finish(off, None);
         let snap = flatbuffers::root::<fb::SessionSnapshot>(builder.finished_data()).unwrap();
         assert!(snap.agent().is_none());
+        assert!(!snap.exited_live());
+    }
+
+    #[test]
+    fn session_snapshot_round_trips_exited_live() {
+        let mut snap = sample(Vec::new(), 0, Vec::new());
+        snap.exited = true;
+        snap.exited_live = true;
+        let mut builder = FlatBufferBuilder::new();
+        let off = build_session_snapshot(&mut builder, &snap);
+        builder.finish(off, None);
+        let decoded = flatbuffers::root::<fb::SessionSnapshot>(builder.finished_data()).unwrap();
+        assert!(decoded.exited());
+        assert!(decoded.exited_live());
     }
 }

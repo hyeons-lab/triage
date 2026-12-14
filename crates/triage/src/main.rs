@@ -2311,6 +2311,7 @@ mod tests {
                 snippet: None,
                 snippet_detail: None,
                 agent: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
@@ -2366,6 +2367,7 @@ mod tests {
                     exe_path: None,
                     last_seen_ms: 1,
                 }),
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
@@ -2448,6 +2450,7 @@ mod tests {
                 snippet: None,
                 snippet_detail: None,
                 agent: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
@@ -2497,6 +2500,7 @@ mod tests {
                 snippet: None,
                 snippet_detail: None,
                 agent: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
@@ -2582,6 +2586,7 @@ mod tests {
                 snippet: None,
                 snippet_detail: None,
                 agent: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
@@ -2627,6 +2632,7 @@ mod tests {
                 snippet: None,
                 snippet_detail: None,
                 agent: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
@@ -2672,6 +2678,7 @@ mod tests {
                 snippet: None,
                 snippet_detail: None,
                 agent: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
@@ -2959,6 +2966,7 @@ mod tests {
             snippet: None,
             snippet_detail: None,
             agent: None,
+            exited_live: false,
         };
 
         assert!(styled_rows_for_visible_range(&snapshot, 0, 2).is_some());
@@ -2994,6 +3002,7 @@ mod tests {
             snippet: None,
             snippet_detail: None,
             agent: None,
+            exited_live: false,
         };
 
         assert!(styled_rows_for_visible_range(&snapshot, 0, 1).is_none());
@@ -3049,6 +3058,7 @@ mod tests {
                 snippet: None,
                 snippet_detail: None,
                 agent: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
