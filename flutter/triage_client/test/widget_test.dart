@@ -10005,5 +10005,67 @@ void main() {
         expect(find.byType(ChatWorkspace), findsNothing);
       },
     );
+
+    testWidgets(
+      'live Exited event shows exited banner, suppresses auto-restore on reselect, and restores on Restart tap',
+      (WidgetTester tester) async {
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+        expect(client.restoreSessionCalls, isEmpty);
+
+        client.exitedSessionIds.add('flutter-spike');
+        client.emitExited('flutter-spike');
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsOneWidget,
+        );
+        expect(find.text('Session exited'), findsOneWidget);
+        expect(find.text('Restart'), findsOneWidget);
+        expect(find.text('Close'), findsOneWidget);
+
+        // Switching away and back does not auto-restore a session that exited live.
+        await tester.tap(find.byKey(const ValueKey<String>('main')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey<String>('flutter-spike')));
+        await tester.pumpAndSettle();
+
+        expect(client.restoreSessionCalls, isEmpty);
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsOneWidget,
+        );
+
+        // Explicit Restart tap triggers restoreSession and returns to live state.
+        await tester.tap(find.text('Restart'));
+        await tester.pumpAndSettle();
+
+        expect(client.restoreSessionCalls, contains('flutter-spike'));
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsNothing,
+        );
+        expect(find.text('attached'), findsWidgets);
+      },
+    );
+
+    testWidgets('exited banner Close opens close confirmation dialog', (
+      WidgetTester tester,
+    ) async {
+      final client = FakeTriageWebSocketClient();
+      await tester.pumpWidget(TriageClientApp(client: client));
+      await tester.pumpAndSettle();
+
+      client.exitedSessionIds.add('flutter-spike');
+      client.emitExited('flutter-spike');
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Close session?'), findsOneWidget);
+    });
   });
 }
