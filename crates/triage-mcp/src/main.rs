@@ -2509,6 +2509,7 @@ mod tests {
                     outlive_parent: false,
                     pending_approval: false,
                     pending_approval_reason: None,
+                    exited_live: false,
                 },
                 snapshot_error: None,
                 failing_snapshot_session: None,

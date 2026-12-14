@@ -754,9 +754,9 @@ class SessionVm {
     String query, [
     DateTime? now,
     bool queryIsNormalized = false,
-  ]) =>
-      toSearchInput(now)
-          .matchesQuery(query, queryIsNormalized: queryIsNormalized);
+  ]) => toSearchInput(
+    now,
+  ).matchesQuery(query, queryIsNormalized: queryIsNormalized);
 
   final String? sessionId;
   final IconData icon;
@@ -769,6 +769,7 @@ class SessionVm {
   bool isExited;
   bool exitedLive = false;
   bool restarting = false;
+  String? restartError;
   // True once this remote session has been synchronized (lazy-loaded).
   // Non-selected sessions stay unloaded until the user opens them.
   bool loaded = false;
@@ -1483,6 +1484,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
   // in-flight refresh lands, so the history baseline is never silently
   // skipped while the caller reports success.
   final Set<String> _refreshHistoryFollowUp = {};
+  final Set<String> _refreshForceRestoreFollowUp = {};
   final Map<String, Completer<void>> _inFlightRefreshDone = {};
   // Session ids with an in-flight resubscribe. Generation-tagged like the
   // load and lease claims above.
@@ -1912,6 +1914,13 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     _inFlightRefreshDone.clear();
     _refreshClaims.clear();
     _refreshHistoryFollowUp.clear();
+    _refreshForceRestoreFollowUp.clear();
+    for (final completer in _inFlightRefreshDone.values) {
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+    _inFlightRefreshDone.clear();
     _resubscribeClaims.clear();
     _loadingClaims.clear();
     _pendingInput.clear();
@@ -3372,7 +3381,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     if (!_client.isConnected) {
       setState(() {
         _pairingChallengeLoading = false;
-        _pairingChallengeError = 'Connection closed before the pairing challenge could be requested.';
+        _pairingChallengeError =
+            'Connection closed before the pairing challenge could be requested.';
       });
       _scheduleReconnect();
       return;
@@ -5370,7 +5380,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       final probeExitedFirst =
           allowAutoRestore &&
           existing?.isExited != true &&
-          _pendingInput.hasPending(sid);
+          (existing?.loaded != true || _pendingInput.hasPending(sid));
       var syncRes = await _client.syncTerminalSession(
         sessionId: sid,
         clientId: _clientId,
@@ -5390,7 +5400,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       var snapshot = _asMap(responseObj['snapshot']);
       if (allowAutoRestore &&
           probeExitedFirst &&
-          (snapshot?['exited'] as bool? ?? false)) {
+          (snapshot?['exited'] as bool? ?? false) &&
+          snapshot?['exited_live'] != true) {
         _pendingInput.forget(sid);
         final restoreSize = syncSize ?? _estimatedTerminalRestoreSize(null);
         syncRes = await _client.syncTerminalSession(
@@ -5455,7 +5466,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       );
       session.syncSubscriptionId = subId;
       session.hasInputLease = !exited && _attachGrantsInputLease(syncRes);
-      if (exited && existing?.exitedLive == true) {
+      if (exited &&
+          (existing?.exitedLive == true || snapshot?['exited_live'] == true)) {
         session.exitedLive = true;
       }
 
@@ -6131,6 +6143,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         _pendingInput.forget(sessionId);
         session.hasInputLease = false;
         session.exitedLive = true;
+        session.restartError = null;
         session.markExited();
         void applyExited() {
           session.status = 'exited';
@@ -6261,7 +6274,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       _chatLoading = false;
       if (_needsPairing) {
         _pairingChallengeLoading = false;
-        _pairingChallengeError = 'Connection closed before the pairing challenge could be requested.';
+        _pairingChallengeError =
+            'Connection closed before the pairing challenge could be requested.';
       }
       _markAttachedSessionsDisconnected();
     });
@@ -6661,6 +6675,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     bool forceSubscribe = false,
     bool allowRestore = true,
     bool forceRestore = false,
+    bool rethrowReviveFailure = false,
     required int owningGeneration,
   }) async {
     if (!_isClientConnected ||
@@ -6683,7 +6698,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       }
       refreshAttempt = _refreshClaims.claim(sessionId, owningGeneration);
       if (refreshAttempt != null) break;
-      if (!includeHistory && !forceSubscribe) {
+      if (!includeHistory && !forceSubscribe && !forceRestore) {
         debugPrint(
           'Skipping delta terminal sync for $sessionId: sync already in flight',
         );
@@ -6692,6 +6707,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       final inflight = _inFlightRefreshDone[sessionId];
       if (inflight == null) {
         _refreshHistoryFollowUp.add(sessionId);
+        if (forceRestore) _refreshForceRestoreFollowUp.add(sessionId);
         return;
       }
       await inflight.future;
@@ -6735,8 +6751,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       final canRestore = forceRestore || (allowRestore && !session.exitedLive);
       final probeExitedFirst =
           canRestore &&
+          !forceRestore &&
           !session.isExited &&
-          _pendingInput.hasPending(sessionId);
+          (!session.loaded || _pendingInput.hasPending(sessionId));
       var syncRes = await _client.syncTerminalSession(
         sessionId: sessionId,
         clientId: _clientId,
@@ -6759,7 +6776,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       var revivedFromProbe = false;
       if (canRestore &&
           probeExitedFirst &&
-          (snapshot?['exited'] as bool? ?? false)) {
+          (snapshot?['exited'] as bool? ?? false) &&
+          snapshot?['exited_live'] != true) {
         _pendingInput.forget(sessionId);
         revivedFromProbe = true;
         final restoreSize = syncSize ?? _estimatedTerminalRestoreSize(null);
@@ -6909,9 +6927,13 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
 
       session.loaded = true;
       if (exited) {
+        if (snapshot?['exited_live'] == true || (wasLoaded && !prevExited)) {
+          session.exitedLive = true;
+        }
         session.markExited();
       } else {
         session.exitedLive = false;
+        session.restartError = null;
       }
 
       final hasLiveSubscription =
@@ -6954,7 +6976,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       if (!_isStale(owningGeneration)) {
         session.hasInputLease = false;
       }
-      if (includeHistory || forceSubscribe) rethrow;
+      if (includeHistory || forceSubscribe || rethrowReviveFailure) rethrow;
       _routeStaleAuthFailure(owningGeneration);
     } catch (e) {
       if (!_isStale(owningGeneration)) {
@@ -6967,7 +6989,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           }
         }
       }
-      if (includeHistory || forceSubscribe) rethrow;
+      if (includeHistory || forceSubscribe || rethrowReviveFailure) rethrow;
       debugPrint('Terminal sync refresh failed for $sessionId: $e');
     } finally {
       _refreshClaims.release(sessionId, refreshAttempt);
@@ -6995,11 +7017,13 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       return;
     }
     _refreshHistoryFollowUp.remove(sessionId);
+    final forceRestore = _refreshForceRestoreFollowUp.remove(sessionId);
     final followUpGeneration = _connectGeneration;
     unawaited(
       _refreshSessionSnapshot(
         session,
         includeHistory: true,
+        forceRestore: forceRestore,
         owningGeneration: followUpGeneration,
       ).catchError((Object e, StackTrace stack) {
         if (e is! TriageAuthException) {
@@ -7339,18 +7363,36 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     final restartGeneration = _connectGeneration;
     setState(() {
       session.restarting = true;
+      session.restartError = null;
     });
     try {
-      await _refreshSessionSnapshot(
-        session,
-        includeHistory: true,
-        forceRestore: true,
-        owningGeneration: restartGeneration,
-      );
+      var waited = 0;
+      while (waited < 4) {
+        final inFlight = _inFlightRefreshDone[sid];
+        if (inFlight == null || inFlight.isCompleted) break;
+        waited += 1;
+        await inFlight.future;
+        if (_isStale(restartGeneration) ||
+            _disposed ||
+            !_client.isConnected ||
+            !_sessions.contains(session)) {
+          return;
+        }
+      }
+      if (session.isExited) {
+        await _refreshSessionSnapshot(
+          session,
+          includeHistory: true,
+          forceRestore: true,
+          rethrowReviveFailure: true,
+          owningGeneration: restartGeneration,
+        );
+      }
       if (!_isStale(restartGeneration) &&
           _sessions.contains(session) &&
           !session.isExited) {
         session.exitedLive = false;
+        session.restartError = null;
         session.focusCursorOnNextDisplay();
       }
     } on TriageAuthException {
@@ -7358,6 +7400,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     } catch (e, stack) {
       if (!_isStale(restartGeneration)) {
         debugPrint('Failed to restart exited session $sid: $e\n$stack');
+        session.restartError = 'Failed to restart session';
       }
     } finally {
       if (!_disposed && mounted && _sessions.contains(session)) {
@@ -10191,7 +10234,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
                               color: Color(0xffcdd7d6),
                             ),
                             decoration: InputDecoration(
-                              hintText: 'Filter decisions by command, tool, or reason...',
+                              hintText:
+                                  'Filter decisions by command, tool, or reason...',
                               hintStyle: const TextStyle(
                                 fontSize: 11,
                                 color: Color(0xff5a686b),
@@ -10428,7 +10472,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           color: Color(0xffcdd7d6),
                         ),
                         decoration: InputDecoration(
-                          hintText: 'Add allow prefix (e.g. "pnpm test", "make check")',
+                          hintText:
+                              'Add allow prefix (e.g. "pnpm test", "make check")',
                           hintStyle: const TextStyle(
                             fontSize: 11,
                             color: Color(0xff5a686b),
@@ -10619,7 +10664,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           color: Color(0xffcdd7d6),
                         ),
                         decoration: InputDecoration(
-                          hintText: 'Add deny pattern (e.g. "terraform apply", "drop database")',
+                          hintText:
+                              'Add deny pattern (e.g. "terraform apply", "drop database")',
                           hintStyle: const TextStyle(
                             fontSize: 11,
                             color: Color(0xff5a686b),
@@ -10756,14 +10802,16 @@ class _SettingsDialogState extends State<SettingsDialog> {
             icon: Icons.shield_outlined,
             iconColor: const Color(0xffff6b6b),
             title: 'Layer 1: Deterministic Deny',
-            description: 'Destructive commands (rm -rf, git push --force) and credential files (.ssh, .env) are blocked instantly.',
+            description:
+                'Destructive commands (rm -rf, git push --force) and credential files (.ssh, .env) are blocked instantly.',
           ),
           const SizedBox(height: 6),
           _buildLayerRow(
             icon: Icons.bolt,
             iconColor: const Color(0xff7fd1c7),
             title: 'Layer 2: Deterministic Allow',
-            description: 'Safe read-only commands (git status/diff/log, cargo test, flutter test) auto-approve in <10ms.',
+            description:
+                'Safe read-only commands (git status/diff/log, cargo test, flutter test) auto-approve in <10ms.',
           ),
           const SizedBox(height: 6),
           _buildLayerRow(
@@ -10796,7 +10844,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
           ),
           const SizedBox(height: 6),
           const _CodeSnippetBox(
-            code: 'TRIAGE_SKIP_FLUTTER_BUILD=1 cargo install --path crates/triage-hook',
+            code:
+                'TRIAGE_SKIP_FLUTTER_BUILD=1 cargo install --path crates/triage-hook',
           ),
           const SizedBox(height: 12),
           const Text(
@@ -11054,8 +11103,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
                     side: BorderSide(
                       color: const Color(0xff7fd1c7).withValues(alpha: 0.45),
                     ),
-                    backgroundColor: const Color(0xff7fd1c7)
-                        .withValues(alpha: 0.08),
+                    backgroundColor: const Color(
+                      0xff7fd1c7,
+                    ).withValues(alpha: 0.08),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(5),
                     ),
@@ -11247,7 +11297,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
             icon: Icons.bolt,
             iconColor: const Color(0xff7fd1c7),
             title: 'Layer 1: Deterministic Allowlist',
-            description: 'Safe reads, diffs, formatting, tests, status & custom prefixes',
+            description:
+                'Safe reads, diffs, formatting, tests, status & custom prefixes',
             countText: '$l1Count calls approved',
             statusColor: const Color(0xff7fd1c7),
           ),
@@ -11266,7 +11317,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
             icon: Icons.shield_outlined,
             iconColor: const Color(0xffffc857),
             title: 'Layer 3: Security & Sensitivity Guardrails',
-            description: 'Credential paths, network pipes, destructive flags & remote pushes',
+            description:
+                'Credential paths, network pipes, destructive flags & remote pushes',
             countText: '$l3Count calls escalated to Ask',
             statusColor: const Color(0xffffc857),
           ),
@@ -11613,7 +11665,8 @@ class _ConnectionSettingsFormState extends State<ConnectionSettingsForm> {
     final uri = parseDaemonAddress(raw);
     if (uri == null) {
       setState(
-        () => _error = 'Enter a valid host, host:port, or ws://, wss://, http://, or https:// URL.',
+        () => _error =
+            'Enter a valid host, host:port, or ws://, wss://, http://, or https:// URL.',
       );
       return;
     }
@@ -12829,6 +12882,8 @@ class SessionWorkspace extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isSessionExited = session.isExited || session.status == 'exited';
+    final hasRestartError = !session.restarting && session.restartError != null;
     return Column(
       children: [
         WorkspaceHeader(
@@ -12870,7 +12925,7 @@ class SessionWorkspace extends StatelessWidget {
               ],
             ),
           ),
-        if (session.isExited || session.status == 'exited')
+        if (isSessionExited)
           Container(
             key: const ValueKey<String>('exited-session-banner'),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -12880,27 +12935,33 @@ class SessionWorkspace extends StatelessWidget {
             ),
             child: Row(
               children: [
-                const Icon(
-                  Icons.stop_circle_outlined,
+                Icon(
+                  hasRestartError
+                      ? Icons.error_outline
+                      : Icons.stop_circle_outlined,
                   size: 16,
-                  color: Color(0xff9aa5a7),
+                  color: hasRestartError
+                      ? const Color(0xffffb4a9)
+                      : const Color(0xff9aa5a7),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     session.restarting
                         ? 'Restarting session...'
-                        : 'Session exited',
+                        : (session.restartError ?? 'Session exited'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Color(0xffd0d7de),
+                    style: TextStyle(
+                      color: hasRestartError
+                          ? const Color(0xffffb4a9)
+                          : const Color(0xffd0d7de),
                       fontSize: 12,
                       fontWeight: FontWeight.w500,
                     ),
                   ),
                 ),
-                if (connected && onRestartSession != null)
+                if (connected && session.isRemote && onRestartSession != null)
                   TextButton(
                     onPressed: session.restarting ? null : onRestartSession,
                     child: const Text('Restart'),
@@ -12932,7 +12993,7 @@ class SessionWorkspace extends StatelessWidget {
             bracketedPasteEnabled: session.bracketedPasteEnabled,
             pendingApproval: session.pendingApproval,
             pendingApprovalReason: session.pendingApprovalReason,
-            isExited: session.status == 'exited',
+            isExited: isSessionExited,
             isLoading: session.status == 'loading' || !session.loaded,
             isObscured: isObscured,
             interactionEnabled: interactionEnabled,

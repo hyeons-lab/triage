@@ -1275,10 +1275,11 @@ class SessionSnapshot {
   bool get outliveParent => const fb.BoolReader().vTableGet(_bc, _bcOffset, 40, false);
   bool get pendingApproval => const fb.BoolReader().vTableGet(_bc, _bcOffset, 42, false);
   String? get pendingApprovalReason => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 44);
+  bool get exitedLive => const fb.BoolReader().vTableGet(_bc, _bcOffset, 46, false);
 
   @override
   String toString() {
-    return 'SessionSnapshot{outputSeq: ${outputSeq}, bytesLogged: ${bytesLogged}, size: ${size}, visibleRows: ${visibleRows}, styledRowsStart: ${styledRowsStart}, styledRows: ${styledRows}, cursor: ${cursor}, currentWorkingDirectory: ${currentWorkingDirectory}, context: ${context}, bracketedPasteEnabled: ${bracketedPasteEnabled}, exited: ${exited}, rawOutput: ${rawOutput}, rawOutputStart: ${rawOutputStart}, snippet: ${snippet}, snippetDetail: ${snippetDetail}, rawOutputPrefix: ${rawOutputPrefix}, agent: ${agent}, parentSessionId: ${parentSessionId}, outliveParent: ${outliveParent}, pendingApproval: ${pendingApproval}, pendingApprovalReason: ${pendingApprovalReason}}';
+    return 'SessionSnapshot{outputSeq: ${outputSeq}, bytesLogged: ${bytesLogged}, size: ${size}, visibleRows: ${visibleRows}, styledRowsStart: ${styledRowsStart}, styledRows: ${styledRows}, cursor: ${cursor}, currentWorkingDirectory: ${currentWorkingDirectory}, context: ${context}, bracketedPasteEnabled: ${bracketedPasteEnabled}, exited: ${exited}, rawOutput: ${rawOutput}, rawOutputStart: ${rawOutputStart}, snippet: ${snippet}, snippetDetail: ${snippetDetail}, rawOutputPrefix: ${rawOutputPrefix}, agent: ${agent}, parentSessionId: ${parentSessionId}, outliveParent: ${outliveParent}, pendingApproval: ${pendingApproval}, pendingApprovalReason: ${pendingApprovalReason}, exitedLive: ${exitedLive}}';
   }
 }
 
@@ -1296,7 +1297,7 @@ class SessionSnapshotBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(21);
+    fbBuilder.startTable(22);
   }
 
   int addOutputSeq(int? outputSeq) {
@@ -1383,6 +1384,10 @@ class SessionSnapshotBuilder {
     fbBuilder.addOffset(20, offset);
     return fbBuilder.offset;
   }
+  int addExitedLive(bool? exitedLive) {
+    fbBuilder.addBool(21, exitedLive);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -1411,6 +1416,7 @@ class SessionSnapshotObjectBuilder extends fb.ObjectBuilder {
   final bool? _outliveParent;
   final bool? _pendingApproval;
   final String? _pendingApprovalReason;
+  final bool? _exitedLive;
 
   SessionSnapshotObjectBuilder({
     int? outputSeq,
@@ -1434,6 +1440,7 @@ class SessionSnapshotObjectBuilder extends fb.ObjectBuilder {
     bool? outliveParent,
     bool? pendingApproval,
     String? pendingApprovalReason,
+    bool? exitedLive,
   })
       : _outputSeq = outputSeq,
         _bytesLogged = bytesLogged,
@@ -1455,7 +1462,8 @@ class SessionSnapshotObjectBuilder extends fb.ObjectBuilder {
         _parentSessionId = parentSessionId,
         _outliveParent = outliveParent,
         _pendingApproval = pendingApproval,
-        _pendingApprovalReason = pendingApprovalReason;
+        _pendingApprovalReason = pendingApprovalReason,
+        _exitedLive = exitedLive;
 
   /// Finish building, and store into the [fbBuilder].
   @override
@@ -1480,7 +1488,7 @@ class SessionSnapshotObjectBuilder extends fb.ObjectBuilder {
         : fbBuilder.writeString(_parentSessionId!);
     final int? pendingApprovalReasonOffset = _pendingApprovalReason == null ? null
         : fbBuilder.writeString(_pendingApprovalReason!);
-    fbBuilder.startTable(21);
+    fbBuilder.startTable(22);
     fbjs.addUint64(fbBuilder, 0, _outputSeq);
     fbjs.addUint64(fbBuilder, 1, _bytesLogged);
     if (_size != null) {
@@ -1506,6 +1514,7 @@ class SessionSnapshotObjectBuilder extends fb.ObjectBuilder {
     fbBuilder.addBool(18, _outliveParent);
     fbBuilder.addBool(19, _pendingApproval);
     fbBuilder.addOffset(20, pendingApprovalReasonOffset);
+    fbBuilder.addBool(21, _exitedLive);
     return fbBuilder.endTable();
   }
 
