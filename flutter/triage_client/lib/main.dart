@@ -751,9 +751,9 @@ class SessionVm {
     String query, [
     DateTime? now,
     bool queryIsNormalized = false,
-  ]) => toSearchInput(
-    now,
-  ).matchesQuery(query, queryIsNormalized: queryIsNormalized);
+  ]) =>
+      toSearchInput(now)
+          .matchesQuery(query, queryIsNormalized: queryIsNormalized);
 
   final String? sessionId;
   final IconData icon;
@@ -763,6 +763,8 @@ class SessionVm {
   final TerminalController terminalController;
   final bool isRemote;
   bool isExited;
+  bool exitedLive = false;
+  bool restarting = false;
   // True once this remote session has been subscribed/attached (lazy-loaded).
   // Non-selected sessions stay unloaded until the user opens them.
   bool loaded = false;
@@ -3221,8 +3223,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     if (!_client.isConnected) {
       setState(() {
         _pairingChallengeLoading = false;
-        _pairingChallengeError =
-            'Connection closed before the pairing challenge could be requested.';
+        _pairingChallengeError = 'Connection closed before the pairing challenge could be requested.';
       });
       _scheduleReconnect();
       return;
@@ -4498,26 +4499,28 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         // post-restore attach cannot flush them into the freshly spawned shell.
         _pendingInput.forget(sid);
         existing?.hasInputLease = false;
-        final sizeObj = preAttachSnapshot['size'] as Map<String, dynamic>?;
-        final restoreSize =
-            replayTargetSize ?? _savedOrEstimatedTerminalRestoreSize(sizeObj);
-        // Every daemon write below is guarded the same way: a switch
-        // mid-load must not restore, resize, subscribe, or attach on the
-        // new daemon under this colliding id.
-        if (_isStale(owningGeneration)) throw const _StaleLoad();
-        try {
-          preparedSnapshot = _snapshotFromResponse(
-            await _client.restoreSession(
-              sessionId: sid,
-              rows: restoreSize.$1,
-              cols: restoreSize.$2,
-            ),
-          );
-          drivenSize = restoreSize;
-          if (preparedSnapshot != null) {
-            preAttachSnapshot = preparedSnapshot;
-          }
-        } catch (_) {}
+        if (existing?.exitedLive != true) {
+          final sizeObj = preAttachSnapshot['size'] as Map<String, dynamic>?;
+          final restoreSize =
+              replayTargetSize ?? _savedOrEstimatedTerminalRestoreSize(sizeObj);
+          // Every daemon write below is guarded the same way: a switch
+          // mid-load must not restore, resize, subscribe, or attach on the
+          // new daemon under this colliding id.
+          if (_isStale(owningGeneration)) throw const _StaleLoad();
+          try {
+            preparedSnapshot = _snapshotFromResponse(
+              await _client.restoreSession(
+                sessionId: sid,
+                rows: restoreSize.$1,
+                cols: restoreSize.$2,
+              ),
+            );
+            drivenSize = restoreSize;
+            if (preparedSnapshot != null) {
+              preAttachSnapshot = preparedSnapshot;
+            }
+          } catch (_) {}
+        }
       }
 
       // Subscribe to events before resizing a live session so we do not miss
@@ -4623,6 +4626,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         isExited: exited,
       );
       session.hasInputLease = !exited && _attachGrantsInputLease(attachRes);
+      if (exited && existing?.exitedLive == true) {
+        session.exitedLive = true;
+      }
       final sizeObj = snapshot?['size'] as Map<String, dynamic>?;
       final reportedRows = sizeObj?['rows'] as int?;
       final reportedCols = sizeObj?['cols'] as int?;
@@ -5185,6 +5191,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         }
         _pendingInput.forget(sessionId);
         session.hasInputLease = false;
+        session.exitedLive = true;
         session.markExited();
         if (mounted) {
           setState(() {
@@ -5192,6 +5199,10 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
             session.statusColor = const Color(0xff7f8b8d);
             session.isExited = true;
           });
+        } else {
+          session.status = 'exited';
+          session.statusColor = const Color(0xff7f8b8d);
+          session.isExited = true;
         }
       } else if (event.containsKey('Snapshot')) {
         // Resize-driven snapshot broadcast. Raw clients re-emulate from the live
@@ -5220,6 +5231,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         final snapshot =
             event['ResyncRequired']['snapshot'] as Map<String, dynamic>?;
         if (snapshot != null) {
+          if (snapshot['exited'] == true && !session.isExited) {
+            session.exitedLive = true;
+          }
           final generation = _connectGeneration;
           var effectiveSnapshot = snapshot;
           final snapshotHasHistory = snapshotCarriesHistory(snapshot);
@@ -5589,8 +5603,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       _daemonStats = null;
       if (_needsPairing) {
         _pairingChallengeLoading = false;
-        _pairingChallengeError =
-            'Connection closed before the pairing challenge could be requested.';
+        _pairingChallengeError = 'Connection closed before the pairing challenge could be requested.';
       }
       _markAttachedSessionsDisconnected();
     });
@@ -6080,6 +6093,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
   Future<void> _refreshSessionSnapshot(
     SessionVm session, {
     bool includeHistory = false,
+    bool forceRestore = false,
     required int owningGeneration,
   }) async {
     if (!_client.isConnected || !session.isRemote) return;
@@ -6148,74 +6162,76 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           // reviving the session id with a fresh shell.
           _pendingInput.forget(sessionId);
           session.hasInputLease = false;
-          debugPrint(
-            'Session $sessionId is exited/historical during snapshot refresh; calling restoreSession',
-          );
-          final restoreSize = replayTargetSize;
-          var reviveStep = _ResubStep.restore;
-          try {
-            final restoredSnapshot = _snapshotFromResponse(
-              await _client.restoreSession(
-                sessionId: sessionId,
-                rows: restoreSize.$1,
-                cols: restoreSize.$2,
-              ),
-            );
-            // A restore re-spawns the process at this size, so the host is
-            // genuinely here now whatever the snapshot says.
-            drivenSize = restoreSize;
-            if (restoredSnapshot != null) {
-              finalSnapshot = restoredSnapshot;
-            }
-            // A restore re-spawns the daemon actor, orphaning our subscription;
-            // re-subscribe before the fresh attach. The actor replacement
-            // requires it even when another path holds the resubscribe claim;
-            // a racing holder at worst orphans one dead-actor id.
-            reviveStep = _ResubStep.resubscribe;
-            await _resubscribeSessionEvents(
-              sessionId,
-              owningGeneration: owningGeneration,
-            );
-            // The resubscribe above bails silently when stale; without this
-            // recheck the fresh attach would fire at the new daemon under a
-            // colliding id.
-            if (_isStale(owningGeneration)) return;
-            reviveStep = _ResubStep.attach;
-            final freshAttachRes = await _client.attachSession(
-              sessionId: sessionId,
-              clientId: _clientId,
-              mode: 'Observer',
-              historyBytes: useHttpHistory
-                  ? kHistoryLeaseProbeBytes
-                  : session.historyWindowBytes,
-            );
-            if (_isStale(owningGeneration)) return;
-            session.hasInputLease = _attachGrantsInputLease(freshAttachRes);
-            final freshResponseObj =
-                freshAttachRes['response'] as Map<String, dynamic>?;
-            final freshSnapshot =
-                freshResponseObj?['snapshot'] as Map<String, dynamic>?;
-            if (freshSnapshot != null) {
-              if (freshSnapshot['exited'] == true ||
-                  _snapshotSizeMatches(freshSnapshot, replayTargetSize)) {
-                finalSnapshot = freshSnapshot;
-              }
-            }
-          } on TriageAuthException {
-            rethrow;
-          } catch (e) {
-            // Any resubscribe-step failure rolls back like every other
-            // checked-subscribe caller: without a subscription the revive
-            // cannot hear live events, so logging-and-continuing would strand
-            // an unsubscribed session behind an 'attached' status.
-            // Restore/attach-step failures instead log and render the
-            // pre-revive snapshot; the session still reads exited, so the
-            // next refresh retries the revive.
-            if (reviveStep == _ResubStep.resubscribe) rethrow;
+          if (forceRestore || !session.exitedLive) {
             debugPrint(
-              'Failed to revive session $sessionId during refresh '
-              '(${reviveStep.name}): ${e.toString()}',
+              'Session $sessionId is exited/historical during snapshot refresh; calling restoreSession',
             );
+            final restoreSize = replayTargetSize;
+            var reviveStep = _ResubStep.restore;
+            try {
+              final restoredSnapshot = _snapshotFromResponse(
+                await _client.restoreSession(
+                  sessionId: sessionId,
+                  rows: restoreSize.$1,
+                  cols: restoreSize.$2,
+                ),
+              );
+              // A restore re-spawns the process at this size, so the host is
+              // genuinely here now whatever the snapshot says.
+              drivenSize = restoreSize;
+              if (restoredSnapshot != null) {
+                finalSnapshot = restoredSnapshot;
+              }
+              // A restore re-spawns the daemon actor, orphaning our subscription;
+              // re-subscribe before the fresh attach. The actor replacement
+              // requires it even when another path holds the resubscribe claim;
+              // a racing holder at worst orphans one dead-actor id.
+              reviveStep = _ResubStep.resubscribe;
+              await _resubscribeSessionEvents(
+                sessionId,
+                owningGeneration: owningGeneration,
+              );
+              // The resubscribe above bails silently when stale; without this
+              // recheck the fresh attach would fire at the new daemon under a
+              // colliding id.
+              if (_isStale(owningGeneration)) return;
+              reviveStep = _ResubStep.attach;
+              final freshAttachRes = await _client.attachSession(
+                sessionId: sessionId,
+                clientId: _clientId,
+                mode: 'Observer',
+                historyBytes: useHttpHistory
+                    ? kHistoryLeaseProbeBytes
+                    : session.historyWindowBytes,
+              );
+              if (_isStale(owningGeneration)) return;
+              session.hasInputLease = _attachGrantsInputLease(freshAttachRes);
+              final freshResponseObj =
+                  freshAttachRes['response'] as Map<String, dynamic>?;
+              final freshSnapshot =
+                  freshResponseObj?['snapshot'] as Map<String, dynamic>?;
+              if (freshSnapshot != null) {
+                if (freshSnapshot['exited'] == true ||
+                    _snapshotSizeMatches(freshSnapshot, replayTargetSize)) {
+                  finalSnapshot = freshSnapshot;
+                }
+              }
+            } on TriageAuthException {
+              rethrow;
+            } catch (e) {
+              // Any resubscribe-step failure rolls back like every other
+              // checked-subscribe caller: without a subscription the revive
+              // cannot hear live events, so logging-and-continuing would strand
+              // an unsubscribed session behind an 'attached' status.
+              // Restore/attach-step failures instead log and render the
+              // pre-revive snapshot; the session still reads exited, so the
+              // next refresh retries the revive.
+              if (reviveStep == _ResubStep.resubscribe) rethrow;
+              debugPrint(
+                'Failed to revive session $sessionId during refresh '
+                '(${reviveStep.name}): ${e.toString()}',
+              );
+            }
           }
         } else if (_clientForeground &&
             !_snapshotSizeMatches(snapshot, replayTargetSize)) {
@@ -6300,6 +6316,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           // field is manager-overlaid and authoritative.
           agentAuthoritative: true,
         );
+        if (finalSnapshot['exited'] != true) {
+          session.exitedLive = false;
+        }
       }
     } on TriageAuthException {
       if (!_isStale(owningGeneration)) {
@@ -6674,6 +6693,44 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       _sessions.insert(0, session);
       _selectedIndex = 0;
     });
+  }
+
+  Future<void> _restartExitedSession(SessionVm session) async {
+    if (!_client.isConnected || !session.isRemote || session.restarting) return;
+    final sid = _sessionIdFor(session);
+    if (sid == null) return;
+    final restartGeneration = _connectGeneration;
+    setState(() {
+      session.restarting = true;
+    });
+    try {
+      await _refreshSessionSnapshot(
+        session,
+        includeHistory: true,
+        forceRestore: true,
+        owningGeneration: restartGeneration,
+      );
+      if (!_isStale(restartGeneration) &&
+          _sessions.contains(session) &&
+          !session.isExited) {
+        session.exitedLive = false;
+        session.focusCursorOnNextDisplay();
+      }
+    } on TriageAuthException {
+      _routeStaleAuthFailure(restartGeneration);
+    } catch (e, stack) {
+      if (!_isStale(restartGeneration)) {
+        debugPrint('Failed to restart exited session $sid: $e\n$stack');
+      }
+    } finally {
+      if (!_disposed && mounted && _sessions.contains(session)) {
+        setState(() {
+          session.restarting = false;
+        });
+      } else {
+        session.restarting = false;
+      }
+    }
   }
 
   Future<void> _closeSession(SessionVm session) async {
@@ -7203,6 +7260,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
               connected: _client.isConnected,
               interactionEnabled: workspaceInteractive,
               onCloseSession: () => _closeSession(currentSession),
+              onRestartSession: () => _restartExitedSession(currentSession),
               onViewFit: (cols, rows) =>
                   _onSessionViewFit(currentSession, cols, rows),
               onNearTop: () {
@@ -9238,8 +9296,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                               color: Color(0xffcdd7d6),
                             ),
                             decoration: InputDecoration(
-                              hintText:
-                                  'Filter decisions by command, tool, or reason...',
+                              hintText: 'Filter decisions by command, tool, or reason...',
                               hintStyle: const TextStyle(
                                 fontSize: 11,
                                 color: Color(0xff5a686b),
@@ -9476,8 +9533,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           color: Color(0xffcdd7d6),
                         ),
                         decoration: InputDecoration(
-                          hintText:
-                              'Add allow prefix (e.g. "pnpm test", "make check")',
+                          hintText: 'Add allow prefix (e.g. "pnpm test", "make check")',
                           hintStyle: const TextStyle(
                             fontSize: 11,
                             color: Color(0xff5a686b),
@@ -9668,8 +9724,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           color: Color(0xffcdd7d6),
                         ),
                         decoration: InputDecoration(
-                          hintText:
-                              'Add deny pattern (e.g. "terraform apply", "drop database")',
+                          hintText: 'Add deny pattern (e.g. "terraform apply", "drop database")',
                           hintStyle: const TextStyle(
                             fontSize: 11,
                             color: Color(0xff5a686b),
@@ -9806,24 +9861,21 @@ class _SettingsDialogState extends State<SettingsDialog> {
             icon: Icons.shield_outlined,
             iconColor: const Color(0xffff6b6b),
             title: 'Layer 1: Deterministic Deny',
-            description:
-                'Destructive commands (rm -rf, git push --force) and credential files (.ssh, .env) are blocked instantly.',
+            description: 'Destructive commands (rm -rf, git push --force) and credential files (.ssh, .env) are blocked instantly.',
           ),
           const SizedBox(height: 6),
           _buildLayerRow(
             icon: Icons.bolt,
             iconColor: const Color(0xff7fd1c7),
             title: 'Layer 2: Deterministic Allow',
-            description:
-                'Safe read-only commands (git status/diff/log, cargo test, flutter test) auto-approve in <10ms.',
+            description: 'Safe read-only commands (git status/diff/log, cargo test, flutter test) auto-approve in <10ms.',
           ),
           const SizedBox(height: 6),
           _buildLayerRow(
             icon: Icons.auto_awesome,
             iconColor: const Color(0xffffc857),
             title: 'Layer 3: Local Model',
-            description:
-                'Ambiguous commands are evaluated by resident model using GBNF grammar constraints (allow/ask).',
+            description: 'Ambiguous commands are evaluated by resident model using GBNF grammar constraints (allow/ask).',
           ),
           const SizedBox(height: 16),
 
@@ -9848,8 +9900,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
           ),
           const SizedBox(height: 6),
           const _CodeSnippetBox(
-            code:
-                'TRIAGE_SKIP_FLUTTER_BUILD=1 cargo install --path crates/triage-hook',
+            code: 'TRIAGE_SKIP_FLUTTER_BUILD=1 cargo install --path crates/triage-hook',
           ),
           const SizedBox(height: 12),
           const Text(
@@ -10107,9 +10158,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
                     side: BorderSide(
                       color: const Color(0xff7fd1c7).withValues(alpha: 0.45),
                     ),
-                    backgroundColor: const Color(
-                      0xff7fd1c7,
-                    ).withValues(alpha: 0.08),
+                    backgroundColor: const Color(0xff7fd1c7)
+                        .withValues(alpha: 0.08),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(5),
                     ),
@@ -10301,8 +10351,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
             icon: Icons.bolt,
             iconColor: const Color(0xff7fd1c7),
             title: 'Layer 1: Deterministic Allowlist',
-            description:
-                'Safe reads, diffs, formatting, tests, status & custom prefixes',
+            description: 'Safe reads, diffs, formatting, tests, status & custom prefixes',
             countText: '$l1Count calls approved',
             statusColor: const Color(0xff7fd1c7),
           ),
@@ -10321,8 +10370,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
             icon: Icons.shield_outlined,
             iconColor: const Color(0xffffc857),
             title: 'Layer 3: Security & Sensitivity Guardrails',
-            description:
-                'Credential paths, network pipes, destructive flags & remote pushes',
+            description: 'Credential paths, network pipes, destructive flags & remote pushes',
             countText: '$l3Count calls escalated to Ask',
             statusColor: const Color(0xffffc857),
           ),
@@ -10669,8 +10717,7 @@ class _ConnectionSettingsFormState extends State<ConnectionSettingsForm> {
     final uri = parseDaemonAddress(raw);
     if (uri == null) {
       setState(
-        () => _error =
-            'Enter a valid host, host:port, or ws://, wss://, http://, or https:// URL.',
+        () => _error = 'Enter a valid host, host:port, or ws://, wss://, http://, or https:// URL.',
       );
       return;
     }
@@ -11839,6 +11886,7 @@ class SessionWorkspace extends StatelessWidget {
     required this.connected,
     this.interactionEnabled = true,
     this.onCloseSession,
+    this.onRestartSession,
     this.onViewFit,
     this.onNearTop,
     this.onOpenRail,
@@ -11853,6 +11901,7 @@ class SessionWorkspace extends StatelessWidget {
   final bool connected;
   final bool interactionEnabled;
   final VoidCallback? onCloseSession;
+  final VoidCallback? onRestartSession;
   final void Function(int cols, int rows)? onViewFit;
   // The terminal scrolled near the top of its scrollback: page older
   // history by re-attaching with a wider window. Returns whether a page
@@ -11886,6 +11935,49 @@ class SessionWorkspace extends StatelessWidget {
           softKeyboardEnabled: softKeyboardEnabled,
           onToggleSoftKeyboard: onToggleSoftKeyboard,
         ),
+        if (session.isExited || session.status == 'exited')
+          Container(
+            key: const ValueKey<String>('exited-session-banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: const BoxDecoration(
+              color: Color(0xff1e242b),
+              border: Border(bottom: BorderSide(color: Color(0xff2c343d))),
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.stop_circle_outlined,
+                  size: 16,
+                  color: Color(0xff9aa5a7),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    session.restarting
+                        ? 'Restarting session...'
+                        : 'Session exited',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xffd0d7de),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                if (connected && onRestartSession != null)
+                  TextButton(
+                    onPressed: session.restarting ? null : onRestartSession,
+                    child: const Text('Restart'),
+                  ),
+                if (onCloseSession != null)
+                  TextButton(
+                    onPressed: session.restarting ? null : onCloseSession,
+                    child: const Text('Close'),
+                  ),
+              ],
+            ),
+          ),
         Expanded(
           child: TerminalPane(
             key: ValueKey(session.title),

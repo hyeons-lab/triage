@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:flutter/foundation.dart'
     show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/gestures.dart'
@@ -6143,50 +6144,47 @@ void main() {
       expect(session.store.state.exited, isTrue);
     });
 
-    test(
-      'applyHistory preserves exited state when view is ready and when view is pending',
-      () {
-        final session = SessionVm(
-          title: 'exited-session',
-          status: 'exited',
-          statusColor: const Color(0xff7fd1c7),
-          icon: Icons.terminal,
-          rows: [],
-        );
+    test('applyHistory preserves exited state when view is ready and when view is pending', () {
+      final session = SessionVm(
+        title: 'exited-session',
+        status: 'exited',
+        statusColor: const Color(0xff7fd1c7),
+        icon: Icons.terminal,
+        rows: [],
+      );
 
-        // Before view is ready
-        session.applyHistory(
-          utf8.encode('historical prompt'),
-          throughOutputSeq: 5,
-          isExited: true,
-        );
-        expect(session.isExited, isTrue);
-        expect(session.store.state.exited, isTrue);
+      // Before view is ready
+      session.applyHistory(
+        utf8.encode('historical prompt'),
+        throughOutputSeq: 5,
+        isExited: true,
+      );
+      expect(session.isExited, isTrue);
+      expect(session.store.state.exited, isTrue);
 
-        // Flushing view ready maintains exited state
-        session.noteViewFit(80, 24);
-        expect(session.isExited, isTrue);
-        expect(session.store.state.exited, isTrue);
+      // Flushing view ready maintains exited state
+      session.noteViewFit(80, 24);
+      expect(session.isExited, isTrue);
+      expect(session.store.state.exited, isTrue);
 
-        // Subsequent applyHistory with isExited: true maintains exited state
-        session.applyHistory(
-          utf8.encode('more prompt'),
-          throughOutputSeq: 10,
-          isExited: true,
-        );
-        expect(session.isExited, isTrue);
-        expect(session.store.state.exited, isTrue);
+      // Subsequent applyHistory with isExited: true maintains exited state
+      session.applyHistory(
+        utf8.encode('more prompt'),
+        throughOutputSeq: 10,
+        isExited: true,
+      );
+      expect(session.isExited, isTrue);
+      expect(session.store.state.exited, isTrue);
 
-        // Reviving session with isExited: false clears exited state
-        session.applyHistory(
-          utf8.encode('revived prompt'),
-          throughOutputSeq: 15,
-          isExited: false,
-        );
-        expect(session.isExited, isFalse);
-        expect(session.store.state.exited, isFalse);
-      },
-    );
+      // Reviving session with isExited: false clears exited state
+      session.applyHistory(
+        utf8.encode('revived prompt'),
+        throughOutputSeq: 15,
+        isExited: false,
+      );
+      expect(session.isExited, isFalse);
+      expect(session.store.state.exited, isFalse);
+    });
 
     test(
       'user input is dropped when session is exited and accepted when revived',
@@ -6793,41 +6791,38 @@ void main() {
   });
 
   group('Scrollback layout and refit above viewable area', () {
-    test(
-      'SessionVm resizes native terminal to fitted dimensions before replaying history above viewable area',
-      () {
-        final vm = SessionVm(
-          title: 'session-wide-scrollback',
-          status: 'attached',
-          statusColor: const Color(0xff7fd1c7),
-          icon: Icons.terminal,
-          rows: const [],
-          isRemote: true,
-        );
-        addTearDown(vm.dispose);
+    test('SessionVm resizes native terminal to fitted dimensions before replaying history above viewable area', () {
+      final vm = SessionVm(
+        title: 'session-wide-scrollback',
+        status: 'attached',
+        statusColor: const Color(0xff7fd1c7),
+        icon: Icons.terminal,
+        rows: const [],
+        isRemote: true,
+      );
+      addTearDown(vm.dispose);
 
-        // Build a 100-column line that scrolls above a 10-row viewport.
-        // Without resizing `vm.terminal` before `HistoryBytes` replay, this line
-        // would be written while `vm.terminal` is still at its 80x24 default and
-        // wrap at column 80.
-        final wideHeader = 'W' * 100;
-        final payload = StringBuffer('$wideHeader\r\n');
-        for (var i = 0; i < 20; i++) {
-          payload.write('row-$i\r\n');
-        }
+      // Build a 100-column line that scrolls above a 10-row viewport.
+      // Without resizing `vm.terminal` before `HistoryBytes` replay, this line
+      // would be written while `vm.terminal` is still at its 80x24 default and
+      // wrap at column 80.
+      final wideHeader = 'W' * 100;
+      final payload = StringBuffer('$wideHeader\r\n');
+      for (var i = 0; i < 20; i++) {
+        payload.write('row-$i\r\n');
+      }
 
-        vm.applyHistory(
-          utf8.encode(payload.toString()),
-          throughOutputSeq: 1,
-          rawOutputStart: 0,
-        );
-        vm.noteViewFit(120, 10);
+      vm.applyHistory(
+        utf8.encode(payload.toString()),
+        throughOutputSeq: 1,
+        rawOutputStart: 0,
+      );
+      vm.noteViewFit(120, 10);
 
-        expect(vm.terminal.viewWidth, 120);
-        expect(vm.terminal.viewHeight, 10);
-        expect(vm.terminal.buffer.lines[0].toString().trimRight(), wideHeader);
-      },
-    );
+      expect(vm.terminal.viewWidth, 120);
+      expect(vm.terminal.viewHeight, 10);
+      expect(vm.terminal.buffer.lines[0].toString().trimRight(), wideHeader);
+    });
 
     testWidgets(
       'Refit button re-lays out scrollback history above viewable area at the current terminal width',
@@ -6927,45 +6922,39 @@ void main() {
       },
     );
 
-    test(
-      'SessionVm.applyHistory preserves pending live chunks when store isPagingHistory is active even if preservePendingLive is false',
-      () {
-        final vm = SessionVm(
-          title: 'triage / paging-live-preserve',
-          sessionId: 'paging-live-preserve',
-          status: 'attached',
-          statusColor: const Color(0xff7fd1c7),
-          icon: Icons.terminal,
-          rows: const [],
-          isRemote: true,
-          loaded: false,
+    test('SessionVm.applyHistory preserves pending live chunks when store isPagingHistory is active even if preservePendingLive is false', () {
+      final vm = SessionVm(
+        title: 'triage / paging-live-preserve',
+        sessionId: 'paging-live-preserve',
+        status: 'attached',
+        statusColor: const Color(0xff7fd1c7),
+        icon: Icons.terminal,
+        rows: const [],
+        isRemote: true,
+        loaded: false,
+      );
+      vm.noteViewFit(80, 24);
+      vm.store.beginHistoryPaging();
+      try {
+        vm.applyLiveBytes(utf8.encode('in-flight-live-line\r\n'), outputSeq: 2);
+        vm.applyHistory(
+          utf8.encode('history-line\r\n'),
+          throughOutputSeq: 1,
+          rawOutputStart: 0,
+          windowBytes: kHistoryFirstWindowBytes,
+          preservePendingLive: false,
         );
-        vm.noteViewFit(80, 24);
-        vm.store.beginHistoryPaging();
-        try {
-          vm.applyLiveBytes(
-            utf8.encode('in-flight-live-line\r\n'),
-            outputSeq: 2,
-          );
-          vm.applyHistory(
-            utf8.encode('history-line\r\n'),
-            throughOutputSeq: 1,
-            rawOutputStart: 0,
-            windowBytes: kHistoryFirstWindowBytes,
-            preservePendingLive: false,
-          );
-        } finally {
-          vm.store.endHistoryPaging();
-        }
-        final bufferText = List.generate(
-          vm.terminal.buffer.lines.length,
-          (i) => vm.terminal.buffer.lines[i].toString(),
-        ).join('\n');
-        expect(bufferText, contains('history-line'));
-        expect(bufferText, contains('in-flight-live-line'));
-        vm.dispose();
-      },
-    );
+      } finally {
+        vm.store.endHistoryPaging();
+      }
+      final bufferText = List.generate(
+        vm.terminal.buffer.lines.length,
+        (i) => vm.terminal.buffer.lines[i].toString(),
+      ).join('\n');
+      expect(bufferText, contains('history-line'));
+      expect(bufferText, contains('in-flight-live-line'));
+      vm.dispose();
+    });
 
     testWidgets(
       'history refresh on reconnect defers in-flight live output until missed HTTP delta lands in order',
@@ -7084,5 +7073,67 @@ void main() {
         expect(client.attachSessionCalls, contains('flutter-spike'));
       },
     );
+
+    testWidgets(
+      'live Exited event shows exited banner, suppresses auto-restore on reselect, and restores on Restart tap',
+      (WidgetTester tester) async {
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+        expect(client.restoreSessionCalls, isEmpty);
+
+        client.exitedSessionIds.add('flutter-spike');
+        client.emitExited('flutter-spike');
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsOneWidget,
+        );
+        expect(find.text('Session exited'), findsOneWidget);
+        expect(find.text('Restart'), findsOneWidget);
+        expect(find.text('Close'), findsOneWidget);
+
+        // Switching away and back does not auto-restore a session that exited live.
+        await tester.tap(find.byKey(const ValueKey<String>('main')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey<String>('flutter-spike')));
+        await tester.pumpAndSettle();
+
+        expect(client.restoreSessionCalls, isEmpty);
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsOneWidget,
+        );
+
+        // Explicit Restart tap triggers restoreSession and returns to live state.
+        await tester.tap(find.text('Restart'));
+        await tester.pumpAndSettle();
+
+        expect(client.restoreSessionCalls, contains('flutter-spike'));
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsNothing,
+        );
+        expect(find.text('attached'), findsWidgets);
+      },
+    );
+
+    testWidgets('exited banner Close opens close confirmation dialog', (
+      WidgetTester tester,
+    ) async {
+      final client = FakeTriageWebSocketClient();
+      await tester.pumpWidget(TriageClientApp(client: client));
+      await tester.pumpAndSettle();
+
+      client.exitedSessionIds.add('flutter-spike');
+      client.emitExited('flutter-spike');
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Close session?'), findsOneWidget);
+    });
   });
 }

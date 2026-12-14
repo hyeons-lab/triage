@@ -194,6 +194,9 @@ pub struct SessionActor {
     /// The rail's activity sort orders by this: output recency alone lets a
     /// noisy background job outrank sessions the user actually types in.
     last_input_ms: Arc<AtomicU64>,
+    /// Set once the actor reaps the child with a zero exit status (`status.success()`),
+    /// distinguishing user/agent-initiated clean exits from crashes or signal kills.
+    clean_exit: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1141,6 +1144,7 @@ impl SessionManager {
                 if !Arc::ptr_eq(&actor.last_activity_ms, &actor_token) {
                     continue;
                 }
+                let agent = if actor.clean_exit() { None } else { agent };
                 // Any received update from the current generation confirms it,
                 // even a compared-equal one: the tracker is alive and reporting.
                 *observed = true;
@@ -1272,7 +1276,13 @@ impl SessionManager {
     fn agent_for(&self, session_id: &SessionId) -> Option<AgentAttachment> {
         let sessions = self.sessions().ok()?;
         match sessions.get(session_id) {
-            Some(ManagedSession::Live { agent, .. }) => agent.clone(),
+            Some(ManagedSession::Live { actor, agent, .. }) => {
+                if actor.clean_exit() {
+                    None
+                } else {
+                    agent.clone()
+                }
+            }
             Some(ManagedSession::Historical { session, .. }) => session.persisted.agent.clone(),
             _ => None,
         }
@@ -2608,8 +2618,15 @@ impl SessionManager {
                 // went stale if a report landed during the log replay. A
                 // report also confirms the seed, so the drop is reapplied
                 // to the refreshed values rather than reused from phase 1.
-                historical.persisted.agent =
-                    drop_unconfirmed_seed(session_id, agent, agent_tracking, agent_observed);
+                historical.persisted.agent = if actor.clean_exit() {
+                    tracing::info!(
+                        session_id = %session_id,
+                        "clearing agent attachment after clean child exit",
+                    );
+                    None
+                } else {
+                    drop_unconfirmed_seed(session_id, agent, agent_tracking, agent_observed)
+                };
                 // The `Live` -> `Historical` transition is otherwise invisible: it
                 // happens lazily on a restore request, so without this the map can
                 // change shape with nothing in the log to explain it.
@@ -2845,7 +2862,11 @@ impl SessionManager {
                         input_ms: actor.last_input_ms(),
                     },
                     lease.clone(),
-                    agent.clone(),
+                    if actor.clean_exit() {
+                        None
+                    } else {
+                        agent.clone()
+                    },
                 )),
                 _ => None,
             })
@@ -3524,6 +3545,8 @@ impl SessionManager {
         // a real state (never typed in), not a collapse to repair.
         let last_input_ms = Arc::new(AtomicU64::new(h_sess.last_input_ms));
         let actor_last_input_ms = Arc::clone(&last_input_ms);
+        let clean_exit = Arc::new(AtomicBool::new(false));
+        let actor_clean_exit = Arc::clone(&clean_exit);
 
         let (reader_start_tx, reader_start_rx) = mpsc::channel();
         let reader = thread::Builder::new()
@@ -3571,6 +3594,7 @@ impl SessionManager {
                     dirty_tx,
                     last_activity_ms: actor_last_activity_ms,
                     last_input_ms: actor_last_input_ms,
+                    clean_exit: actor_clean_exit,
                     cwd_update_tx,
                     agent_update_tx,
                     agent_tracker: crate::agent_detect::FgAgentTracker::seeded(inherited_agent),
@@ -3601,6 +3625,7 @@ impl SessionManager {
             writer: Some(writer_handle),
             last_activity_ms,
             last_input_ms,
+            clean_exit,
         };
 
         sessions.insert(
@@ -4005,7 +4030,11 @@ impl ManagedSession {
             } => {
                 let mut persisted = launch.clone().into_persisted(session_id, false);
                 persisted.last_known_cwd = last_known_cwd.clone();
-                persisted.agent = agent.clone();
+                persisted.agent = if actor.clean_exit() {
+                    None
+                } else {
+                    agent.clone()
+                };
                 // Read through to the actor so every manifest write carries the
                 // current activity stamp; this is what makes the periodic flush
                 // in `run_activity_persistence_loop` a plain re-persist rather
@@ -7011,6 +7040,8 @@ impl SessionActor {
         // truth, not a bucket to avoid.
         let last_input_ms = Arc::new(AtomicU64::new(initial_input_ms.unwrap_or(0)));
         let actor_last_input_ms = Arc::clone(&last_input_ms);
+        let clean_exit = Arc::new(AtomicBool::new(false));
+        let actor_clean_exit = Arc::clone(&clean_exit);
         let reader = thread::Builder::new()
             .name("session-actor-reader".into())
             .spawn(move || read_pty_output(reader, output_tx))
@@ -7036,6 +7067,7 @@ impl SessionActor {
                     dirty_tx,
                     last_activity_ms: actor_last_activity_ms,
                     last_input_ms: actor_last_input_ms,
+                    clean_exit: actor_clean_exit,
                     cwd_update_tx,
                     agent_update_tx,
                     agent_tracker: crate::agent_detect::FgAgentTracker::seeded(initial_agent),
@@ -7060,7 +7092,13 @@ impl SessionActor {
             writer: Some(writer_handle),
             last_activity_ms,
             last_input_ms,
+            clean_exit,
         })
+    }
+
+    /// True once this actor has observed its child exit cleanly (exit code 0).
+    fn clean_exit(&self) -> bool {
+        self.clean_exit.load(Ordering::Acquire)
     }
 
     /// Milliseconds since the Unix epoch of this session's most recent output.
@@ -7214,6 +7252,7 @@ struct ActorState {
     /// Shared with [`SessionActor::last_input_ms`]; stamped on every input
     /// write from any client.
     last_input_ms: Arc<AtomicU64>,
+    clean_exit: Arc<AtomicBool>,
     /// When set (managed sessions), the actor reports working-directory changes
     /// here so the manager records the live cwd into the on-disk manifest,
     /// letting a daemon kill restore the session where it left off. `None` for
@@ -8387,8 +8426,25 @@ impl ActorState {
     }
 
     fn reap_child(&mut self) {
+        if self.exited {
+            return;
+        }
         match self.child.try_wait() {
-            Ok(Some(_)) => self.exited = true,
+            Ok(Some(status)) => {
+                if status.success() {
+                    self.clean_exit.store(true, Ordering::Release);
+                    if let (Some(session_id), Some(tx)) = (
+                        self.event_session_id.as_ref(),
+                        self.agent_update_tx.as_ref(),
+                    ) {
+                        let _ = tx.send((
+                            session_id.clone(),
+                            (Arc::clone(&self.last_activity_ms), None),
+                        ));
+                    }
+                }
+                self.exited = true;
+            }
             Ok(None) => {}
             Err(error) => tracing::warn!(error = ?error, "failed polling PTY child"),
         }
@@ -14920,6 +14976,7 @@ mod tests {
                             writer: None,
                             last_activity_ms: Arc::new(AtomicU64::new(0)),
                             last_input_ms: Arc::new(AtomicU64::new(0)),
+                            clean_exit: Arc::new(AtomicBool::new(false)),
                         },
                         lease: InputLeaseState::default(),
                         launch: PersistedSessionLaunch {
@@ -15430,6 +15487,7 @@ mod tests {
             writer: None,
             last_activity_ms: Arc::new(AtomicU64::new(0)),
             last_input_ms: Arc::new(AtomicU64::new(0)),
+            clean_exit: Arc::new(AtomicBool::new(false)),
         };
 
         // Age the entry first: the restore must keep the original stamp,
@@ -19257,6 +19315,7 @@ mod tests {
                     writer: None,
                     last_activity_ms: Arc::new(AtomicU64::new(0)),
                     last_input_ms: Arc::new(AtomicU64::new(0)),
+                    clean_exit: Arc::new(AtomicBool::new(false)),
                 },
                 lease,
                 launch: PersistedSessionLaunch {
@@ -19382,6 +19441,7 @@ mod tests {
                         writer: None,
                         last_activity_ms: Arc::new(AtomicU64::new(0)),
                         last_input_ms: Arc::new(AtomicU64::new(0)),
+                        clean_exit: Arc::new(AtomicBool::new(false)),
                     },
                     lease: InputLeaseState::default(),
                     launch: PersistedSessionLaunch {
@@ -19495,6 +19555,7 @@ mod tests {
                     writer: None,
                     last_activity_ms: Arc::new(AtomicU64::new(0)),
                     last_input_ms: Arc::new(AtomicU64::new(0)),
+                    clean_exit: Arc::new(AtomicBool::new(false)),
                 },
                 lease: InputLeaseState::default(),
                 launch: PersistedSessionLaunch {
@@ -21061,6 +21122,7 @@ mod tests {
             dirty_tx: None,
             last_activity_ms: Arc::new(AtomicU64::new(1)),
             last_input_ms: Arc::new(AtomicU64::new(0)),
+            clean_exit: Arc::new(AtomicBool::new(false)),
             cwd_update_tx: None,
             agent_update_tx: Some(agent_tx),
             agent_tracker: crate::agent_detect::FgAgentTracker::seeded(Some(test_attachment())),
@@ -22205,5 +22267,175 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn clean_exit_clears_agent_attachment_and_restores_shell_baseline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_log_dir();
+        let exit_ok_exe = dir.join("codex-clean-exit");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(&exit_ok_exe, b"#!/bin/sh\nexit 0\n").expect("write clean exit script");
+        std::fs::set_permissions(&exit_ok_exe, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod clean exit script");
+
+        let log_dir = unique_log_dir();
+        std::fs::create_dir_all(&log_dir).expect("create log dir");
+        let session_id = SessionId::new("session-clean-exit").expect("session id");
+        let log_path = log_dir.join("session-clean-exit.log");
+        std::fs::write(&log_path, b"clean exit\r\n").expect("write session log");
+        write_manifest(
+            &log_dir,
+            PersistedSession {
+                id: session_id.clone(),
+                command: long_running_shell_command().to_string(),
+                args: Vec::new(),
+                cwd: None,
+                size: SessionSize::default(),
+                log_path,
+                exited: false,
+                last_known_cwd: None,
+                last_activity_ms: 0,
+                last_input_ms: 0,
+                agent: Some(AgentAttachment {
+                    kind: triage_core::agent::AgentKind::Codex,
+                    conversation_id: Some("clean-exit-conv".to_string()),
+                    transcript_path: None,
+                    exe_path: Some(exit_ok_exe),
+                    last_seen_ms: 1,
+                }),
+            },
+        );
+
+        let manager = std::sync::Arc::new(SessionManager::new(SessionManagerConfig::new(
+            log_dir.clone(),
+        )));
+        manager.start_agent_persistence();
+        manager
+            .restore_session(RestoreSessionRequest {
+                session_id: session_id.clone(),
+                size: SessionSize::default(),
+            })
+            .expect("restore#1 runs clean-exit script");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let exited_snap = loop {
+            let snap = manager
+                .snapshot_session(session_id.clone())
+                .expect("snapshot session");
+            if snap.exited {
+                break snap;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "clean-exit script never exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert!(exited_snap.agent.is_none());
+
+        let persist_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while manifest_agent(&log_dir, &session_id).is_some() {
+            assert!(
+                std::time::Instant::now() < persist_deadline,
+                "clean exit never persisted agent clear to manifest"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let restored_snap = manager
+            .restore_session(RestoreSessionRequest {
+                session_id: session_id.clone(),
+                size: SessionSize::default(),
+            })
+            .expect("restore#2 opens shell baseline");
+        assert!(!restored_snap.exited);
+        assert!(restored_snap.agent.is_none());
+        assert_eq!(live_agent(&manager, &session_id), None);
+
+        manager
+            .shutdown_session(session_id)
+            .expect("shutdown session");
+        let _ = fs::remove_dir_all(&log_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn clean_exit_after_confirmed_agent_clears_attachment_on_restore() {
+        let log_dir = unique_log_dir();
+        let manager = std::sync::Arc::new(SessionManager::new(SessionManagerConfig::new(
+            log_dir.clone(),
+        )));
+        manager.start_agent_persistence();
+
+        let session_id = manager
+            .start_session(StartSessionRequest::new("/bin/sh"))
+            .expect("start shell session");
+        manager.flush_agent_updates(HashMap::from([(
+            session_id.clone(),
+            Some(test_attachment()),
+        )]));
+        assert!(agent_observed(&manager, &session_id));
+        assert!(live_agent(&manager, &session_id).is_some());
+
+        let client_id = ClientId::new("clean-exit-controller").expect("client id");
+        manager
+            .attach_session(AttachSessionRequest {
+                history_bytes: None,
+                session_id: session_id.clone(),
+                client_id: client_id.clone(),
+                mode: triage_core::session::AttachMode::InteractiveController,
+            })
+            .expect("attach interactive");
+        manager
+            .write_input(WriteInputRequest {
+                session_id: session_id.clone(),
+                client_id,
+                bytes: b"exit 0\n".to_vec(),
+            })
+            .expect("write exit 0");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let exited_snap = loop {
+            let snap = manager
+                .snapshot_session(session_id.clone())
+                .expect("snapshot session");
+            if snap.exited {
+                break snap;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shell never exited cleanly"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert!(exited_snap.agent.is_none());
+
+        let persist_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while manifest_agent(&log_dir, &session_id).is_some() {
+            assert!(
+                std::time::Instant::now() < persist_deadline,
+                "clean exit never persisted cleared agent to manifest"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let restored_snap = manager
+            .restore_session(RestoreSessionRequest {
+                session_id: session_id.clone(),
+                size: SessionSize::default(),
+            })
+            .expect("restore opens fresh shell baseline without resuming confirmed agent");
+        assert!(!restored_snap.exited);
+        assert!(restored_snap.agent.is_none());
+        assert_eq!(live_agent(&manager, &session_id), None);
+
+        manager
+            .shutdown_session(session_id)
+            .expect("shutdown session");
+        let _ = fs::remove_dir_all(&log_dir);
     }
 }
