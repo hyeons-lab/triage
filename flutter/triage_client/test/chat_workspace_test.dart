@@ -1142,6 +1142,18 @@ void main() {
           's1',
         ),
       );
+
+      // Switching between Feed and Office toggles VirtualOfficeView via MVI store.
+      expect(find.text('Office'), findsOneWidget);
+      await tester.tap(find.text('Office'));
+      await tester.pump();
+      expect(store.value.viewMode, AgentActivityViewMode.office);
+      expect(find.text('Ambient On'), findsOneWidget);
+
+      await tester.tap(find.text('Feed'));
+      await tester.pump();
+      expect(store.value.viewMode, AgentActivityViewMode.feed);
+      expect(find.text('Ambient On'), findsNothing);
     },
   );
 }

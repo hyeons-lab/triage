@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/models/chat_models.dart';
 import 'package:triage_client/state/agent_activity_store.dart';
+import 'package:triage_client/widgets/virtual_office_view.dart';
 
 export 'package:triage_client/models/agent_activity.dart'
     show kActivityFeedChannelId;
@@ -1624,35 +1625,44 @@ class _ActivityFeedView extends StatelessWidget {
           children: [
             _buildSummaryBar(state),
             const Divider(height: 1, color: Color(0xff232c2f)),
-            if (telemetryList.isNotEmpty) ...[
-              SizedBox(
-                height: 152,
-                child: ListView.separated(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
-                  ),
-                  scrollDirection: Axis.horizontal,
-                  itemCount: telemetryList.length,
-                  separatorBuilder: (_, _) => const SizedBox(width: 10),
-                  itemBuilder: (context, index) =>
-                      _buildTelemetryCard(telemetryList[index]),
+            if (state.viewMode == AgentActivityViewMode.office)
+              Expanded(
+                child: VirtualOfficeView(
+                  store: store,
+                  sessionLabelsById: sessionLabelsById,
                 ),
-              ),
-              const Divider(height: 1, color: Color(0xff232c2f)),
-            ],
-            _buildFilterRow(state, knownSessions),
-            const Divider(height: 1, color: Color(0xff232c2f)),
-            Expanded(
-              child: events.isEmpty
-                  ? _buildEmptyState(state)
-                  : ListView.builder(
-                      padding: const EdgeInsets.all(12),
-                      itemCount: events.length,
-                      itemBuilder: (context, index) =>
-                          _buildEventRow(events[index]),
+              )
+            else ...[
+              if (telemetryList.isNotEmpty) ...[
+                SizedBox(
+                  height: 152,
+                  child: ListView.separated(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
                     ),
-            ),
+                    scrollDirection: Axis.horizontal,
+                    itemCount: telemetryList.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 10),
+                    itemBuilder: (context, index) =>
+                        _buildTelemetryCard(telemetryList[index]),
+                  ),
+                ),
+                const Divider(height: 1, color: Color(0xff232c2f)),
+              ],
+              _buildFilterRow(state, knownSessions),
+              const Divider(height: 1, color: Color(0xff232c2f)),
+              Expanded(
+                child: events.isEmpty
+                    ? _buildEmptyState(state)
+                    : ListView.builder(
+                        padding: const EdgeInsets.all(12),
+                        itemCount: events.length,
+                        itemBuilder: (context, index) =>
+                            _buildEventRow(events[index]),
+                      ),
+              ),
+            ],
           ],
         );
       },
@@ -1667,30 +1677,43 @@ class _ActivityFeedView extends StatelessWidget {
       child: Wrap(
         spacing: 16,
         runSpacing: 8,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          _SummaryMetric(
-            label: 'Active Agents',
-            value: '${state.activeAgentCount}',
-            color: state.activeAgentCount > 0
-                ? const Color(0xff7fd1c7)
-                : const Color(0xff9aa6a8),
+          Wrap(
+            spacing: 16,
+            runSpacing: 8,
+            children: [
+              _SummaryMetric(
+                label: 'Active Agents',
+                value: '${state.activeAgentCount}',
+                color: state.activeAgentCount > 0
+                    ? const Color(0xff7fd1c7)
+                    : const Color(0xff9aa6a8),
+              ),
+              _SummaryMetric(
+                label: 'Waiting Approval',
+                value: '${state.waitingApprovalCount}',
+                color: state.waitingApprovalCount > 0
+                    ? const Color(0xffffc857)
+                    : const Color(0xff9aa6a8),
+              ),
+              _SummaryMetric(
+                label: 'Tokens',
+                value: formatCompactTokens(state.totalTokens),
+                color: const Color(0xffe6eded),
+              ),
+              _SummaryMetric(
+                label: 'Est. Cost',
+                value: formatUsdMicros(state.totalCostUsdMicros),
+                color: const Color(0xff5fd38d),
+              ),
+            ],
           ),
-          _SummaryMetric(
-            label: 'Waiting Approval',
-            value: '${state.waitingApprovalCount}',
-            color: state.waitingApprovalCount > 0
-                ? const Color(0xffffc857)
-                : const Color(0xff9aa6a8),
-          ),
-          _SummaryMetric(
-            label: 'Tokens',
-            value: formatCompactTokens(state.totalTokens),
-            color: const Color(0xffe6eded),
-          ),
-          _SummaryMetric(
-            label: 'Est. Cost',
-            value: formatUsdMicros(state.totalCostUsdMicros),
-            color: const Color(0xff5fd38d),
+          _ActivityModeToggle(
+            mode: state.viewMode,
+            onSelected: (mode) =>
+                store.dispatch(AgentActivityViewModeSelected(mode)),
           ),
         ],
       ),
@@ -2119,6 +2142,60 @@ class _PresenceDot extends StatelessWidget {
       width: 8,
       height: 8,
       decoration: BoxDecoration(shape: BoxShape.circle, color: color),
+    );
+  }
+}
+
+class _ActivityModeToggle extends StatelessWidget {
+  const _ActivityModeToggle({required this.mode, required this.onSelected});
+
+  final AgentActivityViewMode mode;
+  final ValueChanged<AgentActivityViewMode> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    return SegmentedButton<AgentActivityViewMode>(
+      showSelectedIcon: false,
+      style: ButtonStyle(
+        visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        backgroundColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) {
+            return const Color(0xff233a3d);
+          }
+          return const Color(0xff141c1f);
+        }),
+        foregroundColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) {
+            return const Color(0xff7fd1c7);
+          }
+          return const Color(0xff9aa6a8);
+        }),
+        side: WidgetStateProperty.all(
+          const BorderSide(color: Color(0xff2b383b)),
+        ),
+        textStyle: WidgetStateProperty.all(
+          const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+        ),
+      ),
+      segments: const [
+        ButtonSegment<AgentActivityViewMode>(
+          value: AgentActivityViewMode.feed,
+          icon: Icon(Icons.view_agenda_outlined, size: 14),
+          label: Text('Feed'),
+        ),
+        ButtonSegment<AgentActivityViewMode>(
+          value: AgentActivityViewMode.office,
+          icon: Icon(Icons.apartment_outlined, size: 14),
+          label: Text('Office'),
+        ),
+      ],
+      selected: <AgentActivityViewMode>{mode},
+      onSelectionChanged: (selection) {
+        if (selection.isNotEmpty) {
+          onSelected(selection.first);
+        }
+      },
     );
   }
 }

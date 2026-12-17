@@ -118,6 +118,41 @@ void main() {
   });
 
   test(
+    'reducer handles office viewMode and selectedOfficeSessionId transitions',
+    () {
+      var state = const AgentActivityState();
+      expect(state.viewMode, AgentActivityViewMode.feed);
+      expect(state.selectedOfficeSessionId, isNull);
+
+      state = reduceAgentActivity(
+        state,
+        const AgentActivityViewModeSelected(AgentActivityViewMode.office),
+      );
+      expect(state.viewMode, AgentActivityViewMode.office);
+
+      state = reduceAgentActivity(
+        state,
+        const AgentOfficeSessionSelected('s1'),
+      );
+      expect(state.selectedOfficeSessionId, 's1');
+
+      state = reduceAgentActivity(
+        state,
+        const AgentActivitySessionTerminated('s1'),
+      );
+      expect(state.selectedOfficeSessionId, isNull);
+
+      state = reduceAgentActivity(
+        state,
+        const AgentOfficeSessionSelected('s2'),
+      );
+      state = reduceAgentActivity(state, const AgentActivityCleared());
+      expect(state.viewMode, AgentActivityViewMode.feed);
+      expect(state.selectedOfficeSessionId, isNull);
+    },
+  );
+
+  test(
     'store emits JumpToSessionEffect when jump intent is dispatched',
     () async {
       final store = AgentActivityStore();
