@@ -1,5 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/models/chat_models.dart';
+import 'package:triage_client/state/agent_activity_store.dart';
+
+export 'package:triage_client/models/agent_activity.dart'
+    show kActivityFeedChannelId;
 
 class ChatWorkspace extends StatefulWidget {
   const ChatWorkspace({
@@ -30,6 +35,8 @@ class ChatWorkspace extends StatefulWidget {
     required this.onJumpToSession,
     this.draftText = '',
     this.onDraftChanged,
+    this.activityStore,
+    this.sessionLabelsById = const <String, String>{},
   });
 
   final bool connected;
@@ -69,6 +76,8 @@ class ChatWorkspace extends StatefulWidget {
   final ValueChanged<String> onJumpToSession;
   final String draftText;
   final ValueChanged<String>? onDraftChanged;
+  final AgentActivityStore? activityStore;
+  final Map<String, String> sessionLabelsById;
 
   @override
   State<ChatWorkspace> createState() => _ChatWorkspaceState();
@@ -89,6 +98,10 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
   bool _openingDm = false;
   final Set<String> _pendingSignals = <String>{};
   String? _mentionQuery;
+  AgentActivityStore? _fallbackActivityStore;
+
+  AgentActivityStore get _effectiveActivityStore =>
+      widget.activityStore ?? (_fallbackActivityStore ??= AgentActivityStore());
 
   @override
   void initState() {
@@ -125,6 +138,7 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
     _composerController.dispose();
     _threadComposerController.dispose();
     _searchController.dispose();
+    _fallbackActivityStore?.dispose();
     super.dispose();
   }
 
@@ -444,7 +458,14 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
                       ),
                     if (isWide)
                       const VerticalDivider(width: 1, color: Color(0xff263033)),
-                    Expanded(child: _buildTimelineAndComposer(activeChannel)),
+                    Expanded(
+                      child: _isActivityFeedActive()
+                          ? _ActivityFeedView(
+                              store: _effectiveActivityStore,
+                              sessionLabelsById: widget.sessionLabelsById,
+                            )
+                          : _buildTimelineAndComposer(activeChannel),
+                    ),
                     if (isWide && widget.threadRootId != null)
                       const VerticalDivider(width: 1, color: Color(0xff263033)),
                     if (isWide && widget.threadRootId != null)
@@ -491,12 +512,26 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
     );
   }
 
+  bool _isActivityFeedActive() =>
+      widget.selectedChannelId == kActivityFeedChannelId &&
+      widget.searchResults == null;
+
   Widget _buildHeader(ChatChannelVm? activeChannel, bool isWide) {
+    final isActivity = _isActivityFeedActive();
     final title = widget.searchResults != null
         ? 'Search: "${widget.searchQuery ?? ''}"'
+        : isActivity
+        ? '#activity'
         : activeChannel == null
         ? 'Agent Chat'
         : _formatChannelDisplay(activeChannel);
+    final subtitle = widget.searchResults != null
+        ? null
+        : isActivity
+        ? 'Live agent events, approvals & token telemetry'
+        : (activeChannel?.topic != null && activeChannel!.topic!.isNotEmpty)
+        ? activeChannel.topic!
+        : null;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -553,15 +588,24 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
                     label: const Text('Terminal'),
                   ),
               SizedBox(width: isCompact ? 4 : 8),
-              if (!isWide && widget.channels.isNotEmpty)
+              if (!isWide)
                 Expanded(
                   child: DropdownButtonHideUnderline(
                     child: DropdownButton<String>(
-                      value: activeChannel?.id,
+                      value: isActivity
+                          ? kActivityFeedChannelId
+                          : activeChannel?.id,
                       hint: const Text('Select channel'),
                       dropdownColor: const Color(0xff161b1d),
                       isExpanded: true,
                       items: [
+                        const DropdownMenuItem(
+                          value: kActivityFeedChannelId,
+                          child: Text(
+                            '#activity (Live Feed)',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
                         for (final c in widget.channels)
                           DropdownMenuItem(
                             value: c.id,
@@ -592,11 +636,9 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
                           color: Color(0xffe6eded),
                         ),
                       ),
-                      if (activeChannel?.topic != null &&
-                          activeChannel!.topic!.isNotEmpty &&
-                          widget.searchResults == null)
+                      if (subtitle != null)
                         Text(
-                          activeChannel.topic!,
+                          subtitle,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             fontSize: 12,
@@ -712,6 +754,16 @@ class _ChatWorkspaceState extends State<ChatWorkspace> {
     return ListView(
       padding: const EdgeInsets.symmetric(vertical: 8),
       children: [
+        ValueListenableBuilder<AgentActivityState>(
+          valueListenable: _effectiveActivityStore,
+          builder: (context, activityState, _) => _ActivityNavTile(
+            selected: widget.selectedChannelId == kActivityFeedChannelId,
+            activeCount: activityState.activeAgentCount,
+            waitingApprovalCount: activityState.waitingApprovalCount,
+            onTap: () => widget.onSelectChannel(kActivityFeedChannelId),
+          ),
+        ),
+        const SizedBox(height: 8),
         _SidebarSectionHeader(
           label: 'CHANNELS',
           actionTooltip: 'New channel',
@@ -1288,44 +1340,764 @@ class _MessageCard extends StatelessWidget {
           Wrap(
             spacing: 6,
             runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              for (final s in message.signals)
-                Chip(
-                  visualDensity: VisualDensity.compact,
-                  label: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 260),
-                    child: Text(
-                      '${s.kind} @${s.actorHandle}'
-                      '${s.note != null && s.note!.isNotEmpty ? ': ${s.note}' : ''}',
-                      softWrap: true,
-                      style: const TextStyle(fontSize: 11),
+              for (final s in message.signals) _buildAppliedSignalChip(s),
+              _buildTagMenu(),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAppliedSignalChip(ChatSignalVm signal) {
+    final (label, tooltip, icon, tint) = switch (signal.kind) {
+      'ack' => (
+        'Acknowledged',
+        'Marked as seen by @${signal.actorHandle}',
+        Icons.check_circle_outline,
+        const Color(0xff7fd1c7),
+      ),
+      'claim' => (
+        'Claimed',
+        'Task ownership claimed by @${signal.actorHandle}',
+        Icons.front_hand_outlined,
+        const Color(0xffffc857),
+      ),
+      'approved' => (
+        'Signed off',
+        'Human review sign-off by @${signal.actorHandle}',
+        Icons.verified_outlined,
+        const Color(0xff5fd38d),
+      ),
+      _ => (
+        signal.kind,
+        'Tag applied by @${signal.actorHandle}',
+        Icons.label_outline,
+        const Color(0xff9aa6a8),
+      ),
+    };
+    return Tooltip(
+      message: tooltip,
+      child: Chip(
+        visualDensity: VisualDensity.compact,
+        avatar: Icon(icon, size: 14, color: tint),
+        label: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 260),
+          child: Text(
+            '$label @${signal.actorHandle}'
+            '${signal.note != null && signal.note!.isNotEmpty ? ': ${signal.note}' : ''}',
+            softWrap: true,
+            style: const TextStyle(fontSize: 11),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTagMenu() {
+    bool isApplied(String kind) =>
+        message.signals.any((s) => s.actorId == 'human' && s.kind == kind);
+    bool isPending(String kind) => isSignalPending?.call(kind) ?? false;
+
+    const specs = [
+      (
+        kind: 'ack',
+        label: 'Acknowledge',
+        subtitle: 'Mark this message as seen',
+        icon: Icons.check_circle_outline,
+      ),
+      (
+        kind: 'claim',
+        label: 'Claim task',
+        subtitle: 'Take ownership of this task',
+        icon: Icons.front_hand_outlined,
+      ),
+      (
+        kind: 'approved',
+        label: 'Sign off',
+        subtitle: 'Record human review sign-off',
+        icon: Icons.verified_outlined,
+      ),
+    ];
+
+    final menuButton = PopupMenuButton<String>(
+      tooltip: 'Add or update a coordination tag',
+      enabled: connected,
+      color: const Color(0xff182022),
+      onSelected: (sig) => onApplySignal(sig, sig == 'claim'),
+      itemBuilder: (context) => [
+        for (final spec in specs)
+          PopupMenuItem<String>(
+            value: spec.kind,
+            enabled: connected && !isPending(spec.kind),
+            child: Row(
+              children: [
+                Icon(
+                  isApplied(spec.kind) ? Icons.check : spec.icon,
+                  size: 16,
+                  color: isApplied(spec.kind)
+                      ? const Color(0xff7fd1c7)
+                      : const Color(0xff9aa6a8),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        spec.label,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        spec.subtitle,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Color(0xff7f8b8d),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: connected ? const Color(0xff1c2427) : const Color(0xff14191b),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: connected
+                ? const Color(0xff2d393d)
+                : const Color(0xff20282b),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.add_reaction_outlined,
+              size: 13,
+              color: connected
+                  ? const Color(0xff9aa6a8)
+                  : const Color(0xff5b6668),
+            ),
+            const SizedBox(width: 5),
+            Text(
+              'Tag',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: connected
+                    ? const Color(0xffcbd6d8)
+                    : const Color(0xff5b6668),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    return menuButton;
+  }
+}
+
+class _ActivityNavTile extends StatelessWidget {
+  const _ActivityNavTile({
+    required this.selected,
+    required this.activeCount,
+    required this.waitingApprovalCount,
+    required this.onTap,
+  });
+
+  final bool selected;
+  final int activeCount;
+  final int waitingApprovalCount;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      child: Container(
+        margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: selected ? const Color(0xff233033) : const Color(0xff141a1d),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: selected ? const Color(0xff3c585c) : const Color(0xff222b2e),
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              Icons.bolt,
+              size: 15,
+              color: waitingApprovalCount > 0
+                  ? const Color(0xffffc857)
+                  : activeCount > 0
+                  ? const Color(0xff5fd38d)
+                  : const Color(0xff7fd1c7),
+            ),
+            const SizedBox(width: 6),
+            const Expanded(
+              child: Text(
+                'activity',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+              ),
+            ),
+            if (waitingApprovalCount > 0)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                decoration: BoxDecoration(
+                  color: const Color(0xffffc857),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  '$waitingApprovalCount',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.black,
+                  ),
+                ),
+              )
+            else if (activeCount > 0)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                decoration: BoxDecoration(
+                  color: const Color(0xff20473f),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  '$activeCount',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xff7fd1c7),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ActivityFeedView extends StatelessWidget {
+  const _ActivityFeedView({
+    required this.store,
+    required this.sessionLabelsById,
+  });
+
+  final AgentActivityStore store;
+  final Map<String, String> sessionLabelsById;
+
+  String _labelForSession(String sessionId) {
+    final label = sessionLabelsById[sessionId];
+    if (label != null && label.trim().isNotEmpty) return label;
+    return sessionId;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<AgentActivityState>(
+      valueListenable: store,
+      builder: (context, state, _) {
+        final telemetryList = state.sortedTelemetry;
+        final events = state.filteredEvents;
+        final knownSessions = <String>{
+          ...state.telemetryBySession.keys,
+          for (final ev in state.events) ev.sessionId,
+        }.toList()..sort();
+
+        return Column(
+          children: [
+            _buildSummaryBar(state),
+            const Divider(height: 1, color: Color(0xff232c2f)),
+            if (telemetryList.isNotEmpty) ...[
+              SizedBox(
+                height: 152,
+                child: ListView.separated(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  scrollDirection: Axis.horizontal,
+                  itemCount: telemetryList.length,
+                  separatorBuilder: (_, _) => const SizedBox(width: 10),
+                  itemBuilder: (context, index) =>
+                      _buildTelemetryCard(telemetryList[index]),
+                ),
+              ),
+              const Divider(height: 1, color: Color(0xff232c2f)),
+            ],
+            _buildFilterRow(state, knownSessions),
+            const Divider(height: 1, color: Color(0xff232c2f)),
+            Expanded(
+              child: events.isEmpty
+                  ? _buildEmptyState(state)
+                  : ListView.builder(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: events.length,
+                      itemBuilder: (context, index) =>
+                          _buildEventRow(events[index]),
+                    ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildSummaryBar(AgentActivityState state) {
+    return Container(
+      width: double.infinity,
+      color: const Color(0xff12181a),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: Wrap(
+        spacing: 16,
+        runSpacing: 8,
+        children: [
+          _SummaryMetric(
+            label: 'Active Agents',
+            value: '${state.activeAgentCount}',
+            color: state.activeAgentCount > 0
+                ? const Color(0xff7fd1c7)
+                : const Color(0xff9aa6a8),
+          ),
+          _SummaryMetric(
+            label: 'Waiting Approval',
+            value: '${state.waitingApprovalCount}',
+            color: state.waitingApprovalCount > 0
+                ? const Color(0xffffc857)
+                : const Color(0xff9aa6a8),
+          ),
+          _SummaryMetric(
+            label: 'Tokens',
+            value: formatCompactTokens(state.totalTokens),
+            color: const Color(0xffe6eded),
+          ),
+          _SummaryMetric(
+            label: 'Est. Cost',
+            value: formatUsdMicros(state.totalCostUsdMicros),
+            color: const Color(0xff5fd38d),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTelemetryCard(SessionAgentTelemetryVm item) {
+    final isWaiting = item.workState == 'waiting_approval';
+    final isRunning = item.workState == 'running_tool';
+    final isThinking = item.workState == 'thinking';
+    final borderColor = isWaiting
+        ? const Color(0xffffc857)
+        : (isRunning || isThinking)
+        ? const Color(0xff3c7570)
+        : const Color(0xff263033);
+    final (stateLabel, stateColor) = switch (item.workState) {
+      'waiting_approval' => ('Waiting Approval', const Color(0xffffc857)),
+      'running_tool' => (
+        item.currentTool != null
+            ? 'Running ${item.currentTool}'
+            : 'Running tool',
+        const Color(0xff7fd1c7),
+      ),
+      'thinking' => ('Thinking', const Color(0xff5fd38d)),
+      'completed' => ('Completed', const Color(0xff9aa6a8)),
+      _ => ('Idle', const Color(0xff7f8b8d)),
+    };
+
+    return Container(
+      width: 268,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xff151c1f),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: borderColor),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _labelForSession(item.sessionId),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xffe6eded),
+                  ),
+                ),
+              ),
+              if (item.agentKind != null) ...[
+                const SizedBox(width: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xff222d30),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    item.agentKind!,
+                    style: const TextStyle(
+                      fontSize: 10,
+                      color: Color(0xff9bb0b3),
                     ),
                   ),
                 ),
-              ActionChip(
-                label: const Text('+ack', style: TextStyle(fontSize: 11)),
-                onPressed: connected && !(isSignalPending?.call('ack') ?? false)
-                    ? () => onApplySignal('ack', false)
-                    : null,
+              ],
+            ],
+          ),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  stateLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: stateColor,
+                  ),
+                ),
               ),
-              ActionChip(
-                label: const Text('+claim', style: TextStyle(fontSize: 11)),
-                onPressed:
-                    connected && !(isSignalPending?.call('claim') ?? false)
-                    ? () => onApplySignal('claim', true)
-                    : null,
+              if (item.activeSubagents.isNotEmpty)
+                Text(
+                  '+${item.activeSubagents.length} sub',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: Color(0xffffc857),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '${item.model ?? 'model pending'}  |  ${formatCompactTokens(item.totalTokens)} tok  |  ${formatUsdMicros(item.estimatedCostUsdMicros)}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 11, color: Color(0xff8e9b9d)),
+          ),
+          const Spacer(),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    LinearProgressIndicator(
+                      value: item.contextFillFraction,
+                      minHeight: 4,
+                      backgroundColor: const Color(0xff222b2e),
+                      valueColor: AlwaysStoppedAnimation<Color>(
+                        item.contextFillFraction > 0.85
+                            ? const Color(0xffffc857)
+                            : const Color(0xff7fd1c7),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      item.contextWindowTokens > 0
+                          ? '${formatCompactTokens(item.contextUsedTokens)} / ${formatCompactTokens(item.contextWindowTokens)}'
+                          : '${formatCompactTokens(item.contextUsedTokens)} ctx',
+                      style: const TextStyle(
+                        fontSize: 10,
+                        color: Color(0xff7f8b8d),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              ActionChip(
-                label: const Text('+approved', style: TextStyle(fontSize: 11)),
-                onPressed:
-                    connected && !(isSignalPending?.call('approved') ?? false)
-                    ? () => onApplySignal('approved', false)
-                    : null,
+              const SizedBox(width: 8),
+              FilledButton.tonal(
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: isWaiting
+                      ? const Color(0xffffc857)
+                      : const Color(0xff223236),
+                  foregroundColor: isWaiting
+                      ? Colors.black
+                      : const Color(0xffe6eded),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                ),
+                onPressed: () => store.dispatch(
+                  AgentActivityJumpToSessionRequested(item.sessionId),
+                ),
+                child: Text(
+                  isWaiting ? 'Review' : 'Jump',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
               ),
             ],
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildFilterRow(AgentActivityState state, List<String> knownSessions) {
+    final activeSessionFilter = knownSessions.contains(state.sessionFilter)
+        ? state.sessionFilter
+        : null;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      color: const Color(0xff101517),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          for (final category in AgentActivityCategory.values)
+            ChoiceChip(
+              label: Text(category.label, style: const TextStyle(fontSize: 12)),
+              visualDensity: VisualDensity.compact,
+              selected: state.categoryFilter == category,
+              onSelected: (_) =>
+                  store.dispatch(AgentActivityCategorySelected(category)),
+            ),
+          if (knownSessions.isNotEmpty) ...[
+            const SizedBox(width: 8),
+            DropdownButtonHideUnderline(
+              child: DropdownButton<String?>(
+                value: activeSessionFilter,
+                dropdownColor: const Color(0xff161b1d),
+                style: const TextStyle(fontSize: 12, color: Color(0xffd5e0e1)),
+                items: [
+                  const DropdownMenuItem<String?>(
+                    value: null,
+                    child: Text('All sessions'),
+                  ),
+                  for (final sid in knownSessions)
+                    DropdownMenuItem<String?>(
+                      value: sid,
+                      child: Text(
+                        _labelForSession(sid),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
+                onChanged: (sid) =>
+                    store.dispatch(AgentActivitySessionFilterSelected(sid)),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyState(AgentActivityState state) {
+    final hasAnyEvents = state.events.isNotEmpty;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.bolt_outlined, size: 36, color: Color(0xff5b6668)),
+            const SizedBox(height: 10),
+            Text(
+              hasAnyEvents
+                  ? 'No events match the current filter.'
+                  : 'No agent activity yet',
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: Color(0xffc3cfd0),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              hasAnyEvents
+                  ? 'Select All or clear the session filter to view earlier events.'
+                  : 'Tool calls, approval requests, subagents, prompts, and live token stats appear here automatically while agents run.',
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 12, color: Color(0xff7f8b8d)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEventRow(AgentActivityEventVm event) {
+    final (badgeLabel, badgeColor) = switch (event.kind) {
+      'approval_requested' => ('Approval', const Color(0xffffc857)),
+      'approval_decided' => ('Decision', const Color(0xff5fd38d)),
+      'tool_use' => ('Tool', const Color(0xff7fd1c7)),
+      'tool_result' => ('Result', const Color(0xff67b7d1)),
+      'prompt_submitted' => ('Prompt', const Color(0xffb5a7ff)),
+      'subagent_started' => ('Subagent+', const Color(0xffffb86c)),
+      'subagent_stopped' => ('Subagent-', const Color(0xff9aa6a8)),
+      'turn_completed' => ('Done', const Color(0xff5fd38d)),
+      'agent_attached' => ('Attached', const Color(0xff7fd1c7)),
+      'agent_detached' => ('Detached', const Color(0xff7f8b8d)),
+      _ => ('Notice', const Color(0xff9aa6a8)),
+    };
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xff151a1d),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: event.kind == 'approval_requested'
+              ? const Color(0xff705725)
+              : const Color(0xff232d30),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                formatTimestampHms(event.timestampMs),
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontFamily: 'JetBrains Mono',
+                  color: Color(0xff6b7779),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: badgeColor.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  badgeLabel,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: badgeColor,
+                  ),
+                ),
+              ),
+              InkWell(
+                onTap: () => store.dispatch(
+                  AgentActivityJumpToSessionRequested(event.sessionId),
+                ),
+                child: Text(
+                  _labelForSession(event.sessionId),
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xff7fd1c7),
+                    decoration: TextDecoration.underline,
+                  ),
+                ),
+              ),
+              if (event.toolName != null && event.toolName!.isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xff1e272a),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    event.toolName!,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontFamily: 'JetBrains Mono',
+                      color: Color(0xffc9d5d6),
+                    ),
+                  ),
+                ),
+              if (event.decision != null && event.decision!.isNotEmpty)
+                Text(
+                  event.decision!,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xff9aa6a8),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          SelectableText(
+            event.summary,
+            style: const TextStyle(fontSize: 13, color: Color(0xffe6eded)),
+          ),
+          if (event.detail != null && event.detail!.isNotEmpty) ...[
+            const SizedBox(height: 3),
+            Text(
+              event.detail!,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11, color: Color(0xff7f8b8d)),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _SummaryMetric extends StatelessWidget {
+  const _SummaryMetric({
+    required this.label,
+    required this.value,
+    required this.color,
+  });
+
+  final String label;
+  final String value;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          '$label: ',
+          style: const TextStyle(fontSize: 12, color: Color(0xff7f8b8d)),
+        ),
+        Text(
+          value,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            color: color,
+          ),
+        ),
+      ],
     );
   }
 }

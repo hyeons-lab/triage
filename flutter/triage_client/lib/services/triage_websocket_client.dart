@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
+
 import 'package:archive/archive.dart';
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
@@ -717,7 +718,9 @@ class TriageWebSocketClient {
         _eventController.add(message);
       } else if (type == 'chat_message_posted' ||
           type == 'chat_message_updated' ||
-          type == 'chat_channel_updated') {
+          type == 'chat_channel_updated' ||
+          type == 'agent_activity_event' ||
+          type == 'agent_telemetry_updated') {
         _eventController.add(message);
       }
       // No branch for `update_available`: this client has never forwarded that
@@ -1829,6 +1832,29 @@ class TriageWebSocketClient {
     return list.whereType<Map<String, dynamic>>().toList();
   }
 
+  Future<List<Map<String, dynamic>>> listAgentActivity({
+    String? sessionId,
+    int limit = 200,
+    int? afterId,
+  }) async {
+    final res = await _send('list_agent_activity', {
+      'request': {
+        if (sessionId != null && sessionId.trim().isNotEmpty)
+          'session_id': sessionId,
+        'limit': limit,
+        if (afterId != null) 'after_id': afterId,
+      },
+    });
+    final list = res['events'] as List<dynamic>? ?? const [];
+    return list.whereType<Map<String, dynamic>>().toList();
+  }
+
+  Future<List<Map<String, dynamic>>> listAgentTelemetry() async {
+    final res = await _send('list_agent_telemetry');
+    final list = res['telemetry'] as List<dynamic>? ?? const [];
+    return list.whereType<Map<String, dynamic>>().toList();
+  }
+
   void _cleanupPendingRequests() {
     for (final timer in _requestTimers.values) {
       timer.cancel();
@@ -1996,6 +2022,20 @@ class TriageWebSocketClient {
       return {
         'type': 'chat_channel_updated',
         'channel': _parseChatChannel(updated.channel),
+      };
+    } else if (payloadType ==
+        fbs.ServerMessagePayloadTypeId.AgentActivityEventPayload) {
+      final evt = payload as fbs.AgentActivityEventPayload;
+      return {
+        'type': 'agent_activity_event',
+        'event': _parseAgentActivityEvent(evt.event),
+      };
+    } else if (payloadType ==
+        fbs.ServerMessagePayloadTypeId.AgentTelemetryUpdatedPayload) {
+      final tel = payload as fbs.AgentTelemetryUpdatedPayload;
+      return {
+        'type': 'agent_telemetry_updated',
+        'telemetry': _parseSessionAgentTelemetry(tel.telemetry),
       };
     }
     // Reached for `NONE`, or for a union member the bindings know but the
@@ -2330,6 +2370,20 @@ class TriageWebSocketClient {
         return {
           'result': 'chat_messages',
           'messages': (msgs.messages ?? []).map(_parseChatMessage).toList(),
+        };
+      case 32: // ListAgentActivityResult
+        final res = result as fbs.ListAgentActivityResult;
+        return {
+          'result': 'agent_activity',
+          'events': (res.events ?? []).map(_parseAgentActivityEvent).toList(),
+        };
+      case 33: // ListAgentTelemetryResult
+        final res = result as fbs.ListAgentTelemetryResult;
+        return {
+          'result': 'agent_telemetry',
+          'telemetry': (res.telemetry ?? [])
+              .map(_parseSessionAgentTelemetry)
+              .toList(),
         };
       default:
         return _unhandled('server result', type.value);
@@ -3121,6 +3175,28 @@ class TriageWebSocketClient {
         );
         break;
 
+      case 'list_agent_activity':
+        payloadType = fbs.ClientRequestPayloadTypeId.ListAgentActivityParams;
+        final req = extra?['request'] as Map<String, dynamic>?;
+        final limit = (req?['limit'] as num?)?.toInt();
+        if (limit != null) {
+          _requireUint32(limit, 'limit');
+        }
+        final afterId = (req?['after_id'] as num?)?.toInt();
+        payload = fbs.ListAgentActivityParamsObjectBuilder(
+          sessionId: req?['session_id'] as String?,
+          hasLimit: limit != null,
+          limit: limit ?? 0,
+          hasAfterId: afterId != null,
+          afterId: afterId ?? 0,
+        );
+        break;
+
+      case 'list_agent_telemetry':
+        payloadType = fbs.ClientRequestPayloadTypeId.ListAgentTelemetryParams;
+        payload = fbs.ListAgentTelemetryParamsObjectBuilder();
+        break;
+
       default:
         throw UnimplementedError(
           'FlatBuffers serialization not implemented for request type: $type',
@@ -3295,5 +3371,49 @@ class TriageWebSocketClient {
 
   String _decodeWireSignalKind(String raw) {
     return raw.toLowerCase();
+  }
+
+  Map<String, dynamic> _parseAgentActivityEvent(
+    fbs.AgentActivityEventTable? event,
+  ) {
+    if (event == null) return {};
+    return {
+      'id': event.id,
+      'timestamp_ms': event.timestampMs,
+      'session_id': event.sessionId ?? '',
+      if (event.hasAgentKind)
+        'agent_kind': _agentKindNameOrNull(true, () => event.agentKind),
+      'kind': event.kind ?? 'notification',
+      if (event.toolName != null) 'tool_name': event.toolName,
+      'summary': event.summary ?? '',
+      if (event.detail != null) 'detail': event.detail,
+      if (event.decision != null) 'decision': event.decision,
+      if (event.subagentName != null) 'subagent_name': event.subagentName,
+    };
+  }
+
+  Map<String, dynamic> _parseSessionAgentTelemetry(
+    fbs.SessionAgentTelemetryTable? telemetry,
+  ) {
+    if (telemetry == null) return {};
+    return {
+      'session_id': telemetry.sessionId ?? '',
+      if (telemetry.hasAgentKind)
+        'agent_kind': _agentKindNameOrNull(true, () => telemetry.agentKind),
+      if (telemetry.model != null) 'model': telemetry.model,
+      'work_state': telemetry.workState ?? 'idle',
+      if (telemetry.currentTool != null) 'current_tool': telemetry.currentTool,
+      'active_subagents': telemetry.activeSubagents ?? const <String>[],
+      'input_tokens': telemetry.inputTokens,
+      'output_tokens': telemetry.outputTokens,
+      'cache_read_tokens': telemetry.cacheReadTokens,
+      'cache_creation_tokens': telemetry.cacheCreationTokens,
+      'context_used_tokens': telemetry.contextUsedTokens,
+      'context_window_tokens': telemetry.contextWindowTokens,
+      'estimated_cost_usd_micros': telemetry.estimatedCostUsdMicros,
+      if (telemetry.pendingApprovalReason != null)
+        'pending_approval_reason': telemetry.pendingApprovalReason,
+      'last_event_ms': telemetry.lastEventMs,
+    };
   }
 }

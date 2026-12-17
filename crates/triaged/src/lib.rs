@@ -1,5 +1,6 @@
 #![cfg_attr(unix, allow(unsafe_code))]
 
+pub mod activity;
 pub mod agent_detect;
 pub mod chat;
 pub mod handover;

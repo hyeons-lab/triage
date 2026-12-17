@@ -150,4 +150,47 @@ void main() {
       expect(find.text('Yes (y)'), findsNothing);
     },
   );
+
+  testWidgets(
+    'sticky alt key modifies accessory keys, arrows, and next soft-keyboard char then disarms',
+    variant: androidVariant,
+    (WidgetTester tester) async {
+      final (_, _, sent) = await pumpNativeAndroidPane(tester);
+
+      // Alt + enter -> ESC + CR
+      await tester.tap(find.text('alt'));
+      await tester.pump();
+      await tester.tap(find.text('enter'));
+      await tester.pump();
+      expect(sent.last, '\x1b\r');
+
+      // Disarmed automatically: next enter is plain CR.
+      await tester.tap(find.text('enter'));
+      await tester.pump();
+      expect(sent.last, '\r');
+
+      // Alt + left arrow -> CSI 1;3 D
+      await tester.tap(find.text('alt'));
+      await tester.pump();
+      await tester.tap(find.text('◀'));
+      await tester.pump();
+      expect(sent.last, '\x1b[1;3D');
+
+      // Alt + 'b' via IME commits ESC + 'b' and disarms.
+      await tester.tap(find.text('alt'));
+      await tester.pump();
+      final state = tester.state(find.byType(TerminalPane)) as dynamic;
+      final currentVal = state.currentTextEditingValue as TextEditingValue;
+      state.updateEditingValue(
+        TextEditingValue(
+          text: '${currentVal.text}b',
+          selection: TextSelection.collapsed(
+            offset: currentVal.text.length + 1,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(sent.last, '\x1bb');
+    },
+  );
 }

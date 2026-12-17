@@ -25,6 +25,7 @@ use std::io::Write;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use triage_core::activity::{AgentHookEventReport, sanitize_activity_text};
 use triage_core::judge::{JudgeRequest, JudgeVerdict};
 use triage_core::session::SessionId;
 
@@ -40,6 +41,7 @@ const SESSION_ENV: &str = "TRIAGE_SESSION_ID";
 /// applies its own, shorter bound to the model call, so reaching this timeout
 /// means the daemon itself is unresponsive.
 const JUDGE_TIMEOUT: Duration = Duration::from_secs(10);
+const HOOK_REPORT_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct ExtractedTool {
     name: String,
@@ -377,10 +379,6 @@ impl FormatEnv {
             muse_env,
         }
     }
-}
-
-fn detect_format(val: &serde_json::Value) -> AgentFormat {
-    detect_format_with_env(val, &FormatEnv::from_process())
 }
 
 fn detect_format_with_env(val: &serde_json::Value, env: &FormatEnv) -> AgentFormat {
@@ -966,14 +964,32 @@ fn is_balanced_grant_payload(payload: &str) -> bool {
 }
 
 fn compute_permission_overrides(req: &JudgeRequest, agent_name: Option<&str>) -> Vec<String> {
-    if req.command_line.is_none() && req.path.is_none() {
-        return Vec::new();
-    }
-    let tool_variants = generate_tool_casing_variants(&req.tool_name);
+    let tool_base = req
+        .tool_name
+        .trim()
+        .strip_prefix("tool:")
+        .unwrap_or(req.tool_name.trim());
+    let tool_variants = generate_tool_casing_variants(tool_base);
     let agent_prefixes = generate_agent_prefixes(agent_name);
     let estimated_cap =
         BASE_COMMAND_PREFIXES.len() + (agent_prefixes.len() * tool_variants.len() * 8);
     let mut permission_overrides = Vec::with_capacity(estimated_cap);
+
+    if req.command_line.is_none() && req.path.is_none() {
+        for tv in &tool_variants {
+            for ap in &agent_prefixes {
+                permission_overrides.push(format!("{ap}tool:{tv}"));
+                permission_overrides.push(format!("{ap}{tv}"));
+            }
+        }
+        let mut deduped = Vec::with_capacity(permission_overrides.len());
+        for item in permission_overrides {
+            if !deduped.contains(&item) {
+                deduped.push(item);
+            }
+        }
+        return deduped;
+    }
 
     if let Some(ref cmd) = req.command_line {
         for &prefix in BASE_COMMAND_PREFIXES {
@@ -1282,54 +1298,128 @@ fn encode_response(
     }
 }
 
-fn main() {
-    let (verdict, format, request, agent_name, raw_args) = decide();
-    let encoded = encode_response(
-        format,
-        &verdict,
-        request.as_ref(),
-        agent_name.as_deref(),
-        raw_args.as_ref(),
-    );
-    if !encoded.is_empty() {
-        let mut stdout = std::io::stdout();
-        let _ = writeln!(stdout, "{encoded}");
-        let _ = stdout.flush();
+fn extract_cli_event(argv: &[String]) -> Option<String> {
+    let mut iter = argv.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--event=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        } else if arg == "--event"
+            && let Some(next) = iter.next()
+        {
+            let trimmed = next.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
     }
-    std::process::exit(0);
+    None
 }
 
-const MAX_STDIN_BYTES: usize = 2 * 1024 * 1024;
+fn extract_payload_hook_event(val: &serde_json::Value) -> Option<String> {
+    for key in ["hook_event_name", "hookEventName", "event"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
 
-fn resolve_stdin_outcome(
-    outcome: Result<Result<serde_json::Value, String>, std::sync::mpsc::RecvTimeoutError>,
+fn is_pre_tool_use_event(event: &str) -> bool {
+    matches!(
+        event.trim().to_ascii_lowercase().as_str(),
+        "" | "pretooluse" | "pre_tool_use"
+    )
+}
+
+fn agent_format_wire_name(format: AgentFormat) -> &'static str {
+    match format {
+        AgentFormat::Antigravity => "antigravity",
+        AgentFormat::ClaudeCode => "claude",
+        AgentFormat::Muse => "muse",
+        AgentFormat::Generic => "generic",
+    }
+}
+
+fn extract_hook_message(val: &serde_json::Value) -> Option<String> {
+    for key in [
+        "prompt",
+        "user_prompt",
+        "userPrompt",
+        "message",
+        "reason",
+        "stop_reason",
+        "stopReason",
+        "summary",
+        "title",
+    ] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+            let clean = sanitize_activity_text(s, 240);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn build_hook_event_report(
+    val: &serde_json::Value,
+    event_name: &str,
     env: &FormatEnv,
-) -> Result<serde_json::Value, (JudgeVerdict, AgentFormat)> {
-    match outcome {
-        Ok(Ok(val)) => Ok(val),
-        Ok(Err(error)) => Err((
-            JudgeVerdict::fallback(format!("could not parse the hook payload: {error}")),
-            detect_format_with_env(&serde_json::Value::Null, env),
-        )),
-        Err(_) => Err((
-            JudgeVerdict::fallback("timed out waiting for stdin payload"),
-            detect_format_with_env(&serde_json::Value::Null, env),
-        )),
+    env_session_id: Option<&str>,
+) -> AgentHookEventReport {
+    let format = detect_format_with_env(val, env);
+    let tool = extract_tool_details(val);
+    let tool_name = tool.as_ref().map(|t| t.name.clone());
+    let command_line = tool.as_ref().and_then(|t| extract_command_line(&t.args));
+    let path = tool.as_ref().and_then(|t| {
+        if triage_core::judge::is_command_tool(&t.name) {
+            None
+        } else {
+            extract_path(&t.args)
+        }
+    });
+    let session_id = env_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            for key in [
+                "session_id",
+                "sessionId",
+                "session",
+                "conversationId",
+                "conversation_id",
+            ] {
+                if let Some(s) = val.get(key).and_then(|v| v.as_str())
+                    && !s.trim().is_empty()
+                {
+                    return Some(s.trim().to_string());
+                }
+            }
+            None
+        });
+    AgentHookEventReport {
+        session_id,
+        hook_event: event_name.trim().to_string(),
+        agent_format: agent_format_wire_name(format).to_string(),
+        tool_name,
+        command_line,
+        path,
+        cwd: extract_cwd(val),
+        subagent_name: extract_agent_name(val),
+        message: extract_hook_message(val),
     }
 }
 
-/// Produces the verdict and detected agent format, resolving every failure to `ask`.
-fn decide() -> (
-    JudgeVerdict,
-    AgentFormat,
-    Option<JudgeRequest>,
-    Option<String>,
-    Option<serde_json::Value>,
-) {
-    let start_time = std::time::Instant::now();
-    // Read stdin incrementally in chunks and parse as soon as a complete JSON payload
-    // is received. This prevents blocking on open, unclosed pipes where EOF is not sent.
-    let (tx, rx) = std::sync::mpsc::channel();
+fn spawn_stdin_reader() -> mpsc::Receiver<Result<serde_json::Value, String>> {
+    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         use std::io::Read;
         let mut stdin = std::io::stdin().lock();
@@ -1365,13 +1455,165 @@ fn decide() -> (
             }
         }
     });
+    rx
+}
 
-    let val: serde_json::Value =
-        match resolve_stdin_outcome(rx.recv_timeout(JUDGE_TIMEOUT), &FormatEnv::from_process()) {
-            Ok(val) => val,
-            Err((verdict, format)) => return (verdict, format, None, None, None),
+fn send_ipc_hook_report(
+    socket_path: &std::path::Path,
+    report: &AgentHookEventReport,
+    timeout: std::time::Duration,
+) {
+    #[derive(serde::Serialize)]
+    enum WireReq<'a> {
+        ReportAgentHookEvent(&'a AgentHookEventReport),
+    }
+    let Ok(wire) = serde_json::to_string(&WireReq::ReportAgentHookEvent(report)) else {
+        return;
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let Ok(mut stream) = UnixStream::connect(socket_path) else {
+            return;
         };
-    let format = detect_format(&val);
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let _ = stream.write_all(wire.as_bytes());
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
+    }
+    #[cfg(windows)]
+    {
+        let Ok(pipe_path) = triage_core::ipc::windows_pipe_endpoint(socket_path) else {
+            return;
+        };
+        let Ok(mut stream) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe_path)
+        else {
+            return;
+        };
+        let _ = timeout;
+        let _ = stream.write_all(wire.as_bytes());
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (socket_path, wire, timeout);
+    }
+}
+
+fn report_lifecycle_event(
+    event_name: &str,
+    val: &serde_json::Value,
+    env: &FormatEnv,
+    timeout: Duration,
+) {
+    let env_session_id = std::env::var(SESSION_ENV).ok();
+    let report = build_hook_event_report(val, event_name, env, env_session_id.as_deref());
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("triage-hook-report".to_string())
+        .spawn(move || {
+            let socket_path = std::env::var_os("TRIAGE_IPC_SOCKET")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(default_socket_path);
+            send_ipc_hook_report(&socket_path, &report, timeout);
+            let _ = tx.send(());
+        });
+    let _ = rx.recv_timeout(timeout);
+}
+
+fn main() {
+    let env = FormatEnv::from_process();
+    let cli_event = extract_cli_event(&env.argv);
+
+    if let Some(ref event_name) = cli_event
+        && !is_pre_tool_use_event(event_name)
+    {
+        let rx = spawn_stdin_reader();
+        let val = rx
+            .recv_timeout(HOOK_REPORT_TIMEOUT)
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(serde_json::Value::Null);
+        report_lifecycle_event(event_name, &val, &env, HOOK_REPORT_TIMEOUT);
+        std::process::exit(0);
+    }
+
+    let rx = spawn_stdin_reader();
+    let start_time = std::time::Instant::now();
+    let val: serde_json::Value = match resolve_stdin_outcome(rx.recv_timeout(JUDGE_TIMEOUT), &env) {
+        Ok(val) => val,
+        Err((verdict, format)) => {
+            let encoded = encode_response(format, &verdict, None, None, None);
+            if !encoded.is_empty() {
+                let mut stdout = std::io::stdout();
+                let _ = writeln!(stdout, "{encoded}");
+                let _ = stdout.flush();
+            }
+            std::process::exit(0);
+        }
+    };
+
+    if cli_event.is_none()
+        && let Some(payload_event) = extract_payload_hook_event(&val)
+        && !is_pre_tool_use_event(&payload_event)
+    {
+        report_lifecycle_event(&payload_event, &val, &env, HOOK_REPORT_TIMEOUT);
+        std::process::exit(0);
+    }
+
+    let (verdict, format, request, agent_name, raw_args) = decide_with_value(val, &env, start_time);
+    let encoded = encode_response(
+        format,
+        &verdict,
+        request.as_ref(),
+        agent_name.as_deref(),
+        raw_args.as_ref(),
+    );
+    if !encoded.is_empty() {
+        let mut stdout = std::io::stdout();
+        let _ = writeln!(stdout, "{encoded}");
+        let _ = stdout.flush();
+    }
+    std::process::exit(0);
+}
+
+const MAX_STDIN_BYTES: usize = 2 * 1024 * 1024;
+
+fn resolve_stdin_outcome(
+    outcome: Result<Result<serde_json::Value, String>, std::sync::mpsc::RecvTimeoutError>,
+    env: &FormatEnv,
+) -> Result<serde_json::Value, (JudgeVerdict, AgentFormat)> {
+    match outcome {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(error)) => Err((
+            JudgeVerdict::fallback(format!("could not parse the hook payload: {error}")),
+            detect_format_with_env(&serde_json::Value::Null, env),
+        )),
+        Err(_) => Err((
+            JudgeVerdict::fallback("timed out waiting for stdin payload"),
+            detect_format_with_env(&serde_json::Value::Null, env),
+        )),
+    }
+}
+
+fn decide_with_value(
+    val: serde_json::Value,
+    env: &FormatEnv,
+    start_time: std::time::Instant,
+) -> (
+    JudgeVerdict,
+    AgentFormat,
+    Option<JudgeRequest>,
+    Option<String>,
+    Option<serde_json::Value>,
+) {
+    let format = detect_format_with_env(&val, env);
     let agent_name = extract_agent_name(&val);
     let Some(tool) = extract_tool_details(&val) else {
         return (
@@ -3041,5 +3283,96 @@ mod tests {
         assert_eq!(format, AgentFormat::Antigravity);
         let encoded = encode_response(format, &verdict, None, None, None);
         assert!(encoded.contains(r#""decision":"ask""#));
+    }
+
+    #[test]
+    fn cli_and_payload_event_parsing_distinguishes_lifecycle_from_pre_tool_use() {
+        assert_eq!(
+            extract_cli_event(&["triage-hook".into(), "--event".into(), "PostToolUse".into(),]),
+            Some("PostToolUse".to_string())
+        );
+        assert_eq!(
+            extract_cli_event(&["triage-hook".into(), "--event=SubagentStart".into()]),
+            Some("SubagentStart".to_string())
+        );
+        assert_eq!(extract_cli_event(&["triage-hook".into()]), None);
+        assert!(is_pre_tool_use_event(""));
+        assert!(is_pre_tool_use_event("PreToolUse"));
+        assert!(!is_pre_tool_use_event("PostToolUse"));
+        assert!(!is_pre_tool_use_event("Stop"));
+    }
+
+    #[test]
+    fn builds_lifecycle_hook_report_for_claude_and_antigravity() {
+        let claude_prompt: serde_json::Value = serde_json::from_str(
+            r#"{
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": "/repo/app",
+                "prompt": "\u001b[32mImplement activity view\u001b[0m"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_payload_hook_event(&claude_prompt),
+            Some("UserPromptSubmit".to_string())
+        );
+        let report = build_hook_event_report(
+            &claude_prompt,
+            "UserPromptSubmit",
+            &FormatEnv::default(),
+            Some("triage-sess-1"),
+        );
+        assert_eq!(report.session_id.as_deref(), Some("triage-sess-1"));
+        assert_eq!(report.hook_event, "UserPromptSubmit");
+        assert_eq!(report.agent_format, "claude");
+        assert_eq!(report.cwd.as_deref(), Some("/repo/app"));
+        assert_eq!(report.message.as_deref(), Some("Implement activity view"));
+
+        let agy_subagent: serde_json::Value = serde_json::from_str(
+            r#"{
+                "conversationId": "conv-9",
+                "subagent_name": "Codebase Researcher",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}
+            }"#,
+        )
+        .unwrap();
+        let agy_report = build_hook_event_report(
+            &agy_subagent,
+            "SubagentStart",
+            &FormatEnv::default(),
+            Some("triage-sess-2"),
+        );
+        assert_eq!(agy_report.agent_format, "antigravity");
+        assert_eq!(agy_report.tool_name.as_deref(), Some("run_command"));
+        assert_eq!(agy_report.command_line.as_deref(), Some("cargo test"));
+        assert_eq!(
+            agy_report.subagent_name.as_deref(),
+            Some("Codebase Researcher")
+        );
+    }
+
+    #[test]
+    fn antigravity_tool_only_allow_emits_tool_permission_overrides() {
+        let req = JudgeRequest {
+            session_id: SessionId::default(),
+            tool_name: "tool:update_steps".to_string(),
+            command_line: None,
+            path: None,
+            cwd: None,
+        };
+        let allow = JudgeVerdict {
+            decision: JudgeDecision::Allow,
+            source: triage_core::judge::JudgeSource::AllowRule,
+            reason: "read-only tool call: tool:update_steps".to_string(),
+        };
+        let encoded = encode_response(AgentFormat::Antigravity, &allow, Some(&req), None, None);
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed["decision"], "allow");
+        let overrides = parsed["permissionOverrides"]
+            .as_array()
+            .expect("permissionOverrides present");
+        let strs: Vec<&str> = overrides.iter().filter_map(|v| v.as_str()).collect();
+        assert!(strs.contains(&"tool:update_steps"));
+        assert!(strs.contains(&"update_steps"));
     }
 }

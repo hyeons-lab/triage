@@ -486,6 +486,7 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
     // same conversation. Always on, independent of the summarizer.
     manager.start_agent_persistence();
     manager.start_lifecycle_monitor();
+    manager.start_activity_transcript_poller();
 
     // Start periodically recording each live session's last-output time into the
     // manifest, so the client rail's activity ordering survives a daemon kill.

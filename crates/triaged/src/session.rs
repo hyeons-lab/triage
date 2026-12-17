@@ -609,6 +609,8 @@ pub struct SessionManager {
     lifecycle_monitor_started: AtomicBool,
     processed_exit_events: Mutex<HashSet<SessionId>>,
     shutdown_initiated_ids: Mutex<HashSet<SessionId>>,
+    activity_hub: Mutex<crate::activity::ActivityHub>,
+    activity_poller_started: AtomicBool,
     state_signal: Arc<SessionStateSignal>,
     _compression_worker: Arc<crate::storage::CompressionWorker>,
 }
@@ -1016,6 +1018,8 @@ impl SessionManager {
             lifecycle_monitor_started: AtomicBool::new(false),
             processed_exit_events: Mutex::new(HashSet::new()),
             shutdown_initiated_ids: Mutex::new(HashSet::new()),
+            activity_hub: Mutex::new(crate::activity::ActivityHub::default()),
+            activity_poller_started: AtomicBool::new(false),
             state_signal: Arc::new(SessionStateSignal::default()),
             _compression_worker: compression_worker,
         }
@@ -1311,6 +1315,7 @@ impl SessionManager {
             return;
         };
         let mut changed = false;
+        let mut activity_changes: Vec<(SessionId, Option<AgentAttachment>)> = Vec::new();
         for (session_id, (actor_token, agent)) in updates {
             if let Some(ManagedSession::Live {
                 actor,
@@ -1332,6 +1337,7 @@ impl SessionManager {
                 };
                 if !same {
                     *current = agent;
+                    activity_changes.push((session_id.clone(), current.clone()));
                     tracing::debug!(
                         session_id = %session_id,
                         agent = ?current,
@@ -1356,6 +1362,8 @@ impl SessionManager {
                 "failed to persist agent updates; live state kept, manifest heals on the next successful persist",
             );
         }
+        drop(sessions);
+        self.record_agent_attachment_activity(&activity_changes);
     }
 
     #[cfg(test)]
@@ -1575,6 +1583,13 @@ impl SessionManager {
         }
         if removed {
             self.state_signal.notify();
+            let cleared = {
+                let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
+                hub.record_approval_cleared(session_id, now_unix_millis())
+            };
+            if let Some((ev, tel)) = cleared {
+                self.broadcast_activity_and_telemetry(vec![ev], vec![tel]);
+            }
         }
     }
 
@@ -2244,7 +2259,194 @@ impl SessionManager {
             }
         }
 
+        let agent_kind = self.agent_kind_for_session(&request.session_id);
+        let (ev, tel) = {
+            let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
+            hub.record_judge_verdict(
+                request.session_id.clone(),
+                agent_kind,
+                &request,
+                &verdict,
+                now_unix_millis(),
+            )
+        };
+        self.broadcast_activity_and_telemetry(vec![ev], vec![tel]);
+
         verdict
+    }
+
+    fn broadcast_activity_and_telemetry(
+        &self,
+        events: Vec<triage_core::activity::AgentActivityEvent>,
+        telemetry: Vec<triage_core::activity::SessionAgentTelemetry>,
+    ) {
+        for event in events {
+            self.broadcast_global(ServerMessage::AgentActivityEvent { event });
+        }
+        for item in telemetry {
+            self.broadcast_global(ServerMessage::AgentTelemetryUpdated { telemetry: item });
+        }
+    }
+
+    fn agent_kind_for_session(&self, session_id: &SessionId) -> Option<AgentKind> {
+        let sessions = self.sessions().ok()?;
+        match sessions.get(session_id) {
+            Some(ManagedSession::Live { agent, .. }) => agent.as_ref().map(|a| a.kind),
+            Some(ManagedSession::Historical { session, .. })
+            | Some(ManagedSession::Restoring { session, .. }) => {
+                session.persisted.agent.as_ref().map(|a| a.kind)
+            }
+            None => None,
+        }
+    }
+
+    fn record_agent_attachment_activity(&self, changes: &[(SessionId, Option<AgentAttachment>)]) {
+        if changes.is_empty() {
+            return;
+        }
+        let now_ms = now_unix_millis();
+        let (events, telemetry) = {
+            let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
+            let mut evs = Vec::new();
+            let mut tels = Vec::new();
+            for (session_id, attachment) in changes {
+                if let Some((ev, tel)) =
+                    hub.on_agent_attachment_changed(session_id.clone(), attachment.as_ref(), now_ms)
+                {
+                    evs.push(ev);
+                    tels.push(tel);
+                }
+            }
+            (evs, tels)
+        };
+        self.broadcast_activity_and_telemetry(events, telemetry);
+    }
+
+    fn resolve_session_for_hook(
+        &self,
+        raw_session_id: Option<&str>,
+        raw_cwd: Option<&str>,
+    ) -> Option<(SessionId, Option<AgentKind>)> {
+        let sessions = self.sessions().ok()?;
+        if let Some(raw_sid) = raw_session_id
+            && let Ok(sid) = SessionId::new(raw_sid)
+            && let Some(managed) = sessions.get(&sid)
+        {
+            let kind = match managed {
+                ManagedSession::Live { agent, .. } => agent.as_ref().map(|a| a.kind),
+                ManagedSession::Historical { session, .. }
+                | ManagedSession::Restoring { session, .. } => {
+                    session.persisted.agent.as_ref().map(|a| a.kind)
+                }
+            };
+            return Some((sid, kind));
+        }
+        let raw_cwd = raw_cwd?;
+        let target_cwd = std::fs::canonicalize(raw_cwd).unwrap_or_else(|_| PathBuf::from(raw_cwd));
+        let mut agent_matches = Vec::new();
+        let mut any_matches = Vec::new();
+        for (sid, managed) in sessions.iter() {
+            let ManagedSession::Live {
+                agent,
+                last_known_cwd,
+                ..
+            } = managed
+            else {
+                continue;
+            };
+            let Some(cwd) = last_known_cwd else {
+                continue;
+            };
+            let live_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.clone());
+            if live_cwd == target_cwd {
+                let kind = agent.as_ref().map(|a| a.kind);
+                if kind.is_some() {
+                    agent_matches.push((sid.clone(), kind));
+                }
+                any_matches.push((sid.clone(), kind));
+            }
+        }
+        if agent_matches.len() == 1 {
+            return agent_matches.into_iter().next();
+        }
+        if any_matches.len() == 1 {
+            return any_matches.into_iter().next();
+        }
+        None
+    }
+
+    pub fn report_agent_hook_event(&self, report: triage_core::activity::AgentHookEventReport) {
+        let Some((session_id, agent_kind)) =
+            self.resolve_session_for_hook(report.session_id.as_deref(), report.cwd.as_deref())
+        else {
+            return;
+        };
+        let now_ms = now_unix_millis();
+        let recorded = {
+            let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
+            hub.record_hook_event(session_id, agent_kind, &report, now_ms)
+        };
+        if let Some((ev, tel)) = recorded {
+            self.broadcast_activity_and_telemetry(vec![ev], vec![tel]);
+        }
+    }
+
+    fn poll_activity_transcripts_once(&self) {
+        let targets: Vec<(SessionId, AgentKind, PathBuf)> = {
+            let Ok(sessions) = self.sessions() else {
+                return;
+            };
+            sessions
+                .iter()
+                .filter_map(|(sid, managed)| match managed {
+                    ManagedSession::Live {
+                        agent: Some(att), ..
+                    } => att
+                        .transcript_path
+                        .as_ref()
+                        .map(|path| (sid.clone(), att.kind, path.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let now_ms = now_unix_millis();
+        let (events, telemetry) = {
+            let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
+            hub.poll_transcripts(&targets, now_ms)
+        };
+        self.broadcast_activity_and_telemetry(events, telemetry);
+    }
+
+    pub fn start_activity_transcript_poller(self: &Arc<Self>) {
+        if self
+            .activity_poller_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let signal = Arc::clone(&self.state_signal);
+        if let Err(error) = thread::Builder::new()
+            .name("triage-activity-poller".into())
+            .spawn(move || {
+                let mut seen = signal.current();
+                loop {
+                    let Some(manager) = weak.upgrade() else {
+                        return;
+                    };
+                    manager.poll_activity_transcripts_once();
+                    drop(manager);
+                    seen = signal.wait_timeout(seen, Duration::from_millis(1500));
+                }
+            })
+        {
+            self.activity_poller_started.store(false, Ordering::Release);
+            tracing::error!(%error, "failed to spawn activity-poller thread");
+        }
     }
 
     /// Drops a session's judge override when the session goes away.
@@ -6694,6 +6896,19 @@ impl SessionApi for SessionManager {
         let _info = self.prepare_chat_actor(&request.viewer)?;
         self.chat.search(request)
     }
+
+    fn list_agent_activity(
+        &self,
+        request: triage_core::activity::ListAgentActivityRequest,
+    ) -> Result<Vec<triage_core::activity::AgentActivityEvent>> {
+        let hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(hub.list_events(&request))
+    }
+
+    fn list_agent_telemetry(&self) -> Result<Vec<triage_core::activity::SessionAgentTelemetry>> {
+        let hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(hub.list_telemetry())
+    }
 }
 
 fn first_active_repository_root(manager: &SessionManager) -> Option<String> {
@@ -7771,7 +7986,7 @@ fn detect_confirmation_prompt(rows: &[String]) -> Option<String> {
         .rev()
         .map(|row| row.trim())
         .filter(|row| !row.is_empty())
-        .take(6)
+        .take(18)
     {
         let lower = trimmed.to_ascii_lowercase();
         let is_yes_no = lower.contains("[y/n]")
@@ -7783,6 +7998,8 @@ fn detect_confirmation_prompt(rows: &[String]) -> Option<String> {
             || lower.contains("do you want to continue")
             || lower.contains("do you want to run")
             || lower.contains("do you want to allow")
+            || lower.contains("grant requested permission")
+            || lower.contains("yes, grant permission")
             || lower.contains("allow once")
             || lower.contains("yes, allow")
             || lower.contains("yes, and don't ask again")
@@ -14593,6 +14810,10 @@ impl SessionManager {
             .remove(&session_id);
         self.forget_inbox(&session_id);
         self.chat.on_session_removed(&session_id);
+        {
+            let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
+            hub.on_session_removed(&session_id);
+        }
         self.forget_parked_input(&session_id);
         self.forget_custom_label(&session_id);
         // Only after the actor has shut down, so nothing is still writing to it.

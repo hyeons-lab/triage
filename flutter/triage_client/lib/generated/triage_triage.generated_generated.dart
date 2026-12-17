@@ -354,7 +354,9 @@ enum ClientRequestPayloadTypeId {
   ChatReadMessagesRequestTable(44),
   ChatSignalRequestTable(45),
   ChatMarkReadRequestTable(46),
-  ChatSearchRequestTable(47);
+  ChatSearchRequestTable(47),
+  ListAgentActivityParams(48),
+  ListAgentTelemetryParams(49);
 
   final int value;
   const ClientRequestPayloadTypeId(this.value);
@@ -409,6 +411,8 @@ enum ClientRequestPayloadTypeId {
       case 45: return ClientRequestPayloadTypeId.ChatSignalRequestTable;
       case 46: return ClientRequestPayloadTypeId.ChatMarkReadRequestTable;
       case 47: return ClientRequestPayloadTypeId.ChatSearchRequestTable;
+      case 48: return ClientRequestPayloadTypeId.ListAgentActivityParams;
+      case 49: return ClientRequestPayloadTypeId.ListAgentTelemetryParams;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -417,7 +421,7 @@ enum ClientRequestPayloadTypeId {
       value == null ? null : ClientRequestPayloadTypeId.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 47;
+  static const int maxValue = 49;
   static const fb.Reader<ClientRequestPayloadTypeId> reader = _ClientRequestPayloadTypeIdReader();
 }
 
@@ -464,7 +468,9 @@ enum ServerResultPayloadTypeId {
   ChatSendMessageResult(28),
   ChatReadMessagesResult(29),
   ChatSignalResult(30),
-  ChatMessagesResult(31);
+  ChatMessagesResult(31),
+  ListAgentActivityResult(32),
+  ListAgentTelemetryResult(33);
 
   final int value;
   const ServerResultPayloadTypeId(this.value);
@@ -503,6 +509,8 @@ enum ServerResultPayloadTypeId {
       case 29: return ServerResultPayloadTypeId.ChatReadMessagesResult;
       case 30: return ServerResultPayloadTypeId.ChatSignalResult;
       case 31: return ServerResultPayloadTypeId.ChatMessagesResult;
+      case 32: return ServerResultPayloadTypeId.ListAgentActivityResult;
+      case 33: return ServerResultPayloadTypeId.ListAgentTelemetryResult;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -511,7 +519,7 @@ enum ServerResultPayloadTypeId {
       value == null ? null : ServerResultPayloadTypeId.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 31;
+  static const int maxValue = 33;
   static const fb.Reader<ServerResultPayloadTypeId> reader = _ServerResultPayloadTypeIdReader();
 }
 
@@ -586,7 +594,9 @@ enum ServerMessagePayloadTypeId {
   SessionTerminatedPayload(12),
   ChatMessagePostedPayload(13),
   ChatMessageUpdatedPayload(14),
-  ChatChannelUpdatedPayload(15);
+  ChatChannelUpdatedPayload(15),
+  AgentActivityEventPayload(16),
+  AgentTelemetryUpdatedPayload(17);
 
   final int value;
   const ServerMessagePayloadTypeId(this.value);
@@ -609,6 +619,8 @@ enum ServerMessagePayloadTypeId {
       case 13: return ServerMessagePayloadTypeId.ChatMessagePostedPayload;
       case 14: return ServerMessagePayloadTypeId.ChatMessageUpdatedPayload;
       case 15: return ServerMessagePayloadTypeId.ChatChannelUpdatedPayload;
+      case 16: return ServerMessagePayloadTypeId.AgentActivityEventPayload;
+      case 17: return ServerMessagePayloadTypeId.AgentTelemetryUpdatedPayload;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -617,7 +629,7 @@ enum ServerMessagePayloadTypeId {
       value == null ? null : ServerMessagePayloadTypeId.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 15;
+  static const int maxValue = 17;
   static const fb.Reader<ServerMessagePayloadTypeId> reader = _ServerMessagePayloadTypeIdReader();
 }
 
@@ -7007,6 +7019,554 @@ class ChatSearchRequestTableObjectBuilder extends fb.ObjectBuilder {
     return fbBuilder.buffer;
   }
 }
+class AgentActivityEventTable {
+  AgentActivityEventTable._(this._bc, this._bcOffset);
+  factory AgentActivityEventTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<AgentActivityEventTable> reader = _AgentActivityEventTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  int get id => fbjs.readUint64(_bc, _bcOffset, 4, 0);
+  int get timestampMs => fbjs.readUint64(_bc, _bcOffset, 6, 0);
+  String? get sessionId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 8);
+  bool get hasAgentKind => const fb.BoolReader().vTableGet(_bc, _bcOffset, 10, false);
+  AgentKind get agentKind => AgentKind.fromValue(const fb.Int8Reader().vTableGet(_bc, _bcOffset, 12, 0));
+  String? get kind => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 14);
+  String? get toolName => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 16);
+  String? get summary => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 18);
+  String? get detail => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 20);
+  String? get decision => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 22);
+  String? get subagentName => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 24);
+
+  @override
+  String toString() {
+    return 'AgentActivityEventTable{id: ${id}, timestampMs: ${timestampMs}, sessionId: ${sessionId}, hasAgentKind: ${hasAgentKind}, agentKind: ${agentKind}, kind: ${kind}, toolName: ${toolName}, summary: ${summary}, detail: ${detail}, decision: ${decision}, subagentName: ${subagentName}}';
+  }
+}
+
+class _AgentActivityEventTableReader extends fb.TableReader<AgentActivityEventTable> {
+  const _AgentActivityEventTableReader();
+
+  @override
+  AgentActivityEventTable createObject(fb.BufferContext bc, int offset) => 
+    AgentActivityEventTable._(bc, offset);
+}
+
+class AgentActivityEventTableBuilder {
+  AgentActivityEventTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(11);
+  }
+
+  int addId(int? id) {
+    fbjs.addUint64(fbBuilder, 0, id);
+    return fbBuilder.offset;
+  }
+  int addTimestampMs(int? timestampMs) {
+    fbjs.addUint64(fbBuilder, 1, timestampMs);
+    return fbBuilder.offset;
+  }
+  int addSessionIdOffset(int? offset) {
+    fbBuilder.addOffset(2, offset);
+    return fbBuilder.offset;
+  }
+  int addHasAgentKind(bool? hasAgentKind) {
+    fbBuilder.addBool(3, hasAgentKind);
+    return fbBuilder.offset;
+  }
+  int addAgentKind(AgentKind? agentKind) {
+    fbBuilder.addInt8(4, agentKind?.value);
+    return fbBuilder.offset;
+  }
+  int addKindOffset(int? offset) {
+    fbBuilder.addOffset(5, offset);
+    return fbBuilder.offset;
+  }
+  int addToolNameOffset(int? offset) {
+    fbBuilder.addOffset(6, offset);
+    return fbBuilder.offset;
+  }
+  int addSummaryOffset(int? offset) {
+    fbBuilder.addOffset(7, offset);
+    return fbBuilder.offset;
+  }
+  int addDetailOffset(int? offset) {
+    fbBuilder.addOffset(8, offset);
+    return fbBuilder.offset;
+  }
+  int addDecisionOffset(int? offset) {
+    fbBuilder.addOffset(9, offset);
+    return fbBuilder.offset;
+  }
+  int addSubagentNameOffset(int? offset) {
+    fbBuilder.addOffset(10, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class AgentActivityEventTableObjectBuilder extends fb.ObjectBuilder {
+  final int? _id;
+  final int? _timestampMs;
+  final String? _sessionId;
+  final bool? _hasAgentKind;
+  final AgentKind? _agentKind;
+  final String? _kind;
+  final String? _toolName;
+  final String? _summary;
+  final String? _detail;
+  final String? _decision;
+  final String? _subagentName;
+
+  AgentActivityEventTableObjectBuilder({
+    int? id,
+    int? timestampMs,
+    String? sessionId,
+    bool? hasAgentKind,
+    AgentKind? agentKind,
+    String? kind,
+    String? toolName,
+    String? summary,
+    String? detail,
+    String? decision,
+    String? subagentName,
+  })
+      : _id = id,
+        _timestampMs = timestampMs,
+        _sessionId = sessionId,
+        _hasAgentKind = hasAgentKind,
+        _agentKind = agentKind,
+        _kind = kind,
+        _toolName = toolName,
+        _summary = summary,
+        _detail = detail,
+        _decision = decision,
+        _subagentName = subagentName;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? sessionIdOffset = _sessionId == null ? null
+        : fbBuilder.writeString(_sessionId!);
+    final int? kindOffset = _kind == null ? null
+        : fbBuilder.writeString(_kind!);
+    final int? toolNameOffset = _toolName == null ? null
+        : fbBuilder.writeString(_toolName!);
+    final int? summaryOffset = _summary == null ? null
+        : fbBuilder.writeString(_summary!);
+    final int? detailOffset = _detail == null ? null
+        : fbBuilder.writeString(_detail!);
+    final int? decisionOffset = _decision == null ? null
+        : fbBuilder.writeString(_decision!);
+    final int? subagentNameOffset = _subagentName == null ? null
+        : fbBuilder.writeString(_subagentName!);
+    fbBuilder.startTable(11);
+    fbjs.addUint64(fbBuilder, 0, _id);
+    fbjs.addUint64(fbBuilder, 1, _timestampMs);
+    fbBuilder.addOffset(2, sessionIdOffset);
+    fbBuilder.addBool(3, _hasAgentKind);
+    fbBuilder.addInt8(4, _agentKind?.value);
+    fbBuilder.addOffset(5, kindOffset);
+    fbBuilder.addOffset(6, toolNameOffset);
+    fbBuilder.addOffset(7, summaryOffset);
+    fbBuilder.addOffset(8, detailOffset);
+    fbBuilder.addOffset(9, decisionOffset);
+    fbBuilder.addOffset(10, subagentNameOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class SessionAgentTelemetryTable {
+  SessionAgentTelemetryTable._(this._bc, this._bcOffset);
+  factory SessionAgentTelemetryTable(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<SessionAgentTelemetryTable> reader = _SessionAgentTelemetryTableReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get sessionId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  bool get hasAgentKind => const fb.BoolReader().vTableGet(_bc, _bcOffset, 6, false);
+  AgentKind get agentKind => AgentKind.fromValue(const fb.Int8Reader().vTableGet(_bc, _bcOffset, 8, 0));
+  String? get model => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 10);
+  String? get workState => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 12);
+  String? get currentTool => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 14);
+  List<String>? get activeSubagents => const fb.ListReader<String>(fb.StringReader()).vTableGetNullable(_bc, _bcOffset, 16);
+  int get inputTokens => fbjs.readUint64(_bc, _bcOffset, 18, 0);
+  int get outputTokens => fbjs.readUint64(_bc, _bcOffset, 20, 0);
+  int get cacheReadTokens => fbjs.readUint64(_bc, _bcOffset, 22, 0);
+  int get cacheCreationTokens => fbjs.readUint64(_bc, _bcOffset, 24, 0);
+  int get contextUsedTokens => fbjs.readUint64(_bc, _bcOffset, 26, 0);
+  int get contextWindowTokens => fbjs.readUint64(_bc, _bcOffset, 28, 0);
+  int get estimatedCostUsdMicros => fbjs.readUint64(_bc, _bcOffset, 30, 0);
+  String? get pendingApprovalReason => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 32);
+  int get lastEventMs => fbjs.readUint64(_bc, _bcOffset, 34, 0);
+
+  @override
+  String toString() {
+    return 'SessionAgentTelemetryTable{sessionId: ${sessionId}, hasAgentKind: ${hasAgentKind}, agentKind: ${agentKind}, model: ${model}, workState: ${workState}, currentTool: ${currentTool}, activeSubagents: ${activeSubagents}, inputTokens: ${inputTokens}, outputTokens: ${outputTokens}, cacheReadTokens: ${cacheReadTokens}, cacheCreationTokens: ${cacheCreationTokens}, contextUsedTokens: ${contextUsedTokens}, contextWindowTokens: ${contextWindowTokens}, estimatedCostUsdMicros: ${estimatedCostUsdMicros}, pendingApprovalReason: ${pendingApprovalReason}, lastEventMs: ${lastEventMs}}';
+  }
+}
+
+class _SessionAgentTelemetryTableReader extends fb.TableReader<SessionAgentTelemetryTable> {
+  const _SessionAgentTelemetryTableReader();
+
+  @override
+  SessionAgentTelemetryTable createObject(fb.BufferContext bc, int offset) => 
+    SessionAgentTelemetryTable._(bc, offset);
+}
+
+class SessionAgentTelemetryTableBuilder {
+  SessionAgentTelemetryTableBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(16);
+  }
+
+  int addSessionIdOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addHasAgentKind(bool? hasAgentKind) {
+    fbBuilder.addBool(1, hasAgentKind);
+    return fbBuilder.offset;
+  }
+  int addAgentKind(AgentKind? agentKind) {
+    fbBuilder.addInt8(2, agentKind?.value);
+    return fbBuilder.offset;
+  }
+  int addModelOffset(int? offset) {
+    fbBuilder.addOffset(3, offset);
+    return fbBuilder.offset;
+  }
+  int addWorkStateOffset(int? offset) {
+    fbBuilder.addOffset(4, offset);
+    return fbBuilder.offset;
+  }
+  int addCurrentToolOffset(int? offset) {
+    fbBuilder.addOffset(5, offset);
+    return fbBuilder.offset;
+  }
+  int addActiveSubagentsOffset(int? offset) {
+    fbBuilder.addOffset(6, offset);
+    return fbBuilder.offset;
+  }
+  int addInputTokens(int? inputTokens) {
+    fbjs.addUint64(fbBuilder, 7, inputTokens);
+    return fbBuilder.offset;
+  }
+  int addOutputTokens(int? outputTokens) {
+    fbjs.addUint64(fbBuilder, 8, outputTokens);
+    return fbBuilder.offset;
+  }
+  int addCacheReadTokens(int? cacheReadTokens) {
+    fbjs.addUint64(fbBuilder, 9, cacheReadTokens);
+    return fbBuilder.offset;
+  }
+  int addCacheCreationTokens(int? cacheCreationTokens) {
+    fbjs.addUint64(fbBuilder, 10, cacheCreationTokens);
+    return fbBuilder.offset;
+  }
+  int addContextUsedTokens(int? contextUsedTokens) {
+    fbjs.addUint64(fbBuilder, 11, contextUsedTokens);
+    return fbBuilder.offset;
+  }
+  int addContextWindowTokens(int? contextWindowTokens) {
+    fbjs.addUint64(fbBuilder, 12, contextWindowTokens);
+    return fbBuilder.offset;
+  }
+  int addEstimatedCostUsdMicros(int? estimatedCostUsdMicros) {
+    fbjs.addUint64(fbBuilder, 13, estimatedCostUsdMicros);
+    return fbBuilder.offset;
+  }
+  int addPendingApprovalReasonOffset(int? offset) {
+    fbBuilder.addOffset(14, offset);
+    return fbBuilder.offset;
+  }
+  int addLastEventMs(int? lastEventMs) {
+    fbjs.addUint64(fbBuilder, 15, lastEventMs);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class SessionAgentTelemetryTableObjectBuilder extends fb.ObjectBuilder {
+  final String? _sessionId;
+  final bool? _hasAgentKind;
+  final AgentKind? _agentKind;
+  final String? _model;
+  final String? _workState;
+  final String? _currentTool;
+  final List<String>? _activeSubagents;
+  final int? _inputTokens;
+  final int? _outputTokens;
+  final int? _cacheReadTokens;
+  final int? _cacheCreationTokens;
+  final int? _contextUsedTokens;
+  final int? _contextWindowTokens;
+  final int? _estimatedCostUsdMicros;
+  final String? _pendingApprovalReason;
+  final int? _lastEventMs;
+
+  SessionAgentTelemetryTableObjectBuilder({
+    String? sessionId,
+    bool? hasAgentKind,
+    AgentKind? agentKind,
+    String? model,
+    String? workState,
+    String? currentTool,
+    List<String>? activeSubagents,
+    int? inputTokens,
+    int? outputTokens,
+    int? cacheReadTokens,
+    int? cacheCreationTokens,
+    int? contextUsedTokens,
+    int? contextWindowTokens,
+    int? estimatedCostUsdMicros,
+    String? pendingApprovalReason,
+    int? lastEventMs,
+  })
+      : _sessionId = sessionId,
+        _hasAgentKind = hasAgentKind,
+        _agentKind = agentKind,
+        _model = model,
+        _workState = workState,
+        _currentTool = currentTool,
+        _activeSubagents = activeSubagents,
+        _inputTokens = inputTokens,
+        _outputTokens = outputTokens,
+        _cacheReadTokens = cacheReadTokens,
+        _cacheCreationTokens = cacheCreationTokens,
+        _contextUsedTokens = contextUsedTokens,
+        _contextWindowTokens = contextWindowTokens,
+        _estimatedCostUsdMicros = estimatedCostUsdMicros,
+        _pendingApprovalReason = pendingApprovalReason,
+        _lastEventMs = lastEventMs;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? sessionIdOffset = _sessionId == null ? null
+        : fbBuilder.writeString(_sessionId!);
+    final int? modelOffset = _model == null ? null
+        : fbBuilder.writeString(_model!);
+    final int? workStateOffset = _workState == null ? null
+        : fbBuilder.writeString(_workState!);
+    final int? currentToolOffset = _currentTool == null ? null
+        : fbBuilder.writeString(_currentTool!);
+    final int? activeSubagentsOffset = _activeSubagents == null ? null
+        : fbBuilder.writeList(_activeSubagents!.map(fbBuilder.writeString).toList());
+    final int? pendingApprovalReasonOffset = _pendingApprovalReason == null ? null
+        : fbBuilder.writeString(_pendingApprovalReason!);
+    fbBuilder.startTable(16);
+    fbBuilder.addOffset(0, sessionIdOffset);
+    fbBuilder.addBool(1, _hasAgentKind);
+    fbBuilder.addInt8(2, _agentKind?.value);
+    fbBuilder.addOffset(3, modelOffset);
+    fbBuilder.addOffset(4, workStateOffset);
+    fbBuilder.addOffset(5, currentToolOffset);
+    fbBuilder.addOffset(6, activeSubagentsOffset);
+    fbjs.addUint64(fbBuilder, 7, _inputTokens);
+    fbjs.addUint64(fbBuilder, 8, _outputTokens);
+    fbjs.addUint64(fbBuilder, 9, _cacheReadTokens);
+    fbjs.addUint64(fbBuilder, 10, _cacheCreationTokens);
+    fbjs.addUint64(fbBuilder, 11, _contextUsedTokens);
+    fbjs.addUint64(fbBuilder, 12, _contextWindowTokens);
+    fbjs.addUint64(fbBuilder, 13, _estimatedCostUsdMicros);
+    fbBuilder.addOffset(14, pendingApprovalReasonOffset);
+    fbjs.addUint64(fbBuilder, 15, _lastEventMs);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ListAgentActivityParams {
+  ListAgentActivityParams._(this._bc, this._bcOffset);
+  factory ListAgentActivityParams(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ListAgentActivityParams> reader = _ListAgentActivityParamsReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  String? get sessionId => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 4);
+  bool get hasLimit => const fb.BoolReader().vTableGet(_bc, _bcOffset, 6, false);
+  int get limit => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 8, 0);
+  bool get hasAfterId => const fb.BoolReader().vTableGet(_bc, _bcOffset, 10, false);
+  int get afterId => fbjs.readUint64(_bc, _bcOffset, 12, 0);
+
+  @override
+  String toString() {
+    return 'ListAgentActivityParams{sessionId: ${sessionId}, hasLimit: ${hasLimit}, limit: ${limit}, hasAfterId: ${hasAfterId}, afterId: ${afterId}}';
+  }
+}
+
+class _ListAgentActivityParamsReader extends fb.TableReader<ListAgentActivityParams> {
+  const _ListAgentActivityParamsReader();
+
+  @override
+  ListAgentActivityParams createObject(fb.BufferContext bc, int offset) => 
+    ListAgentActivityParams._(bc, offset);
+}
+
+class ListAgentActivityParamsBuilder {
+  ListAgentActivityParamsBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(5);
+  }
+
+  int addSessionIdOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+  int addHasLimit(bool? hasLimit) {
+    fbBuilder.addBool(1, hasLimit);
+    return fbBuilder.offset;
+  }
+  int addLimit(int? limit) {
+    fbBuilder.addUint32(2, limit);
+    return fbBuilder.offset;
+  }
+  int addHasAfterId(bool? hasAfterId) {
+    fbBuilder.addBool(3, hasAfterId);
+    return fbBuilder.offset;
+  }
+  int addAfterId(int? afterId) {
+    fbjs.addUint64(fbBuilder, 4, afterId);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ListAgentActivityParamsObjectBuilder extends fb.ObjectBuilder {
+  final String? _sessionId;
+  final bool? _hasLimit;
+  final int? _limit;
+  final bool? _hasAfterId;
+  final int? _afterId;
+
+  ListAgentActivityParamsObjectBuilder({
+    String? sessionId,
+    bool? hasLimit,
+    int? limit,
+    bool? hasAfterId,
+    int? afterId,
+  })
+      : _sessionId = sessionId,
+        _hasLimit = hasLimit,
+        _limit = limit,
+        _hasAfterId = hasAfterId,
+        _afterId = afterId;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? sessionIdOffset = _sessionId == null ? null
+        : fbBuilder.writeString(_sessionId!);
+    fbBuilder.startTable(5);
+    fbBuilder.addOffset(0, sessionIdOffset);
+    fbBuilder.addBool(1, _hasLimit);
+    fbBuilder.addUint32(2, _limit);
+    fbBuilder.addBool(3, _hasAfterId);
+    fbjs.addUint64(fbBuilder, 4, _afterId);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ListAgentTelemetryParams {
+  ListAgentTelemetryParams._(this._bc, this._bcOffset);
+  factory ListAgentTelemetryParams(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ListAgentTelemetryParams> reader = _ListAgentTelemetryParamsReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+
+  @override
+  String toString() {
+    return 'ListAgentTelemetryParams{}';
+  }
+}
+
+class _ListAgentTelemetryParamsReader extends fb.TableReader<ListAgentTelemetryParams> {
+  const _ListAgentTelemetryParamsReader();
+
+  @override
+  ListAgentTelemetryParams createObject(fb.BufferContext bc, int offset) => 
+    ListAgentTelemetryParams._(bc, offset);
+}
+
+class ListAgentTelemetryParamsObjectBuilder extends fb.ObjectBuilder {
+
+  ListAgentTelemetryParamsObjectBuilder();
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    fbBuilder.startTable(0);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
 class ClientMessage {
   ClientMessage._(this._bc, this._bcOffset);
   factory ClientMessage(List<int> bytes) {
@@ -7070,6 +7630,8 @@ class ClientMessage {
       case 45: return ChatSignalRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
       case 46: return ChatMarkReadRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
       case 47: return ChatSearchRequestTable.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 48: return ListAgentActivityParams.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 49: return ListAgentTelemetryParams.reader.vTableGetNullable(_bc, _bcOffset, 8);
       default: return null;
     }
   }
@@ -10478,6 +11040,152 @@ class ChatMessagesResultObjectBuilder extends fb.ObjectBuilder {
     return fbBuilder.buffer;
   }
 }
+class ListAgentActivityResult {
+  ListAgentActivityResult._(this._bc, this._bcOffset);
+  factory ListAgentActivityResult(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ListAgentActivityResult> reader = _ListAgentActivityResultReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  List<AgentActivityEventTable>? get events => const fb.ListReader<AgentActivityEventTable>(AgentActivityEventTable.reader).vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'ListAgentActivityResult{events: ${events}}';
+  }
+}
+
+class _ListAgentActivityResultReader extends fb.TableReader<ListAgentActivityResult> {
+  const _ListAgentActivityResultReader();
+
+  @override
+  ListAgentActivityResult createObject(fb.BufferContext bc, int offset) => 
+    ListAgentActivityResult._(bc, offset);
+}
+
+class ListAgentActivityResultBuilder {
+  ListAgentActivityResultBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addEventsOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ListAgentActivityResultObjectBuilder extends fb.ObjectBuilder {
+  final List<AgentActivityEventTableObjectBuilder>? _events;
+
+  ListAgentActivityResultObjectBuilder({
+    List<AgentActivityEventTableObjectBuilder>? events,
+  })
+      : _events = events;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? eventsOffset = _events == null ? null
+        : fbBuilder.writeList(_events!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, eventsOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class ListAgentTelemetryResult {
+  ListAgentTelemetryResult._(this._bc, this._bcOffset);
+  factory ListAgentTelemetryResult(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<ListAgentTelemetryResult> reader = _ListAgentTelemetryResultReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  List<SessionAgentTelemetryTable>? get telemetry => const fb.ListReader<SessionAgentTelemetryTable>(SessionAgentTelemetryTable.reader).vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'ListAgentTelemetryResult{telemetry: ${telemetry}}';
+  }
+}
+
+class _ListAgentTelemetryResultReader extends fb.TableReader<ListAgentTelemetryResult> {
+  const _ListAgentTelemetryResultReader();
+
+  @override
+  ListAgentTelemetryResult createObject(fb.BufferContext bc, int offset) => 
+    ListAgentTelemetryResult._(bc, offset);
+}
+
+class ListAgentTelemetryResultBuilder {
+  ListAgentTelemetryResultBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addTelemetryOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class ListAgentTelemetryResultObjectBuilder extends fb.ObjectBuilder {
+  final List<SessionAgentTelemetryTableObjectBuilder>? _telemetry;
+
+  ListAgentTelemetryResultObjectBuilder({
+    List<SessionAgentTelemetryTableObjectBuilder>? telemetry,
+  })
+      : _telemetry = telemetry;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? telemetryOffset = _telemetry == null ? null
+        : fbBuilder.writeList(_telemetry!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, telemetryOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
 class ResponsePayload {
   ResponsePayload._(this._bc, this._bcOffset);
   factory ResponsePayload(List<int> bytes) {
@@ -10525,6 +11233,8 @@ class ResponsePayload {
       case 29: return ChatReadMessagesResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
       case 30: return ChatSignalResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
       case 31: return ChatMessagesResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 32: return ListAgentActivityResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
+      case 33: return ListAgentTelemetryResult.reader.vTableGetNullable(_bc, _bcOffset, 8);
       default: return null;
     }
   }
@@ -12407,6 +13117,150 @@ class ChatChannelUpdatedPayloadObjectBuilder extends fb.ObjectBuilder {
     return fbBuilder.buffer;
   }
 }
+class AgentActivityEventPayload {
+  AgentActivityEventPayload._(this._bc, this._bcOffset);
+  factory AgentActivityEventPayload(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<AgentActivityEventPayload> reader = _AgentActivityEventPayloadReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  AgentActivityEventTable? get event => AgentActivityEventTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'AgentActivityEventPayload{event: ${event}}';
+  }
+}
+
+class _AgentActivityEventPayloadReader extends fb.TableReader<AgentActivityEventPayload> {
+  const _AgentActivityEventPayloadReader();
+
+  @override
+  AgentActivityEventPayload createObject(fb.BufferContext bc, int offset) => 
+    AgentActivityEventPayload._(bc, offset);
+}
+
+class AgentActivityEventPayloadBuilder {
+  AgentActivityEventPayloadBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addEventOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class AgentActivityEventPayloadObjectBuilder extends fb.ObjectBuilder {
+  final AgentActivityEventTableObjectBuilder? _event;
+
+  AgentActivityEventPayloadObjectBuilder({
+    AgentActivityEventTableObjectBuilder? event,
+  })
+      : _event = event;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? eventOffset = _event?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, eventOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class AgentTelemetryUpdatedPayload {
+  AgentTelemetryUpdatedPayload._(this._bc, this._bcOffset);
+  factory AgentTelemetryUpdatedPayload(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<AgentTelemetryUpdatedPayload> reader = _AgentTelemetryUpdatedPayloadReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  SessionAgentTelemetryTable? get telemetry => SessionAgentTelemetryTable.reader.vTableGetNullable(_bc, _bcOffset, 4);
+
+  @override
+  String toString() {
+    return 'AgentTelemetryUpdatedPayload{telemetry: ${telemetry}}';
+  }
+}
+
+class _AgentTelemetryUpdatedPayloadReader extends fb.TableReader<AgentTelemetryUpdatedPayload> {
+  const _AgentTelemetryUpdatedPayloadReader();
+
+  @override
+  AgentTelemetryUpdatedPayload createObject(fb.BufferContext bc, int offset) => 
+    AgentTelemetryUpdatedPayload._(bc, offset);
+}
+
+class AgentTelemetryUpdatedPayloadBuilder {
+  AgentTelemetryUpdatedPayloadBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(1);
+  }
+
+  int addTelemetryOffset(int? offset) {
+    fbBuilder.addOffset(0, offset);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class AgentTelemetryUpdatedPayloadObjectBuilder extends fb.ObjectBuilder {
+  final SessionAgentTelemetryTableObjectBuilder? _telemetry;
+
+  AgentTelemetryUpdatedPayloadObjectBuilder({
+    SessionAgentTelemetryTableObjectBuilder? telemetry,
+  })
+      : _telemetry = telemetry;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    final int? telemetryOffset = _telemetry?.getOrCreateOffset(fbBuilder);
+    fbBuilder.startTable(1);
+    fbBuilder.addOffset(0, telemetryOffset);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
 class ServerMessage {
   ServerMessage._(this._bc, this._bcOffset);
   factory ServerMessage(List<int> bytes) {
@@ -12437,6 +13291,8 @@ class ServerMessage {
       case 13: return ChatMessagePostedPayload.reader.vTableGetNullable(_bc, _bcOffset, 6);
       case 14: return ChatMessageUpdatedPayload.reader.vTableGetNullable(_bc, _bcOffset, 6);
       case 15: return ChatChannelUpdatedPayload.reader.vTableGetNullable(_bc, _bcOffset, 6);
+      case 16: return AgentActivityEventPayload.reader.vTableGetNullable(_bc, _bcOffset, 6);
+      case 17: return AgentTelemetryUpdatedPayload.reader.vTableGetNullable(_bc, _bcOffset, 6);
       default: return null;
     }
   }

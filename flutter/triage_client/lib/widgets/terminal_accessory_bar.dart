@@ -6,10 +6,11 @@ import 'package:flutter/material.dart';
 /// horizontally so it fits narrow phones.
 ///
 /// Purely presentational: each key reports its byte sequence through [onSend],
-/// except the sticky Ctrl toggle, which reports through [onToggleCtrl], and
-/// the paste key, which reports through [onPaste]. The caller owns the armed
-/// state and passes it back as [ctrlArmed] to light the key. Keeping the two
-/// panes' bars as one widget means they can never drift.
+/// except the sticky Ctrl and Alt toggles, which report through [onToggleCtrl]
+/// and [onToggleAlt], and the paste key, which reports through [onPaste]. The
+/// caller owns the armed states and passes them back as [ctrlArmed] and
+/// [altArmed] to light the keys. Keeping the two panes' bars as one widget
+/// means they can never drift.
 class TerminalAccessoryBar extends StatelessWidget {
   const TerminalAccessoryBar({
     super.key,
@@ -17,6 +18,8 @@ class TerminalAccessoryBar extends StatelessWidget {
     required this.onToggleCtrl,
     required this.onPaste,
     required this.ctrlArmed,
+    this.onToggleAlt,
+    this.altArmed = false,
     this.onToggleComposer,
     this.composeOpen = false,
   });
@@ -27,6 +30,9 @@ class TerminalAccessoryBar extends StatelessWidget {
   /// Called when the sticky Ctrl key is tapped; the caller flips [ctrlArmed].
   final VoidCallback onToggleCtrl;
 
+  /// Called when the sticky Alt key is tapped; the caller flips [altArmed].
+  final VoidCallback? onToggleAlt;
+
   /// Called when the paste key is tapped; the caller reads the clipboard
   /// and routes the text through its paste path. The soft keyboard offers
   /// no other paste affordance: the system edit menu never appears over
@@ -35,6 +41,9 @@ class TerminalAccessoryBar extends StatelessWidget {
 
   /// Whether sticky Ctrl is currently armed, to highlight the key.
   final bool ctrlArmed;
+
+  /// Whether sticky Alt is currently armed, to highlight the key.
+  final bool altArmed;
 
   /// Optional toggle for the multiline bottom composer bar.
   final VoidCallback? onToggleComposer;
@@ -53,6 +62,8 @@ class TerminalAccessoryBar extends StatelessWidget {
           children: [
             _key('esc', () => onSend('\x1b')),
             _key('ctrl', onToggleCtrl, active: ctrlArmed),
+            if (onToggleAlt != null)
+              _key('alt', onToggleAlt!, active: altArmed),
             if (onToggleComposer != null)
               _key('compose', onToggleComposer!, active: composeOpen),
             _key('tab', () => onSend('\t')),

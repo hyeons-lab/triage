@@ -602,6 +602,7 @@ class _TerminalPaneState extends State<TerminalPane>
   int? _pendingResizeOutRows;
 
   bool _ctrlArmed = false;
+  bool _altArmed = false;
   bool _composerOpen = false;
   double _observedViewInsetsBottom = 0.0;
   final TextEditingController _composerController = TextEditingController();
@@ -892,6 +893,7 @@ class _TerminalPaneState extends State<TerminalPane>
       _mouseHoverLastCell = null;
       _lastScrollPixels = null;
       _ctrlArmed = false;
+      _altArmed = false;
       _mobileAutoSpace.reset();
       _endDrag();
       final hasSavedScroll = _hasValidSavedScroll();
@@ -1189,9 +1191,12 @@ class _TerminalPaneState extends State<TerminalPane>
   void updateEditingValue(TextEditingValue value) {
     _currentImeValue = value;
     final expected = '$_kImeSentinel$_imeLineBuffer';
-    if (_ctrlArmed && value.text.startsWith(expected)) {
+    if ((_ctrlArmed || _altArmed) && value.text.startsWith(expected)) {
       final pending = value.text.substring(expected.length);
-      if (pending.length == 1 && controlByteForChar(pending) != null) {
+      final allowChord =
+          pending.length == 1 &&
+          (!_ctrlArmed || controlByteForChar(pending) != null);
+      if (allowChord) {
         _resetImeSentinel();
         _onTerminalOutput(pending);
         return;
@@ -2447,12 +2452,26 @@ class _TerminalPaneState extends State<TerminalPane>
     if (_scrollController.hasClients) {
       _snapToBottom(_scrollController.position);
     }
-    if (_ctrlArmed) {
+    if (_ctrlArmed || _altArmed) {
       _mobileAutoSpace.reset();
-      final ctrl = data.length == 1 ? controlByteForChar(data) : null;
-      _disarmCtrl();
-      if (ctrl != null) {
-        widget.controller.sendInput(ctrl, fromHardwareKey: fromHardwareKey);
+      final useCtrl = _ctrlArmed;
+      final useAlt = _altArmed;
+      _disarmModifiers();
+      var effective = data;
+      if (useCtrl) {
+        final ctrl = data.length == 1 ? controlByteForChar(data) : null;
+        if (ctrl != null) {
+          effective = ctrl;
+        }
+      }
+      if (useAlt && !effective.startsWith('\x1b')) {
+        effective = '\x1b$effective';
+      }
+      if (effective != data || useAlt) {
+        widget.controller.sendInput(
+          effective,
+          fromHardwareKey: fromHardwareKey,
+        );
         return;
       }
     }
@@ -2495,6 +2514,25 @@ class _TerminalPaneState extends State<TerminalPane>
     }
   }
 
+  void _armAlt() {
+    if (_altArmed) return;
+    setState(() => _altArmed = true);
+  }
+
+  void _disarmAlt() {
+    if (!_altArmed) return;
+    if (mounted) {
+      setState(() => _altArmed = false);
+    } else {
+      _altArmed = false;
+    }
+  }
+
+  void _disarmModifiers() {
+    _disarmCtrl();
+    _disarmAlt();
+  }
+
   void _sendAccessory(String bytes) {
     if (!mounted || widget.isExited || !_isRouteCurrentAndUnobscured) return;
     _flushImeComposing();
@@ -2503,8 +2541,22 @@ class _TerminalPaneState extends State<TerminalPane>
     if (_scrollController.hasClients) {
       _snapToBottom(_scrollController.position);
     }
-    widget.controller.sendInput(bytes);
-    _disarmCtrl();
+    var effective = bytes;
+    if (_ctrlArmed && effective.length == 1) {
+      effective = controlByteForChar(effective) ?? effective;
+    }
+    if (_altArmed) {
+      effective = switch (effective) {
+        '\x1b[A' => '\x1b[1;3A',
+        '\x1b[B' => '\x1b[1;3B',
+        '\x1b[C' => '\x1b[1;3C',
+        '\x1b[D' => '\x1b[1;3D',
+        '\x1b' => '\x1b',
+        _ => effective.startsWith('\x1b') ? effective : '\x1b$effective',
+      };
+    }
+    widget.controller.sendInput(effective);
+    _disarmModifiers();
     _mobileAutoSpace.reset();
   }
 
@@ -2515,6 +2567,16 @@ class _TerminalPaneState extends State<TerminalPane>
       _disarmCtrl();
     } else {
       _armCtrl();
+    }
+  }
+
+  void _toggleAlt() {
+    if (!mounted || widget.isExited || !_isRouteCurrentAndUnobscured) return;
+    _flushImeComposing();
+    if (_altArmed) {
+      _disarmAlt();
+    } else {
+      _armAlt();
     }
   }
 
@@ -3302,7 +3364,9 @@ class _TerminalPaneState extends State<TerminalPane>
       final keyboard = HardwareKeyboard.instance;
       if (keyboard.isControlPressed ||
           keyboard.isAltPressed ||
-          keyboard.isMetaPressed) {
+          keyboard.isMetaPressed ||
+          _ctrlArmed ||
+          _altArmed) {
         return KeyEventResult.ignored;
       }
       if (event is KeyDownEvent || event is KeyRepeatEvent) {
@@ -3324,7 +3388,7 @@ class _TerminalPaneState extends State<TerminalPane>
         }
         _flushImeComposing();
         widget.controller.notifyInteraction();
-        _disarmCtrl();
+        _disarmModifiers();
         _mobileAutoSpace.reset();
         _clearSavedSessionScroll(widget.terminalId);
         _scrollAnchor.clear();
@@ -3345,10 +3409,12 @@ class _TerminalPaneState extends State<TerminalPane>
             event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
         !widget.isExited) {
       final keys = HardwareKeyboard.instance;
+      final effectiveCtrl = keys.isControlPressed || _ctrlArmed;
+      final effectiveAlt = keys.isAltPressed || _altArmed;
       final bytes = bytesForEnterKey(
         shift: keys.isShiftPressed,
-        ctrl: keys.isControlPressed,
-        alt: keys.isAltPressed,
+        ctrl: effectiveCtrl,
+        alt: effectiveAlt,
         meta: keys.isMetaPressed,
       );
       if (bytes != null) {
@@ -3356,8 +3422,8 @@ class _TerminalPaneState extends State<TerminalPane>
             encodeTerminalKeyEvent(
               event,
               shift: keys.isShiftPressed,
-              ctrl: keys.isControlPressed,
-              alt: keys.isAltPressed,
+              ctrl: effectiveCtrl,
+              alt: effectiveAlt,
               meta: keys.isMetaPressed,
               capsLock: keys.lockModesEnabled.contains(
                 KeyboardLockMode.capsLock,
@@ -3369,7 +3435,7 @@ class _TerminalPaneState extends State<TerminalPane>
             bytes;
         _flushImeComposing();
         widget.controller.notifyInteraction();
-        _disarmCtrl();
+        _disarmModifiers();
         _mobileAutoSpace.reset();
         _clearSavedSessionScroll(widget.terminalId);
         _scrollAnchor.clear();
@@ -3457,11 +3523,12 @@ class _TerminalPaneState extends State<TerminalPane>
     }
     final keys = HardwareKeyboard.instance;
     final effectiveCtrl = keys.isControlPressed || _ctrlArmed;
+    final effectiveAlt = keys.isAltPressed || _altArmed;
     final encoded = encodeTerminalKeyEvent(
       event,
       shift: keys.isShiftPressed,
       ctrl: effectiveCtrl,
-      alt: keys.isAltPressed,
+      alt: effectiveAlt,
       meta: keys.isMetaPressed,
       capsLock: keys.lockModesEnabled.contains(KeyboardLockMode.capsLock),
       platform: defaultTargetPlatform,
@@ -3470,9 +3537,7 @@ class _TerminalPaneState extends State<TerminalPane>
     );
     if (encoded != null) {
       _flushImeComposing();
-      if (_ctrlArmed) {
-        _disarmCtrl();
-      }
+      _disarmModifiers();
       widget.controller.notifyInteraction();
       _onTerminalOutput(encoded, fromHardwareKey: true);
       return KeyEventResult.handled;
@@ -3733,7 +3798,7 @@ class _TerminalPaneState extends State<TerminalPane>
       return;
     }
     _flushImeComposing();
-    _disarmCtrl();
+    _disarmModifiers();
     _mobileAutoSpace.reset();
     void snapOnSend() {
       _clearSavedSessionScroll(widget.terminalId);
@@ -3762,7 +3827,7 @@ class _TerminalPaneState extends State<TerminalPane>
           mounted &&
           !widget.isExited &&
           _isRouteCurrentAndUnobscured) {
-        _disarmCtrl();
+        _disarmModifiers();
         _mobileAutoSpace.reset();
         snapOnSend();
         final formatted = formatPasteInput(
@@ -3875,7 +3940,7 @@ class _TerminalPaneState extends State<TerminalPane>
     final raw = _composerController.text;
     if (!mounted || widget.isExited || !_isRouteCurrentAndUnobscured) return;
     if (raw.trim().isEmpty) return;
-    _disarmCtrl();
+    _disarmModifiers();
     _mobileAutoSpace.reset();
     _clearSavedSessionScroll(widget.terminalId);
     _scrollAnchor.clear();
@@ -3925,8 +3990,10 @@ class _TerminalPaneState extends State<TerminalPane>
         TerminalAccessoryBar(
           onSend: _sendAccessory,
           onToggleCtrl: _toggleCtrl,
+          onToggleAlt: _toggleAlt,
           onPaste: () => unawaited(_pasteFromClipboard()),
           ctrlArmed: _ctrlArmed,
+          altArmed: _altArmed,
           onToggleComposer: _toggleComposer,
           composeOpen: _composerOpen,
         ),
