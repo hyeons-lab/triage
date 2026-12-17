@@ -24,6 +24,8 @@ Extend the direct `wgpu` 3D Virtual Office renderer to Android using zero-copy `
 - 2026-12-16T22:46-0800 `office-wgpu/{Cargo.toml,Cargo.lock,src/lib.rs,src/renderer.rs,src/android_surface.rs,src/android_jni.rs}`: Extracted shared `SceneDrawResources` + `PassTargets`, added `select_surface_format` / `clamp_dimensions` tests, and implemented `#[cfg(target_os = "android")]` `AndroidSurfaceRenderer` (`wgpu::Surface<'static>` over `ANativeWindow`) and `AndroidOfficeRuntime` JNI entrypoints with synchronous `detach_surface()` barrier (`cargo test` 7/7 passed, Android `cargo ndk -t arm64-v8a clippy -- -D warnings` 0 warnings).
 - 2026-12-16T22:46-0800 `scripts/build-office-wgpu.sh`: Added `--android` / `--bundle-android` using `cargo-ndk` (`arm64-v8a`, `armeabi-v7a`, `x86_64`, API 24, 16KB ELF page alignment) into gitignored `jniLibs/`.
 - 2026-12-16T22:46-0800 `flutter/triage_client/{android/.../Office3DTexturePlugin.kt,android/.../MainActivity.kt,lib/widgets/office_3d_texture_view.dart,test/office_3d_texture_view_test.dart}`: Implemented Android `SurfaceProducer` bridge, registered lifecycle hooks in `MainActivity`, enabled Android in `isPlatformOffice3dSupported()`, added platform-support unit test (`flutter analyze` 0 issues, `flutter test --no-pub` 821 passed / 2 skipped, `flutter build apk --release` verified all 3 `.so` ABIs inside `app-release.apk`).
+- 2026-12-17T06:43-0800 `office-wgpu/src/camera.rs`: Fixed horizontal orbit yaw direction (`yaw + dx * 0.0075` so dragging right rotates foreground right and dragging left rotates left) and added `orbit_drag_right_moves_foreground_point_right_on_screen` (`cargo test` 8/8 passed).
 
 ## Commits
-- HEAD: feat: add Android SurfaceProducer and JNI bridge for wgpu 3D virtual office
+- c7a42d8: feat: add Android SurfaceProducer and JNI bridge for wgpu 3D virtual office
+- HEAD: fix(office-wgpu): invert horizontal orbit yaw direction

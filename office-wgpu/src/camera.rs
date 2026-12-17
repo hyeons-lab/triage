@@ -25,7 +25,7 @@ impl Default for OrbitCamera {
 
 impl OrbitCamera {
     pub fn orbit(&mut self, dx: f32, dy: f32) {
-        self.yaw = (self.yaw - dx * 0.0075).rem_euclid(std::f32::consts::TAU);
+        self.yaw = (self.yaw + dx * 0.0075).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch + dy * 0.0065).clamp(0.24, 1.18);
     }
 
@@ -258,5 +258,24 @@ mod tests {
         let hit = cam.hit_test(pt.0, pt.1, 800.0, 600.0, &world);
         assert_eq!(hit.as_deref(), Some("s-pick"));
         assert_eq!(cam.hit_test(5.0, 5.0, 800.0, 600.0, &world), None);
+    }
+
+    #[test]
+    fn orbit_drag_right_moves_foreground_point_right_on_screen() {
+        let mut cam = OrbitCamera::default();
+        let foreground = cam.target.lerp(cam.eye_position(), 0.35);
+        let before = cam
+            .project_point(foreground, 800.0, 600.0)
+            .expect("foreground point should project");
+        cam.orbit(40.0, 0.0);
+        let after = cam
+            .project_point(foreground, 800.0, 600.0)
+            .expect("foreground point should still project");
+        assert!(
+            after.0 > before.0,
+            "expected right drag to move foreground point right: before={}, after={}",
+            before.0,
+            after.0
+        );
     }
 }
