@@ -56,7 +56,7 @@ impl OrbitCamera {
         } else {
             base_fov_y
         };
-        let proj = perspective_rh(fov_y, safe_aspect, 0.2, 80.0);
+        let proj = perspective_rh(fov_y, safe_aspect, 1.0, 60.0);
         let view = look_at_rh(self.eye_position(), self.target, Vec3::Y);
         proj * view
     }

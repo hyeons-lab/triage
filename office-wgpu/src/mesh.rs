@@ -196,8 +196,8 @@ impl OfficeMeshData {
 
     pub fn add_shadow(&mut self, center_xz: Vec3, half_x: f32, half_z: f32) {
         self.add_box(
-            Vec3::new(center_xz.x, 0.006, center_xz.z),
-            Vec3::new(half_x, 0.005, half_z),
+            Vec3::new(center_xz.x, 0.010, center_xz.z),
+            Vec3::new(half_x, 0.003, half_z),
             [0.14, 0.10, 0.08, 1.0],
             0.0,
         );
@@ -343,15 +343,24 @@ fn add_loft_shell(out: &mut OfficeMeshData) {
 }
 
 fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherKind, elapsed: f32) {
-    let win_c = Vec3::new(-2.8, 2.38, -5.32);
+    let win_c = Vec3::new(-2.8, 2.38, -5.29);
+    let oak = [0.42, 0.29, 0.20, 1.0];
 
-    // Oak window frame & windowsill.
+    // Perimeter oak window frame bars (top, left, right) + deep windowsill so no coplanar slab overlaps glass.
     out.add_box(
-        win_c,
-        Vec3::new(2.68, 1.02, 0.05),
-        [0.42, 0.29, 0.20, 1.0],
+        Vec3::new(win_c.x, 3.34, win_c.z),
+        Vec3::new(2.68, 0.07, 0.06),
+        oak,
         0.0,
     );
+    for sx in [-5.41_f32, -0.19] {
+        out.add_box(
+            Vec3::new(sx, win_c.y - 0.04, win_c.z),
+            Vec3::new(0.07, 0.93, 0.06),
+            oak,
+            0.0,
+        );
+    }
     out.add_box(
         Vec3::new(win_c.x, 1.37, -5.20),
         Vec3::new(2.74, 0.045, 0.14),
@@ -421,16 +430,16 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
         ];
     }
 
-    // Sky backdrop (top + horizon gradient bands).
+    // Sky backdrop (non-overlapping top + horizon gradient bands).
     out.add_box(
-        Vec3::new(win_c.x, 2.74, -5.29),
-        Vec3::new(2.50, 0.50, 0.02),
+        Vec3::new(win_c.x, 2.81, -5.338),
+        Vec3::new(2.54, 0.46, 0.012),
         top_sky,
         0.55,
     );
     out.add_box(
-        Vec3::new(win_c.x, 1.92, -5.29),
-        Vec3::new(2.50, 0.44, 0.02),
+        Vec3::new(win_c.x, 1.885, -5.338),
+        Vec3::new(2.54, 0.465, 0.012),
         horizon_sky,
         0.58,
     );
@@ -438,8 +447,8 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
     // Sun or Moon + stars at night.
     if weather != WeatherKind::Rain {
         out.add_box(
-            Vec3::new(-4.35, 2.86, -5.27),
-            Vec3::new(0.18, 0.18, 0.015),
+            Vec3::new(-4.35, 2.86, -5.308),
+            Vec3::new(0.18, 0.18, 0.008),
             orb_color,
             0.92,
         );
@@ -457,8 +466,8 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
         {
             let twinkle = 0.5 + 0.5 * (elapsed * 2.4 + i as f32).sin();
             out.add_box(
-                Vec3::new(sx, sy, -5.27),
-                Vec3::new(0.03, 0.03, 0.01),
+                Vec3::new(sx, sy, -5.308),
+                Vec3::new(0.03, 0.03, 0.008),
                 [0.95, 0.96, 1.0, 1.0],
                 0.55 + twinkle * 0.4,
             );
@@ -468,20 +477,20 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
     // San Francisco Bay + Golden Gate bridge on the left windowpane.
     let bridge_red = [0.76, 0.25, 0.19, 1.0];
     out.add_box(
-        Vec3::new(-4.48, 1.88, -5.26),
-        Vec3::new(0.04, 0.36, 0.014),
+        Vec3::new(-4.48, 1.88, -5.286),
+        Vec3::new(0.04, 0.36, 0.008),
         bridge_red,
         0.15,
     );
     out.add_box(
-        Vec3::new(-3.82, 1.88, -5.26),
-        Vec3::new(0.04, 0.36, 0.014),
+        Vec3::new(-3.82, 1.88, -5.286),
+        Vec3::new(0.04, 0.36, 0.008),
         bridge_red,
         0.15,
     );
     out.add_box(
-        Vec3::new(-4.15, 1.72, -5.26),
-        Vec3::new(0.88, 0.025, 0.014),
+        Vec3::new(-4.15, 1.72, -5.268),
+        Vec3::new(0.88, 0.025, 0.006),
         bridge_red,
         0.15,
     );
@@ -503,30 +512,30 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
     for &(bx, bw, bh) in buildings {
         let base_y = 1.48 + bh * 0.5;
         out.add_box(
-            Vec3::new(bx, base_y, -5.26),
-            Vec3::new(bw, bh * 0.5, 0.015),
+            Vec3::new(bx, base_y, -5.286),
+            Vec3::new(bw, bh * 0.5, 0.008),
             silhouette,
             0.05,
         );
         if city_lit > 0.1 {
             out.add_box(
-                Vec3::new(bx - bw * 0.35, base_y + 0.05, -5.245),
-                Vec3::new(0.035, 0.035, 0.01),
+                Vec3::new(bx - bw * 0.35, base_y + 0.05, -5.268),
+                Vec3::new(0.035, 0.035, 0.006),
                 [1.0, 0.86, 0.48, 1.0],
                 city_lit,
             );
             out.add_box(
-                Vec3::new(bx + bw * 0.30, base_y - 0.08, -5.245),
-                Vec3::new(0.035, 0.035, 0.01),
+                Vec3::new(bx + bw * 0.30, base_y - 0.08, -5.268),
+                Vec3::new(0.035, 0.035, 0.006),
                 [1.0, 0.86, 0.48, 1.0],
                 city_lit,
             );
         }
     }
-    // Transamerica pyramid peak.
+    // Transamerica pyramid peak stacked cleanly above base top (2.20).
     out.add_box(
-        Vec3::new(-2.62, 2.28, -5.26),
-        Vec3::new(0.08, 0.12, 0.014),
+        Vec3::new(-2.62, 2.31, -5.286),
+        Vec3::new(0.08, 0.11, 0.008),
         silhouette,
         0.05,
     );
@@ -547,8 +556,8 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
         let cx = (win_c.x + offset).clamp(-4.8, -0.8);
         let cy = 2.68 + ((ci % 2) as f32) * 0.24;
         out.add_box(
-            Vec3::new(cx, cy, -5.245),
-            Vec3::new(0.32, 0.09, 0.012),
+            Vec3::new(cx, cy, -5.248),
+            Vec3::new(0.32, 0.09, 0.008),
             cloud_color,
             0.32,
         );
@@ -559,8 +568,8 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
             let cycle = (elapsed * 3.4 + ri as f32 * 0.37).fract();
             let ry = 2.95 - cycle * 1.35;
             out.add_box_yaw(
-                Vec3::new(rx, ry, -5.235),
-                Vec3::new(0.014, 0.11, 0.008),
+                Vec3::new(rx, ry, -5.226),
+                Vec3::new(0.014, 0.11, 0.006),
                 0.0,
                 [0.72, 0.86, 0.98, 1.0],
                 0.55,
@@ -571,34 +580,50 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
     // Window mullions on front of glass.
     for mx in [-3.65_f32, -1.95] {
         out.add_box(
-            Vec3::new(mx, win_c.y, -5.22),
-            Vec3::new(0.04, 0.92, 0.025),
-            [0.42, 0.29, 0.20, 1.0],
+            Vec3::new(mx, win_c.y - 0.04, -5.198),
+            Vec3::new(0.04, 0.93, 0.014),
+            oak,
             0.0,
         );
     }
 }
 
 fn add_whiteboard(out: &mut OfficeMeshData, world: &OfficeWorld) {
-    let wb = Vec3::new(3.2, 2.34, -5.32);
-    // Warm oak outer frame + clean off-white board surface.
+    let wb = Vec3::new(3.2, 2.34, -5.28);
+    let oak = [0.45, 0.31, 0.21, 1.0];
+
+    // Perimeter oak frame bars + recessed off-white board surface so front faces never coplanarly fight.
     out.add_box(
-        wb,
-        Vec3::new(2.56, 1.02, 0.045),
-        [0.45, 0.31, 0.21, 1.0],
+        Vec3::new(wb.x, 3.30, wb.z),
+        Vec3::new(2.56, 0.06, 0.055),
+        oak,
         0.0,
     );
     out.add_box(
-        Vec3::new(wb.x, wb.y, -5.285),
-        Vec3::new(2.42, 0.88, 0.025),
+        Vec3::new(wb.x, 1.38, wb.z),
+        Vec3::new(2.56, 0.06, 0.055),
+        oak,
+        0.0,
+    );
+    for sx in [0.70_f32, 5.70] {
+        out.add_box(
+            Vec3::new(sx, wb.y, wb.z),
+            Vec3::new(0.06, 0.89, 0.055),
+            oak,
+            0.0,
+        );
+    }
+    out.add_box(
+        Vec3::new(wb.x, wb.y, -5.31),
+        Vec3::new(2.43, 0.89, 0.025),
         [0.94, 0.92, 0.88, 1.0],
         0.10,
     );
 
     // Marker tray & colored dry-erase markers.
     out.add_box(
-        Vec3::new(wb.x, 1.36, -5.20),
-        Vec3::new(1.5, 0.035, 0.08),
+        Vec3::new(wb.x, 1.36, -5.18),
+        Vec3::new(1.5, 0.035, 0.045),
         [0.54, 0.58, 0.60, 1.0],
         0.0,
     );
@@ -611,8 +636,8 @@ fn add_whiteboard(out: &mut OfficeMeshData, world: &OfficeWorld) {
     .enumerate()
     {
         out.add_box(
-            Vec3::new(2.4 + idx as f32 * 0.28, 1.405, -5.19),
-            Vec3::new(0.08, 0.02, 0.02),
+            Vec3::new(2.4 + idx as f32 * 0.28, 1.415, -5.18),
+            Vec3::new(0.08, 0.015, 0.018),
             *color,
             0.0,
         );
@@ -631,8 +656,8 @@ fn add_whiteboard(out: &mut OfficeMeshData, world: &OfficeWorld) {
         let sx = 1.20 + (i % 5) as f32 * 0.36;
         let sy = 2.68 - (i / 5) as f32 * 0.34;
         out.add_box(
-            Vec3::new(sx, sy, -5.25),
-            Vec3::new(0.13, 0.12, 0.015),
+            Vec3::new(sx, sy, -5.258),
+            Vec3::new(0.13, 0.12, 0.012),
             sticky_palette[i % sticky_palette.len()],
             0.12,
         );
@@ -642,14 +667,14 @@ fn add_whiteboard(out: &mut OfficeMeshData, world: &OfficeWorld) {
     let active_h = (0.14 + world.active_agents.min(5) as f32 * 0.10).min(0.62);
     let wait_h = (0.08 + world.waiting_approvals.min(5) as f32 * 0.11).min(0.62);
     out.add_box(
-        Vec3::new(4.15, 1.72 + active_h * 0.5, -5.25),
-        Vec3::new(0.14, active_h * 0.5, 0.015),
+        Vec3::new(4.15, 1.72 + active_h * 0.5, -5.258),
+        Vec3::new(0.14, active_h * 0.5, 0.012),
         [0.26, 0.74, 0.66, 1.0],
         0.35,
     );
     out.add_box(
-        Vec3::new(4.62, 1.72 + wait_h * 0.5, -5.25),
-        Vec3::new(0.14, wait_h * 0.5, 0.015),
+        Vec3::new(4.62, 1.72 + wait_h * 0.5, -5.258),
+        Vec3::new(0.14, wait_h * 0.5, 0.012),
         if world.waiting_approvals > 0 {
             [1.0, 0.76, 0.30, 1.0]
         } else {
@@ -664,35 +689,44 @@ fn add_whiteboard(out: &mut OfficeMeshData, world: &OfficeWorld) {
 }
 
 fn add_left_wall_decor(out: &mut OfficeMeshData) {
-    // Oak entrance door on left wall (where spawned subagents enter).
+    // Oak entrance door on left wall (perimeter trim bars clear dado/baseboard & door panel).
+    let trim_color = [0.36, 0.24, 0.16, 1.0];
     out.add_box(
-        Vec3::new(-7.25, 1.15, -2.5),
-        Vec3::new(0.05, 1.15, 0.62),
-        [0.36, 0.24, 0.16, 1.0],
+        Vec3::new(-7.19, 2.24, -2.5),
+        Vec3::new(0.06, 0.06, 0.62),
+        trim_color,
         0.0,
     );
+    for dz in [-3.06_f32, -1.94] {
+        out.add_box(
+            Vec3::new(-7.19, 1.09, dz),
+            Vec3::new(0.06, 1.09, 0.06),
+            trim_color,
+            0.0,
+        );
+    }
     out.add_box(
-        Vec3::new(-7.22, 1.12, -2.5),
-        Vec3::new(0.04, 1.06, 0.54),
+        Vec3::new(-7.162, 1.09, -2.5),
+        Vec3::new(0.015, 1.09, 0.50),
         [0.54, 0.36, 0.23, 1.0],
         0.0,
     );
     // Door window + brass handle + welcome mat.
     out.add_box(
-        Vec3::new(-7.18, 1.56, -2.5),
-        Vec3::new(0.02, 0.30, 0.22),
+        Vec3::new(-7.133, 1.56, -2.5),
+        Vec3::new(0.010, 0.30, 0.22),
         [0.64, 0.80, 0.86, 1.0],
         0.28,
     );
     out.add_box(
-        Vec3::new(-7.15, 1.02, -2.90),
-        Vec3::new(0.04, 0.03, 0.08),
+        Vec3::new(-7.105, 1.02, -2.88),
+        Vec3::new(0.015, 0.03, 0.08),
         [0.88, 0.74, 0.38, 1.0],
         0.0,
     );
     out.add_box(
         Vec3::new(-6.78, 0.012, -2.5),
-        Vec3::new(0.38, 0.012, 0.58),
+        Vec3::new(0.38, 0.004, 0.58),
         [0.72, 0.38, 0.25, 1.0],
         0.0,
     );
@@ -735,14 +769,14 @@ fn add_left_wall_decor(out: &mut OfficeMeshData) {
         (1.25, [0.48, 0.78, 0.74, 1.0]),
     ] {
         out.add_box(
-            Vec3::new(-7.23, 2.25, pz),
-            Vec3::new(0.03, 0.48, 0.38),
+            Vec3::new(-7.24, 2.25, pz),
+            Vec3::new(0.015, 0.48, 0.38),
             [0.34, 0.24, 0.17, 1.0],
             0.0,
         );
         out.add_box(
-            Vec3::new(-7.20, 2.25, pz),
-            Vec3::new(0.02, 0.40, 0.30),
+            Vec3::new(-7.198, 2.25, pz),
+            Vec3::new(0.012, 0.40, 0.30),
             inner,
             0.12,
         );
@@ -750,26 +784,26 @@ fn add_left_wall_decor(out: &mut OfficeMeshData) {
 
     // Wall clock on the back wall between window and whiteboard.
     out.add_box(
-        Vec3::new(0.22, 2.74, -5.32),
-        Vec3::new(0.24, 0.24, 0.03),
+        Vec3::new(0.22, 2.74, -5.335),
+        Vec3::new(0.24, 0.24, 0.020),
         [0.38, 0.27, 0.19, 1.0],
         0.0,
     );
     out.add_box(
-        Vec3::new(0.22, 2.74, -5.29),
-        Vec3::new(0.19, 0.19, 0.02),
+        Vec3::new(0.22, 2.74, -5.295),
+        Vec3::new(0.19, 0.19, 0.012),
         [0.96, 0.94, 0.89, 1.0],
         0.20,
     );
     out.add_box(
-        Vec3::new(0.22, 2.80, -5.27),
-        Vec3::new(0.015, 0.08, 0.01),
+        Vec3::new(0.22, 2.815, -5.265),
+        Vec3::new(0.015, 0.070, 0.008),
         [0.20, 0.22, 0.24, 1.0],
         0.0,
     );
     out.add_box(
-        Vec3::new(0.27, 2.74, -5.27),
-        Vec3::new(0.06, 0.015, 0.01),
+        Vec3::new(0.275, 2.74, -5.265),
+        Vec3::new(0.050, 0.015, 0.008),
         [0.82, 0.32, 0.28, 1.0],
         0.0,
     );
@@ -889,11 +923,11 @@ fn add_cafe_and_cooler(out: &mut OfficeMeshData, elapsed: f32) {
 }
 
 fn add_lounge_area(out: &mut OfficeMeshData, world: &OfficeWorld) {
-    // Cozy woven terracotta & cream rug.
+    // Cozy woven terracotta & cream rug stacked cleanly above floor planks.
     let is_waiting = world.waiting_approvals > 0;
     out.add_box(
-        Vec3::new(-4.5, 0.014, 2.0),
-        Vec3::new(2.2, 0.014, 2.45),
+        Vec3::new(-4.5, 0.012, 2.0),
+        Vec3::new(2.2, 0.004, 2.45),
         if is_waiting {
             [0.74, 0.56, 0.34, 1.0]
         } else {
@@ -902,8 +936,8 @@ fn add_lounge_area(out: &mut OfficeMeshData, world: &OfficeWorld) {
         if is_waiting { 0.14 } else { 0.0 },
     );
     out.add_box(
-        Vec3::new(-4.5, 0.018, 2.0),
-        Vec3::new(1.75, 0.015, 2.00),
+        Vec3::new(-4.5, 0.022, 2.0),
+        Vec3::new(1.75, 0.004, 2.00),
         [0.82, 0.76, 0.65, 1.0],
         0.0,
     );
@@ -1204,8 +1238,8 @@ fn add_desk_station(out: &mut OfficeMeshData, desk: &DeskEntity, elapsed: f32) {
             [1.0, 0.78, 0.34, 1.0]
         };
         out.add_box(
-            c + Vec3::new(0.0, 0.015, 0.12),
-            Vec3::new(1.18, 0.015, 0.82),
+            c + Vec3::new(0.0, 0.019, 0.12),
+            Vec3::new(1.18, 0.004, 0.82),
             pad_color,
             pulse,
         );
@@ -1250,8 +1284,8 @@ fn add_desk_station(out: &mut OfficeMeshData, desk: &DeskEntity, elapsed: f32) {
     // Context meter bar along front bevel of the desk.
     let fill = desk.data.context_fill.clamp(0.0, 1.0);
     out.add_box(
-        c + Vec3::new(0.0, 0.74, 0.59),
-        Vec3::new(0.86, 0.025, 0.02),
+        c + Vec3::new(0.0, 0.74, 0.60),
+        Vec3::new(0.86, 0.025, 0.012),
         [0.14, 0.18, 0.20, 1.0],
         0.0,
     );
@@ -1263,8 +1297,8 @@ fn add_desk_station(out: &mut OfficeMeshData, desk: &DeskEntity, elapsed: f32) {
         };
         let half_w = 0.84 * fill;
         out.add_box(
-            c + Vec3::new(-(0.84 - half_w), 0.74, 0.61),
-            Vec3::new(half_w, 0.024, 0.018),
+            c + Vec3::new(-(0.84 - half_w), 0.74, 0.626),
+            Vec3::new(half_w, 0.022, 0.008),
             bar_color,
             0.55,
         );
@@ -1353,14 +1387,14 @@ fn add_desk_station(out: &mut OfficeMeshData, desk: &DeskEntity, elapsed: f32) {
         );
         out.add_box_yaw(
             base,
-            Vec3::new(0.25, 0.17, 0.03),
+            Vec3::new(0.25, 0.17, 0.024),
             yaw,
             [0.12, 0.14, 0.16, 1.0],
             0.0,
         );
         out.add_box_yaw(
-            base + rot * Vec3::new(0.0, 0.0, 0.022),
-            Vec3::new(0.22, 0.14, 0.014),
+            base + rot * Vec3::new(0.0, 0.0, 0.038),
+            Vec3::new(0.22, 0.14, 0.008),
             yaw,
             if desk.data.mood == WorkerMood::Napping {
                 [0.10, 0.13, 0.15, 1.0]
@@ -1384,8 +1418,8 @@ fn add_desk_station(out: &mut OfficeMeshData, desk: &DeskEntity, elapsed: f32) {
                     [0.72, 0.80, 0.86, 1.0]
                 };
                 out.add_box_yaw(
-                    base + rot * Vec3::new(line_x, phase, 0.034),
-                    Vec3::new(line_w, 0.011, 0.008),
+                    base + rot * Vec3::new(line_x, phase, 0.056),
+                    Vec3::new(line_w, 0.011, 0.006),
                     yaw,
                     line_col,
                     0.85,
