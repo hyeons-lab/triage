@@ -520,6 +520,49 @@ table ChatSearchRequestTable {
     has_limit: bool;
 }
 
+table AgentActivityEventTable {
+    id: uint64;
+    timestamp_ms: uint64;
+    session_id: string;
+    has_agent_kind: bool;
+    agent_kind: AgentKind;
+    kind: string;
+    tool_name: string;
+    summary: string;
+    detail: string;
+    decision: string;
+    subagent_name: string;
+}
+
+table SessionAgentTelemetryTable {
+    session_id: string;
+    has_agent_kind: bool;
+    agent_kind: AgentKind;
+    model: string;
+    work_state: string;
+    current_tool: string;
+    active_subagents: [string];
+    input_tokens: uint64;
+    output_tokens: uint64;
+    cache_read_tokens: uint64;
+    cache_creation_tokens: uint64;
+    context_used_tokens: uint64;
+    context_window_tokens: uint64;
+    estimated_cost_usd_micros: uint64;
+    pending_approval_reason: string;
+    last_event_ms: uint64;
+}
+
+table ListAgentActivityParams {
+    session_id: string;
+    has_limit: bool;
+    limit: uint32;
+    has_after_id: bool;
+    after_id: uint64;
+}
+
+table ListAgentTelemetryParams {}
+
 union ClientRequestPayload {
     HelloRequest,
     PairRequest,
@@ -567,7 +610,9 @@ union ClientRequestPayload {
     ChatReadMessagesRequestTable,
     ChatSignalRequestTable,
     ChatMarkReadRequestTable,
-    ChatSearchRequestTable
+    ChatSearchRequestTable,
+    ListAgentActivityParams,
+    ListAgentTelemetryParams
 }
 
 table ClientMessage {
@@ -825,6 +870,14 @@ table ChatMessagesResult {
     messages: [ChatMessageTable];
 }
 
+table ListAgentActivityResult {
+    events: [AgentActivityEventTable];
+}
+
+table ListAgentTelemetryResult {
+    telemetry: [SessionAgentTelemetryTable];
+}
+
 union ServerResultPayload {
     UnitResult,
     HelloResult,
@@ -856,7 +909,9 @@ union ServerResultPayload {
     ChatSendMessageResult,
     ChatReadMessagesResult,
     ChatSignalResult,
-    ChatMessagesResult
+    ChatMessagesResult,
+    ListAgentActivityResult,
+    ListAgentTelemetryResult
 }
 
 table ResponsePayload {
@@ -1007,6 +1062,14 @@ table ChatChannelUpdatedPayload {
     channel: ChatChannelTable;
 }
 
+table AgentActivityEventPayload {
+    event: AgentActivityEventTable;
+}
+
+table AgentTelemetryUpdatedPayload {
+    telemetry: SessionAgentTelemetryTable;
+}
+
 union ServerMessagePayload {
     ResponsePayload,
     ErrorPayload,
@@ -1022,7 +1085,9 @@ union ServerMessagePayload {
     SessionTerminatedPayload,
     ChatMessagePostedPayload,
     ChatMessageUpdatedPayload,
-    ChatChannelUpdatedPayload
+    ChatChannelUpdatedPayload,
+    AgentActivityEventPayload,
+    AgentTelemetryUpdatedPayload
 }
 
 table ServerMessage {

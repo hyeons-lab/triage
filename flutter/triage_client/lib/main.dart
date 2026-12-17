@@ -17,9 +17,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:triage_client/daemon_disk_stats.dart';
 import 'package:triage_client/daemon_host_stats.dart';
 import 'package:triage_client/services/triage_websocket_client.dart';
+import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/models/chat_models.dart';
 import 'package:triage_client/models/terminal_models.dart';
 import 'package:triage_client/models/daemon_server.dart';
+import 'package:triage_client/state/agent_activity_store.dart';
 import 'package:triage_client/widgets/chat_workspace.dart';
 import 'package:triage_client/widgets/terminal_pane.dart';
 import 'package:triage_client/services/generation_claims.dart';
@@ -1534,7 +1536,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
   bool _chatOpen = false;
   List<ChatChannelVm> _chatChannels = const [];
   List<ChatMemberVm> _chatMembers = const [];
-  String _chatSelectedChannelId = 'general';
+  String _chatSelectedChannelId = kActivityFeedChannelId;
+  final AgentActivityStore _agentActivityStore = AgentActivityStore();
+  StreamSubscription<AgentActivityEffect>? _agentActivityEffectSub;
   List<ChatMessageVm> _chatMessages = const [];
   int? _chatThreadRootId;
   List<ChatMessageVm> _chatThreadMessages = const [];
@@ -1640,6 +1644,12 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _agentActivityEffectSub = _agentActivityStore.effects.listen((effect) {
+      if (!mounted) return;
+      if (effect is JumpToSessionEffect) {
+        _jumpToChatSession(effect.sessionId);
+      }
+    });
     WidgetsBinding.instance.addObserver(this);
     // Resolve the active server before anything that keys off it — the rail
     // order below is stored per server.
@@ -3726,6 +3736,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         _seedSessionSnippets(generation),
         _seedSessionJudgePolicies(generation),
         _seedChatState(generation),
+        _seedAgentActivity(generation),
       ]);
 
       // The active session re-syncs to its real width on its first view fit
@@ -3754,7 +3765,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     _chatOpen = false;
     _chatChannels = const [];
     _chatMembers = const [];
-    _chatSelectedChannelId = 'general';
+    _chatSelectedChannelId = kActivityFeedChannelId;
+    _agentActivityStore.dispatch(const AgentActivityCleared());
     _chatMessages = const [];
     _chatThreadRootId = null;
     _chatThreadMessages = const [];
@@ -3822,7 +3834,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           _chatMembers = members;
         }
         _pruneChatChannelPushSeq(force: true);
-        if (!channels.any((c) => c.id == _chatSelectedChannelId) &&
+        if (_chatSelectedChannelId != kActivityFeedChannelId &&
+            !channels.any((c) => c.id == _chatSelectedChannelId) &&
             channels.isNotEmpty) {
           _switchSelectedChatChannel(channels.first.id);
         }
@@ -3992,12 +4005,50 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     return merged;
   }
 
+  Future<void> _seedAgentActivity(int generation) async {
+    if (_disposed ||
+        generation != _connectGeneration ||
+        !_isClientConnected ||
+        _needsPairing) {
+      return;
+    }
+    try {
+      final results = await Future.wait([
+        _client.listAgentActivity(limit: 200),
+        _client.listAgentTelemetry(),
+      ]);
+      if (_disposed || !mounted || generation != _connectGeneration) {
+        return;
+      }
+      final events = results[0].map(AgentActivityEventVm.fromJson).toList();
+      final telemetry = results[1]
+          .map(SessionAgentTelemetryVm.fromJson)
+          .toList();
+      _agentActivityStore.dispatch(
+        AgentActivitySeeded(events: events, telemetry: telemetry),
+      );
+    } on TriageAuthException {
+      if (_disposed || !mounted) return;
+      _routeStaleAuthFailure(generation);
+    } catch (error) {
+      // Older daemons predating activity RPCs degrade silently to empty live state.
+      debugPrint('Agent activity seed skipped: $error');
+    }
+  }
+
   Future<void> _loadSelectedChatChannel({required bool markRead}) async {
     if (!_isClientConnected || _needsPairing) return;
     final generation = _connectGeneration;
     final seq = ++_chatLoadSeq;
     final pushSeqAtStart = _chatPushSeq;
     final targetChannelId = _chatSelectedChannelId;
+    if (targetChannelId == kActivityFeedChannelId) {
+      if (mounted && _chatLoading) {
+        setState(() => _chatLoading = false);
+      }
+      await _seedAgentActivity(generation);
+      return;
+    }
     final threadRoot = _chatThreadRootId;
     if (mounted) {
       setState(() {
@@ -5925,7 +5976,28 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     if (type == 'session_terminated') {
       final sessionId = message['session_id'] as String?;
       if (sessionId == null || sessionId.trim().isEmpty) return;
+      _agentActivityStore.dispatch(AgentActivitySessionTerminated(sessionId));
       _applySessionTerminated(sessionId);
+      return;
+    }
+
+    if (type == 'agent_activity_event') {
+      final raw = message['event'];
+      if (raw is Map<String, dynamic>) {
+        _agentActivityStore.dispatch(
+          AgentActivityEventPushed(AgentActivityEventVm.fromJson(raw)),
+        );
+      }
+      return;
+    }
+
+    if (type == 'agent_telemetry_updated') {
+      final raw = message['telemetry'];
+      if (raw is Map<String, dynamic>) {
+        _agentActivityStore.dispatch(
+          AgentTelemetryPushed(SessionAgentTelemetryVm.fromJson(raw)),
+        );
+      }
       return;
     }
 
@@ -6180,6 +6252,8 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
   @override
   void dispose() {
     _disposed = true;
+    unawaited(_agentActivityEffectSub?.cancel());
+    _agentActivityStore.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _wakeWatchdogTimer?.cancel();
     _stopDaemonStatsPolling();
@@ -7955,6 +8029,12 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
                 }
               },
               onJumpToSession: _jumpToChatSession,
+              activityStore: _agentActivityStore,
+              sessionLabelsById: {
+                for (final s in _sessions)
+                  if (s.remoteSessionId != null)
+                    s.remoteSessionId!: s.displayTitle,
+              },
             )
           : currentSession == null
           ? emptyWorkspace

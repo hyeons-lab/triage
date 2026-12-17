@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use triage_core::activity::{AgentActivityEvent, ListAgentActivityRequest, SessionAgentTelemetry};
 use triage_core::chat::{
     ChatChannel, ChatCreateChannelRequest, ChatJoinLeaveChannelRequest, ChatListChannelsRequest,
     ChatMarkReadRequest, ChatMemberProfile, ChatMessage, ChatOpenDmRequest,
@@ -1272,6 +1273,14 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                 let messages = self.api.chat_search(request)?;
                 Ok(ServerResult::ChatMessages { messages })
             }
+            ClientRequest::ListAgentActivity { request } => {
+                let events = self.api.list_agent_activity(request)?;
+                Ok(ServerResult::AgentActivity { events })
+            }
+            ClientRequest::ListAgentTelemetry => {
+                let telemetry = self.api.list_agent_telemetry()?;
+                Ok(ServerResult::AgentTelemetry { telemetry })
+            }
         }
     }
 
@@ -1563,6 +1572,10 @@ pub enum ClientRequest {
     ChatSearch {
         request: ChatSearchRequest,
     },
+    ListAgentActivity {
+        request: ListAgentActivityRequest,
+    },
+    ListAgentTelemetry,
 }
 
 /// One session's current snippet, as carried in [`ServerResult::SessionSnippets`].
@@ -1717,6 +1730,14 @@ pub enum ServerMessage {
     ChatChannelUpdated {
         channel: ChatChannel,
     },
+    /// Connection-wide push: a new real-time agent activity event occurred.
+    AgentActivityEvent {
+        event: AgentActivityEvent,
+    },
+    /// Connection-wide push: a session's agent telemetry snapshot changed.
+    AgentTelemetryUpdated {
+        telemetry: SessionAgentTelemetry,
+    },
 }
 
 impl ServerMessage {
@@ -1739,6 +1760,8 @@ impl ServerMessage {
             ServerMessage::ChatMessagePosted { .. } => "chat_message_posted",
             ServerMessage::ChatMessageUpdated { .. } => "chat_message_updated",
             ServerMessage::ChatChannelUpdated { .. } => "chat_channel_updated",
+            ServerMessage::AgentActivityEvent { .. } => "agent_activity_event",
+            ServerMessage::AgentTelemetryUpdated { .. } => "agent_telemetry_updated",
         }
     }
 }
@@ -1876,6 +1899,12 @@ pub enum ServerResult {
     },
     ChatMessages {
         messages: Vec<ChatMessage>,
+    },
+    AgentActivity {
+        events: Vec<AgentActivityEvent>,
+    },
+    AgentTelemetry {
+        telemetry: Vec<SessionAgentTelemetry>,
     },
 }
 
@@ -2659,6 +2688,60 @@ mod tests {
                 .unwrap()
                 .push(ClientRequest::ChatSearch { request });
             Ok(vec![sample_chat_message()])
+        }
+
+        fn list_agent_activity(
+            &self,
+            request: ListAgentActivityRequest,
+        ) -> Result<Vec<AgentActivityEvent>> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ListAgentActivity { request });
+            Ok(vec![sample_activity_event()])
+        }
+
+        fn list_agent_telemetry(&self) -> Result<Vec<SessionAgentTelemetry>> {
+            self.chat_requests
+                .lock()
+                .unwrap()
+                .push(ClientRequest::ListAgentTelemetry);
+            Ok(vec![sample_telemetry()])
+        }
+    }
+
+    fn sample_activity_event() -> AgentActivityEvent {
+        AgentActivityEvent {
+            id: 42,
+            timestamp_ms: 1_700_000_000_420,
+            session_id: SessionId::new("session-1").unwrap(),
+            agent_kind: Some(triage_core::agent::AgentKind::Claude),
+            kind: triage_core::activity::AgentActivityKind::ApprovalRequested,
+            tool_name: Some("Bash".to_string()),
+            summary: "Approval needed for Bash: rm -rf /tmp/demo".to_string(),
+            detail: Some("requires human approval".to_string()),
+            decision: Some("ask".to_string()),
+            subagent_name: None,
+        }
+    }
+
+    fn sample_telemetry() -> SessionAgentTelemetry {
+        SessionAgentTelemetry {
+            session_id: SessionId::new("session-1").unwrap(),
+            agent_kind: Some(triage_core::agent::AgentKind::Claude),
+            model: Some("claude-sonnet-4-5".to_string()),
+            work_state: triage_core::activity::AgentWorkState::WaitingApproval,
+            current_tool: Some("Bash".to_string()),
+            active_subagents: vec!["researcher".to_string()],
+            input_tokens: 1_200,
+            output_tokens: 450,
+            cache_read_tokens: 8_000,
+            cache_creation_tokens: 300,
+            context_used_tokens: 9_500,
+            context_window_tokens: 200_000,
+            estimated_cost_usd_micros: 13_875,
+            pending_approval_reason: Some("requires human approval".to_string()),
+            last_event_ms: 1_700_000_000_420,
         }
     }
 
@@ -3956,6 +4039,12 @@ mod tests {
             ServerMessage::ChatChannelUpdated {
                 channel: sample_chat_channel(),
             },
+            ServerMessage::AgentActivityEvent {
+                event: sample_activity_event(),
+            },
+            ServerMessage::AgentTelemetryUpdated {
+                telemetry: sample_telemetry(),
+            },
         ];
         for msg in samples {
             let wire = serde_json::to_value(&msg).expect("serialize ServerMessage");
@@ -5035,6 +5124,69 @@ mod tests {
                 .unwrap(),
             ch_updated
         );
+
+        let act_event = ServerMessage::AgentActivityEvent {
+            event: sample_activity_event(),
+        };
+        let act_fb = flatbuffers_proto::serialize_server_message(&act_event);
+        assert_eq!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&act_fb).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::AgentActivityEvent(sample_activity_event())
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&serde_json::to_string(&act_event).unwrap())
+                .unwrap(),
+            act_event
+        );
+
+        let tel_updated = ServerMessage::AgentTelemetryUpdated {
+            telemetry: sample_telemetry(),
+        };
+        let tel_fb = flatbuffers_proto::serialize_server_message(&tel_updated);
+        assert_eq!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&tel_fb).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::AgentTelemetryUpdated(sample_telemetry())
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&serde_json::to_string(&tel_updated).unwrap())
+                .unwrap(),
+            tel_updated
+        );
+
+        let mut act_conn = WebSocketSessionConnection::new(FakeSessionApi::default());
+        let list_act_req = ClientMessage {
+            id: Some(json!("act-req-1")),
+            request: ClientRequest::ListAgentActivity {
+                request: ListAgentActivityRequest {
+                    session_id: Some(SessionId::new("session-1").unwrap()),
+                    limit: Some(50),
+                    after_id: Some(10),
+                },
+            },
+        };
+        let fb_act_bytes = flatbuffers_proto::serialize_client_message(&list_act_req);
+        let fb_act_resp = act_conn.handle_binary_message(&fb_act_bytes);
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&fb_act_resp).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Response {
+                id: Some("act-req-1"),
+                result: flatbuffers_proto::ServerResultBorrowed::AgentActivity(events),
+            } if events == vec![sample_activity_event()]
+        ));
+
+        let list_tel_req = ClientMessage {
+            id: Some(json!("tel-req-1")),
+            request: ClientRequest::ListAgentTelemetry,
+        };
+        let fb_tel_bytes = flatbuffers_proto::serialize_client_message(&list_tel_req);
+        let fb_tel_resp = act_conn.handle_binary_message(&fb_tel_bytes);
+        assert!(matches!(
+            flatbuffers_proto::parse_fb_server_message_borrowed(&fb_tel_resp).unwrap(),
+            flatbuffers_proto::ServerMessageBorrowed::Response {
+                id: Some("tel-req-1"),
+                result: flatbuffers_proto::ServerResultBorrowed::AgentTelemetry(tels),
+            } if tels == vec![sample_telemetry()]
+        ));
     }
 
     #[test]

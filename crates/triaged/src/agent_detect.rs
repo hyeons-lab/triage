@@ -765,7 +765,7 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// Root of an agent's local transcript store, or `None` when the home
-/// directory is unknown (Antigravity has no known local store at all).
+/// directory is unknown.
 pub fn transcript_store_root(kind: AgentKind) -> Option<PathBuf> {
     // Single exhaustive match: a future `AgentKind` fails closed at
     // compile time instead of hitting a runtime `unreachable!` on the
@@ -774,6 +774,7 @@ pub fn transcript_store_root(kind: AgentKind) -> Option<PathBuf> {
     match kind {
         AgentKind::Claude => Some(home.join(".claude").join("projects")),
         AgentKind::Codex => Some(home.join(".codex").join("sessions")),
+        AgentKind::Antigravity => Some(home.join(".gemini").join("antigravity-cli").join("brain")),
         AgentKind::Muse => Some(
             std::env::var_os("XDG_DATA_HOME")
                 .map(PathBuf::from)
@@ -787,7 +788,6 @@ pub fn transcript_store_root(kind: AgentKind) -> Option<PathBuf> {
                 .unwrap_or_else(|| home.join(".grok"))
                 .join("sessions"),
         ),
-        AgentKind::Antigravity => None,
     }
 }
 
@@ -847,8 +847,6 @@ pub enum Correlation {
 /// transcript written within `max_age` of `now`. Store roots are parameters
 /// so tests run against fixture dirs.
 ///
-/// Antigravity has no known local store and always correlates `None`.
-///
 /// The candidate scans below are deliberately exhaustive rather than
 /// pruned by shard date: a still-active session keeps appending to its
 /// start-date shard, so pruning could hide a fresh contender and flip
@@ -868,7 +866,7 @@ pub fn correlate(
     let candidates = match kind {
         AgentKind::Claude => claude_candidates(root, cwd, now, max_age),
         AgentKind::Codex => codex_candidates(root, cwd, now, max_age),
-        AgentKind::Antigravity => return Correlation::None,
+        AgentKind::Antigravity => antigravity_candidates(root, cwd, now, max_age),
         AgentKind::Muse => muse_candidates(root, cwd, pid, now, max_age),
         AgentKind::Grok => grok_candidates(root, cwd, pid, now, max_age),
     };
@@ -878,6 +876,58 @@ pub fn correlate(
         (Some(hit), None) => Correlation::Single(hit),
         (Some(_), Some(_)) => Correlation::Multiple,
     }
+}
+
+fn antigravity_candidates(
+    brain_root: &Path,
+    cwd: &Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> Vec<TranscriptHit> {
+    use std::io::Read;
+    let Ok(entries) = std::fs::read_dir(brain_root) else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Some(conversation_id) = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|id| is_clean_id(id))
+        else {
+            continue;
+        };
+        let transcript = dir
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if is_fresh_file(&transcript, now, max_age) {
+            hits.push(TranscriptHit {
+                conversation_id,
+                path: transcript,
+            });
+        }
+    }
+    if hits.len() > 1 {
+        let want = canonical_or_raw(cwd);
+        let want_str = want.to_string_lossy();
+        let mut narrowed = Vec::new();
+        for hit in &hits {
+            if let Ok(file) = std::fs::File::open(&hit.path) {
+                let mut buf = Vec::with_capacity(64 * 1024);
+                if file.take(64 * 1024).read_to_end(&mut buf).is_ok()
+                    && String::from_utf8_lossy(&buf).contains(want_str.as_ref())
+                {
+                    narrowed.push(hit.clone());
+                }
+            }
+        }
+        if narrowed.len() == 1 {
+            return narrowed;
+        }
+    }
+    hits
 }
 
 /// Canonicalize for comparison, falling back to the raw path when the file
@@ -1316,6 +1366,15 @@ fn argv_transcript_path(
             let cwd = cwd?;
             let store_root = store_root?;
             let path = claude_project_dir(store_root, cwd)?.join(format!("{id}.jsonl"));
+            path.is_file().then_some(path)
+        }
+        AgentKind::Antigravity if is_path_safe_id(id) => {
+            let store_root = store_root?;
+            let path = store_root
+                .join(id)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
             path.is_file().then_some(path)
         }
         _ => None,
@@ -3285,6 +3344,74 @@ mod tests {
             correlate(AgentKind::Antigravity, None, &cwd, None, now, max_age),
             Correlation::None
         );
+
+        let root =
+            std::env::temp_dir().join(format!("triage-agy-correlate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        let canonical_repo_a = canonical_or_raw(&repo_a);
+        let conv1 = root
+            .join("brain")
+            .join("conv-111")
+            .join(".system_generated")
+            .join("logs");
+        let conv2 = root
+            .join("brain")
+            .join("conv-222")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&conv1).unwrap();
+        std::fs::create_dir_all(&conv2).unwrap();
+        let t1 = conv1.join("transcript.jsonl");
+        let t2 = conv2.join("transcript.jsonl");
+        std::fs::write(
+            &t1,
+            format!(
+                "{{\"type\":\"USER_INPUT\",\"cwd\":\"{}\"}}\n",
+                canonical_repo_a.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            correlate(
+                AgentKind::Antigravity,
+                Some(&root.join("brain")),
+                &repo_a,
+                None,
+                now,
+                max_age
+            ),
+            Correlation::Single(TranscriptHit {
+                conversation_id: "conv-111".to_string(),
+                path: t1.clone(),
+            })
+        );
+        std::fs::write(
+            &t2,
+            format!(
+                "{{\"type\":\"USER_INPUT\",\"cwd\":\"{}\"}}\n",
+                repo_b.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            correlate(
+                AgentKind::Antigravity,
+                Some(&root.join("brain")),
+                &repo_a,
+                None,
+                now,
+                max_age
+            ),
+            Correlation::Single(TranscriptHit {
+                conversation_id: "conv-111".to_string(),
+                path: t1,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Build a `KERN_PROCARGS2`-shaped buffer: argc plus NUL-terminated

@@ -8,7 +8,6 @@ import 'package:flutter/gestures.dart'
     show PointerDeviceKind, kSecondaryMouseButton;
 import 'package:flutter/material.dart'
     show
-        ActionChip,
         AlertDialog,
         CheckedPopupMenuItem,
         CircularProgressIndicator,
@@ -619,6 +618,36 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
           (m) => q.isEmpty || (m['body'] as String).toLowerCase().contains(q),
         )
         .toList();
+  }
+
+  List<Map<String, dynamic>> agentActivityEvents = [];
+  List<Map<String, dynamic>> agentTelemetry = [];
+
+  @override
+  Future<List<Map<String, dynamic>>> listAgentActivity({
+    String? sessionId,
+    int limit = 200,
+    int? afterId,
+  }) async {
+    return agentActivityEvents
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> listAgentTelemetry() async {
+    return agentTelemetry.map((t) => Map<String, dynamic>.from(t)).toList();
+  }
+
+  void emitAgentActivityEvent(Map<String, dynamic> event) {
+    _testEventController.add({'type': 'agent_activity_event', 'event': event});
+  }
+
+  void emitAgentTelemetryUpdated(Map<String, dynamic> telemetry) {
+    _testEventController.add({
+      'type': 'agent_telemetry_updated',
+      'telemetry': telemetry,
+    });
   }
 
   void emitChatMessagePosted(Map<String, dynamic> message) {
@@ -8167,6 +8196,11 @@ void main() {
         await tester.tap(chatButton);
         await tester.pumpAndSettle();
 
+        // Opening chat defaults to #activity live feed; selecting #general loads its messages.
+        expect(find.text('No agent activity yet'), findsOneWidget);
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
+
         // ChatWorkspace opened with initial message loaded & marked read.
         expect(find.text('Initial chat post'), findsOneWidget);
         expect(
@@ -8196,7 +8230,9 @@ void main() {
 
         // Exclusive claim conflict displays SnackBar notice instead of silently ignoring.
         client.signalExclusiveConflict = true;
-        await tester.tap(find.widgetWithText(ActionChip, '+claim').first);
+        await tester.tap(find.text('Tag').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Claim task').last);
         await tester.pumpAndSettle();
         expect(find.text('Already claimed by @backend'), findsOneWidget);
 
@@ -8343,6 +8379,8 @@ void main() {
         // chat on the new daemon does not leak old channels/messages/threads/drafts.
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
         await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
         await tester.tap(find.text('backend').first);
         await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(TextButton, 'Reply').first);
@@ -8377,10 +8415,7 @@ void main() {
         client.throwOnChatRead = false;
         await tester.tap(find.widgetWithText(TextButton, 'Retry'));
         await tester.pumpAndSettle();
-        expect(
-          find.text('No messages yet. Mention an @agent or start a thread.'),
-          findsOneWidget,
-        );
+        expect(find.text('No agent activity yet'), findsOneWidget);
         await tester.tap(find.text('Terminal'));
         await tester.pumpAndSettle();
 
@@ -8403,6 +8438,20 @@ void main() {
         await tester.tap(find.text('triage / main').first);
         await tester.pumpAndSettle();
         expect(find.byType(ChatWorkspace), findsNothing);
+        client.chatChannels = [
+          {
+            'id': 'general',
+            'name': 'general',
+            'kind': 'public',
+            'topic': 'Coordination',
+            'member_ids': ['human', 'session:flutter-spike'],
+            'last_message_id': 1,
+            'last_activity_ms': 1000,
+            'unread_count': 0,
+            'unread_mention_count': 0,
+            'archived': false,
+          },
+        ];
         await tester.tap(find.byTooltip('Sessions'));
         await tester.pumpAndSettle();
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
@@ -8410,6 +8459,8 @@ void main() {
         expect(find.byType(ChatWorkspace), findsOneWidget);
         debugForceMobileLayoutForTest = false;
         tester.view.physicalSize = const Size(1280, 820);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
         await tester.pumpAndSettle();
         client.throwAuthOnSend = true;
         await tester.enterText(
@@ -8509,6 +8560,8 @@ void main() {
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
         await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
 
         expect(find.textContaining('Failed to load channel:'), findsOneWidget);
         expect(find.byType(CircularProgressIndicator), findsNothing);
@@ -8536,6 +8589,8 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
         await tester.pumpAndSettle();
 
         // Send message succeeds and clears draft.
@@ -8704,6 +8759,8 @@ void main() {
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
         await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
 
         // Push for a non-selected channel does not append to selected timeline or call chatMarkRead.
         final markReadCountBeforeOther = client.chatMarkReadCalls.length;
@@ -8741,7 +8798,9 @@ void main() {
 
         // signalUnchanged shows Signal unchanged SnackBar.
         client.signalUnchanged = true;
-        await tester.tap(find.widgetWithText(ActionChip, '+ack').first);
+        await tester.tap(find.text('Tag').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Acknowledge').last);
         await tester.pumpAndSettle();
         expect(find.text('Signal unchanged'), findsOneWidget);
         client.signalUnchanged = false;
@@ -8905,6 +8964,8 @@ void main() {
         // chatMarkRead auth failure on incoming chat_message_posted -> pairing
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
         await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
         client.throwAuthOnMarkRead = true;
         client.emitChatMessagePosted({
           'id': 95,
@@ -8963,10 +9024,12 @@ void main() {
         await tester.tap(find.byTooltip('Search chat'));
         await tester.pumpAndSettle();
 
-        final ackChip = find.widgetWithText(ActionChip, '+ack').first;
-        await tester.ensureVisible(ackChip);
+        final tagBtn = find.text('Tag').first;
+        await tester.ensureVisible(tagBtn);
+        await tester.tap(tagBtn);
+        await tester.pumpAndSettle();
         client._connected = false;
-        await tester.tap(ackChip);
+        await tester.tap(find.text('Acknowledge').last);
         await tester.pumpAndSettle();
         expect(find.textContaining('Apply signal failed:'), findsOneWidget);
         client._connected = true;
@@ -9091,6 +9154,8 @@ void main() {
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
         await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(TextButton, 'Reply').first);
         await tester.pumpAndSettle();
 
@@ -9098,7 +9163,9 @@ void main() {
         // is already populated with #1) and park the channel read.
         final parkedRead = Completer<Map<String, dynamic>>();
         client.parkChatReadCompleter = parkedRead;
-        await tester.tap(find.widgetWithText(ActionChip, '+ack').first);
+        await tester.tap(find.text('Tag').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Acknowledge').last);
         await tester.pump();
 
         // While chatReadMessages is in flight, push a message update (id=1 <= maxId)
@@ -9188,6 +9255,8 @@ void main() {
         final parkedRead = Completer<Map<String, dynamic>>();
         client.parkChatReadCompleter = parkedRead;
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
         await tester.pump();
         expect(find.byType(CircularProgressIndicator), findsOneWidget);
 
@@ -9341,6 +9410,8 @@ void main() {
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
         await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
 
         await tester.tap(find.byTooltip('New channel').first);
         await tester.pumpAndSettle();
@@ -9385,6 +9456,8 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
         await tester.pumpAndSettle();
 
         client.emitChatMessagePosted({
@@ -9438,6 +9511,8 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
         await tester.pumpAndSettle();
         expect(find.text('@reviewer'), findsNothing);
 
@@ -9509,15 +9584,21 @@ void main() {
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
         await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
 
         // First tap adds claim; second tap toggles claim off with remove=true.
-        await tester.tap(find.widgetWithText(ActionChip, '+claim').first);
+        await tester.tap(find.text('Tag').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Claim task').last);
         await tester.pumpAndSettle();
         expect(client.chatSignalCalls.length, 1);
         expect(client.chatSignalCalls.last.remove, isFalse);
         expect(client.chatSignalCalls.last.exclusiveClaim, isTrue);
 
-        await tester.tap(find.widgetWithText(ActionChip, '+claim').first);
+        await tester.tap(find.text('Tag').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Claim task').last);
         await tester.pumpAndSettle();
         expect(client.chatSignalCalls.length, 2);
         expect(client.chatSignalCalls.last.remove, isTrue);
@@ -9534,10 +9615,12 @@ void main() {
         await tester.pumpAndSettle();
 
         // Toggle signal while viewing search hits updates the search card directly.
-        await tester.tap(find.widgetWithText(ActionChip, '+claim').first);
+        await tester.tap(find.text('Tag').first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Claim task').last);
         await tester.pumpAndSettle();
         expect(client.chatSignalCalls.length, 3);
-        expect(find.text('claim @human'), findsOneWidget);
+        expect(find.text('Claimed @human'), findsOneWidget);
 
         final markReadBefore = client.chatMarkReadCalls.length;
         final liveMsg = <String, dynamic>{
@@ -9594,6 +9677,8 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
         await tester.pumpAndSettle();
 
         client.chatMarkReadOverride = (ch, lastReadId) => {
@@ -9666,6 +9751,8 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
         await tester.pumpAndSettle();
         expect(find.text('Initial chat post'), findsOneWidget);
 
@@ -9747,6 +9834,8 @@ void main() {
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
         await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
 
         final markReadCallsBefore = client.chatMarkReadCalls.length;
         // Daemon stops thread cursor at id=5 because sibling thread B has an unread reply at id=9,
@@ -9825,6 +9914,8 @@ void main() {
 
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
         await tester.pumpAndSettle();
+        await tester.tap(find.text('general').first);
+        await tester.pumpAndSettle();
 
         await tester.tap(find.byTooltip('Search chat'));
         await tester.pump();
@@ -9854,6 +9945,64 @@ void main() {
         await tester.tap(find.byIcon(Icons.forum_outlined).first);
         await tester.pumpAndSettle();
         expect(find.widgetWithText(TextButton, 'Clear'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'live agent activity and telemetry update #activity feed and Review jumps to session',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        SharedPreferences.setMockInitialValues({});
+
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.forum_outlined).first);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsOneWidget);
+
+        client.emitAgentTelemetryUpdated({
+          'session_id': 'flutter-spike',
+          'agent_kind': 'claude',
+          'model': 'claude-sonnet-4-6',
+          'work_state': 'waiting_approval',
+          'current_tool': 'run_command',
+          'active_subagents': <String>[],
+          'input_tokens': 12000,
+          'output_tokens': 3400,
+          'cache_read_tokens': 0,
+          'cache_creation_tokens': 0,
+          'context_used_tokens': 15400,
+          'context_window_tokens': 200000,
+          'estimated_cost_usd_micros': 125000,
+          'pending_approval_reason': 'Run cargo test',
+          'last_event_ms': 2000,
+        });
+        client.emitAgentActivityEvent({
+          'id': 42,
+          'timestamp_ms': 2000,
+          'session_id': 'flutter-spike',
+          'agent_kind': 'claude',
+          'kind': 'judge_ask',
+          'tool_name': 'run_command',
+          'summary': 'Asked permission to run cargo test',
+          'decision': 'ask',
+        });
+        await tester.pumpAndSettle();
+
+        expect(find.text('Asked permission to run cargo test'), findsOneWidget);
+        expect(find.text('Waiting Approval'), findsOneWidget);
+        expect(find.textContaining('claude-sonnet-4-6'), findsOneWidget);
+        final reviewButton = find.widgetWithText(FilledButton, 'Review');
+        expect(reviewButton, findsOneWidget);
+
+        await tester.tap(reviewButton);
+        await tester.pumpAndSettle();
+        expect(find.byType(ChatWorkspace), findsNothing);
       },
     );
   });
