@@ -144,11 +144,18 @@ void main() {
 
       state = reduceAgentActivity(
         state,
+        const AgentOfficeRenderModeSelected(OfficeRenderMode.mode2d),
+      );
+      expect(state.officeRenderMode, OfficeRenderMode.mode2d);
+
+      state = reduceAgentActivity(
+        state,
         const AgentOfficeSessionSelected('s2'),
       );
       state = reduceAgentActivity(state, const AgentActivityCleared());
       expect(state.viewMode, AgentActivityViewMode.feed);
       expect(state.selectedOfficeSessionId, isNull);
+      expect(state.officeRenderMode, OfficeRenderMode.mode3d);
     },
   );
 

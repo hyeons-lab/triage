@@ -1,0 +1,138 @@
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:triage_client/models/agent_activity.dart';
+import 'package:triage_client/state/agent_activity_store.dart';
+import 'package:triage_client/widgets/office_3d_texture_view.dart';
+import 'package:triage_client/widgets/virtual_office_view.dart';
+
+void main() {
+  testWidgets(
+    'Office3DTextureView drives create, updateState, orbit, hitTest, 3D/2D toggle, and dispose',
+    (tester) async {
+      final calls = <MethodCall>[];
+      const channel = MethodChannel('triage/office_3d_texture_test');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'create':
+            return <String, dynamic>{'available': true, 'textureId': 7};
+          case 'hitTest':
+            return 's1';
+          default:
+            return null;
+        }
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final store = AgentActivityStore();
+      store.dispatch(
+        const AgentActivitySeeded(
+          events: [
+            AgentActivityEventVm(
+              id: 1,
+              timestampMs: 1000,
+              sessionId: 's1',
+              agentKind: 'claude',
+              kind: 'tool_use',
+              toolName: 'edit_file',
+              summary: 'Editing widget',
+            ),
+          ],
+          telemetry: [
+            SessionAgentTelemetryVm(
+              sessionId: 's1',
+              agentKind: 'claude',
+              model: 'claude-sonnet-4-6',
+              workState: 'running_tool',
+              currentTool: 'edit_file',
+              contextUsedTokens: 80000,
+              contextWindowTokens: 200000,
+              lastEventMs: 1000,
+            ),
+          ],
+        ),
+      );
+      addTearDown(store.dispose);
+
+      final controller = Office3DTextureController(channel: channel);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {'s1': 'triage / 3d'},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+              enable3d: true,
+              controller3d: controller,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.byType(Texture), findsOneWidget);
+      final texture = tester.widget<Texture>(find.byType(Texture));
+      expect(texture.textureId, 7);
+      expect(calls.any((c) => c.method == 'create'), isTrue);
+      final updateCall = calls.firstWhere((c) => c.method == 'updateState');
+      final decoded =
+          jsonDecode((updateCall.arguments as Map)['json'] as String)
+              as Map<String, dynamic>;
+      expect(decoded['sky_phase'], 'day');
+      expect((decoded['desks'] as List).single['monitor_count'], 2);
+
+      // Deliver label projections from native callback.
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(
+          MethodCall('labelsUpdated', <String, dynamic>{
+            'width': 800,
+            'height': 600,
+            'labels': jsonEncode([
+              {
+                'kind': 'session',
+                'session_id': 's1',
+                'text': 'triage / 3d',
+                'bubble': 'edit_file',
+                'x': 400.0,
+                'y': 300.0,
+                'waiting': false,
+                'selected': false,
+                'error': false,
+              },
+            ]),
+          }),
+        ),
+        (_) {},
+      );
+      await tester.pump();
+
+      // Tap selects s1 via native hitTest (after double-tap disambiguation) -> opens Desk Inspector Card.
+      await tester.tap(find.byType(Texture));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(store.value.selectedOfficeSessionId, 's1');
+      expect(find.text('Jump to Terminal'), findsOneWidget);
+
+      // Toggle 3D -> 2D switches to 2D canvas and disposes native texture.
+      await tester.tap(find.text('3D'));
+      await tester.pump();
+      expect(store.value.officeRenderMode, OfficeRenderMode.mode2d);
+      expect(find.byType(Texture), findsNothing);
+      expect(calls.any((c) => c.method == 'dispose'), isTrue);
+      expect(find.text('2D'), findsOneWidget);
+    },
+  );
+}

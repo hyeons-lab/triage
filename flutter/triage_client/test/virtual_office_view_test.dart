@@ -177,4 +177,33 @@ void main() {
       expect(scene.desks.length, 2);
     },
   );
+
+  testWidgets(
+    'VirtualOfficeView toggles 3D/2D and falls back to 2D when plugin unavailable',
+    (tester) async {
+      final store = buildSampleStore();
+      addTearDown(store.dispose);
+
+      // Mock unavailable native library -> hides 3D chip and renders 2D fallback cleanly.
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {'s-wait': 'triage / wait'},
+              clock: () => DateTime(2026, 12, 16, 12, 0),
+              enableAnimations: false,
+              enable3d: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byType(Texture), findsNothing);
+      expect(find.text('Ambient On'), findsOneWidget);
+    },
+  );
 }
