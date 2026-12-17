@@ -2,7 +2,7 @@
 
 use glam::{Mat4, Vec3, Vec4};
 
-use crate::scene::{OfficeWorld, ProjectedLabel, WorkerMood, floor_to_world};
+use crate::scene::{OfficeWorld, ProjectedLabel, WHITEBOARD_HIT_ID, WorkerMood};
 
 #[derive(Debug, Clone)]
 pub struct OrbitCamera {
@@ -140,12 +140,12 @@ impl OrbitCamera {
 
         if world.show_ambient_life {
             for res in &world.residents {
-                let anchor = floor_to_world(res.x, res.y, 1.35);
+                let anchor = res.current_world + Vec3::new(0.0, 1.38, 0.0);
                 if let Some((x, y)) = self.project_point(anchor, width, height) {
                     out.push(ProjectedLabel {
                         kind: "resident",
                         session_id: None,
-                        text: res.name.clone(),
+                        text: res.data.name.clone(),
                         bubble: None,
                         x,
                         y,
@@ -224,7 +224,19 @@ impl OrbitCamera {
             }
         }
 
-        best.map(|(_, id)| id)
+        if let Some((_, id)) = best {
+            return Some(id);
+        }
+
+        if let Some((wx, wy)) = self.project_point(Vec3::new(3.2, 2.34, -5.2), width, height) {
+            let dx = wx - tap_x;
+            let dy = wy - tap_y;
+            if dx * dx + dy * dy <= 68.0 * 68.0 {
+                return Some(WHITEBOARD_HIT_ID.to_string());
+            }
+        }
+
+        None
     }
 }
 
@@ -404,5 +416,18 @@ mod tests {
                 label.y
             );
         }
+    }
+
+    #[test]
+    fn hit_test_detects_whiteboard_projection() {
+        let cam = OrbitCamera::default();
+        let world = OfficeWorld::default();
+        let (wx, wy) = cam
+            .project_point(Vec3::new(3.2, 2.34, -5.2), 800.0, 600.0)
+            .expect("whiteboard should project");
+        assert_eq!(
+            cam.hit_test(wx, wy, 800.0, 600.0, &world).as_deref(),
+            Some(WHITEBOARD_HIT_ID)
+        );
     }
 }

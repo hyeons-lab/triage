@@ -10,6 +10,23 @@ import 'package:flutter/services.dart';
 import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/models/virtual_office_scene.dart';
 
+const String kOfficeWhiteboardHitId = '__whiteboard__';
+
+enum OfficeWeather {
+  clear('Sunny'),
+  clouds('Cloudy'),
+  rain('Rain');
+
+  const OfficeWeather(this.label);
+  final String label;
+
+  OfficeWeather get next => switch (this) {
+    OfficeWeather.clear => OfficeWeather.clouds,
+    OfficeWeather.clouds => OfficeWeather.rain,
+    OfficeWeather.rain => OfficeWeather.clear,
+  };
+}
+
 bool isPlatformOffice3dSupported() {
   return !kIsWeb &&
       (defaultTargetPlatform == TargetPlatform.macOS ||
@@ -163,6 +180,7 @@ class Office3DTextureView extends StatefulWidget {
     super.key,
     required this.scene,
     required this.showAmbientLife,
+    this.weather = OfficeWeather.clear,
     required this.resetToken,
     required this.onSelectSession,
     required this.onJumpToSession,
@@ -172,6 +190,7 @@ class Office3DTextureView extends StatefulWidget {
 
   final VirtualOfficeScene scene;
   final bool showAmbientLife;
+  final OfficeWeather weather;
   final int resetToken;
   final ValueChanged<String?> onSelectSession;
   final ValueChanged<String> onJumpToSession;
@@ -271,6 +290,7 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
     final payload = encodeOffice3dSceneJson(
       widget.scene,
       showAmbientLife: widget.showAmbientLife,
+      weather: widget.weather,
     );
     if (payload != _lastSceneJson) {
       _lastSceneJson = payload;
@@ -492,6 +512,10 @@ class _ProjectedLabelsPainter extends CustomPainter {
       Rect.fromCenter(center: center, width: bw, height: bh),
       const Radius.circular(6),
     );
+    canvas.drawRRect(
+      rrect.shift(const Offset(0, 1.5)),
+      Paint()..color = const Color(0x66000000),
+    );
     canvas.drawRRect(rrect, Paint()..color = bg);
     canvas.drawRRect(
       rrect,
@@ -517,6 +541,7 @@ class _ProjectedLabelsPainter extends CustomPainter {
 String encodeOffice3dSceneJson(
   VirtualOfficeScene scene, {
   required bool showAmbientLife,
+  OfficeWeather weather = OfficeWeather.clear,
 }) {
   String moodName(OfficeWorkerMood m) => switch (m) {
     OfficeWorkerMood.typing => 'typing',
@@ -536,6 +561,7 @@ String encodeOffice3dSceneJson(
   };
   return jsonEncode({
     'sky_phase': scene.skyPhase.name,
+    'weather': weather.name,
     'show_ambient_life': showAmbientLife,
     'waiting_approvals': scene.whiteboard.waitingApprovals,
     'active_agents': scene.whiteboard.activeAgents,

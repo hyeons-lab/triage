@@ -233,28 +233,52 @@ impl SceneDrawResources {
         let aspect = targets.width as f32 / targets.height.max(1) as f32;
         let vp = camera.view_proj(aspect);
         let eye = camera.eye_position();
-        let (ambient_rgb, key_intensity) = match world.sky_phase {
-            SkyPhase::Dawn => ([0.55, 0.45, 0.58, 0.50], 0.85),
-            SkyPhase::Day => ([0.55, 0.72, 0.82, 0.55], 1.05),
-            SkyPhase::Sunset => ([0.78, 0.52, 0.42, 0.48], 0.90),
-            SkyPhase::Night => ([0.24, 0.34, 0.48, 0.38], 0.48),
+        let (ambient_rgb, key_dir, key_intensity, sun_tint, clear_rgb) = match world.sky_phase {
+            SkyPhase::Dawn => (
+                [0.64, 0.50, 0.56, 0.56],
+                [-0.35, 0.82, 0.55],
+                0.85,
+                [0.98, 0.78, 0.74],
+                (0.13, 0.12, 0.15),
+            ),
+            SkyPhase::Day => (
+                [0.70, 0.76, 0.82, 0.62],
+                [-0.30, 0.88, 0.52],
+                1.05,
+                [1.0, 0.95, 0.86],
+                (0.13, 0.14, 0.15),
+            ),
+            SkyPhase::Sunset => (
+                [0.82, 0.55, 0.44, 0.54],
+                [-0.42, 0.72, 0.58],
+                0.95,
+                [1.0, 0.68, 0.46],
+                (0.15, 0.11, 0.12),
+            ),
+            SkyPhase::Night => (
+                [0.32, 0.40, 0.56, 0.46],
+                [-0.25, 0.85, 0.50],
+                0.42,
+                [0.58, 0.70, 0.94],
+                (0.07, 0.09, 0.12),
+            ),
         };
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
             ambient_color: ambient_rgb,
-            key_dir_and_intensity: [0.55, 0.85, 0.45, key_intensity],
+            key_dir_and_intensity: [key_dir[0], key_dir[1], key_dir[2], key_intensity],
             lounge_light_pos: [
                 -4.4,
                 2.5,
                 2.0,
                 if world.waiting_approvals > 0 {
-                    1.8
+                    1.95
                 } else {
-                    0.45
+                    0.85
                 },
             ],
-            time_and_flags: [world.elapsed, 0.0, 0.0, 0.0],
+            time_and_flags: [world.elapsed, sun_tint[0], sun_tint[1], sun_tint[2]],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -272,9 +296,9 @@ impl SceneDrawResources {
                 resolve_target: targets.resolve_view,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.059,
-                        g: 0.082,
-                        b: 0.090,
+                        r: clear_rgb.0,
+                        g: clear_rgb.1,
+                        b: clear_rgb.2,
                         a: 1.0,
                     }),
                     store: color_store,

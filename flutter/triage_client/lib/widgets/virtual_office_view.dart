@@ -38,6 +38,8 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
   final Map<String, Offset> _lerpedWorkerPositions = <String, Offset>{};
   bool _showAmbientLife = true;
   bool _native3dUnavailable = false;
+  bool _showWhiteboardCard = false;
+  OfficeWeather _weather = OfficeWeather.clear;
   int _cameraResetToken = 0;
 
   bool _canAttempt3d() {
@@ -166,7 +168,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
             canUse3d && state.officeRenderMode == OfficeRenderMode.mode3d;
 
         return Container(
-          color: const Color(0xff0f1517),
+          color: const Color(0xff1b1917),
           child: Stack(
             children: [
               Positioned.fill(
@@ -174,11 +176,24 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                     ? Office3DTextureView(
                         scene: scene,
                         showAmbientLife: _showAmbientLife,
+                        weather: _weather,
                         resetToken: _cameraResetToken,
                         controller: widget.controller3d,
-                        onSelectSession: (id) => widget.store.dispatch(
-                          AgentOfficeSessionSelected(id),
-                        ),
+                        onSelectSession: (id) {
+                          if (id == kOfficeWhiteboardHitId) {
+                            widget.store.dispatch(
+                              const AgentOfficeSessionSelected(null),
+                            );
+                            if (mounted) {
+                              setState(() => _showWhiteboardCard = true);
+                            }
+                            return;
+                          }
+                          if (_showWhiteboardCard && mounted) {
+                            setState(() => _showWhiteboardCard = false);
+                          }
+                          widget.store.dispatch(AgentOfficeSessionSelected(id));
+                        },
                         onJumpToSession: (id) => widget.store.dispatch(
                           AgentActivityJumpToSessionRequested(id),
                         ),
@@ -264,6 +279,35 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                       ),
                       const SizedBox(width: 6),
                     ],
+                    if (show3d) ...[
+                      _OfficeOverlayChip(
+                        icon: switch (_weather) {
+                          OfficeWeather.clear => Icons.wb_sunny_outlined,
+                          OfficeWeather.clouds => Icons.cloud_outlined,
+                          OfficeWeather.rain => Icons.grain,
+                        },
+                        label: _weather.label,
+                        active: _weather != OfficeWeather.clear,
+                        onTap: () => setState(() => _weather = _weather.next),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    _OfficeOverlayChip(
+                      icon: Icons.analytics_outlined,
+                      label: 'Board',
+                      active: _showWhiteboardCard,
+                      onTap: () {
+                        if (!_showWhiteboardCard) {
+                          widget.store.dispatch(
+                            const AgentOfficeSessionSelected(null),
+                          );
+                        }
+                        setState(
+                          () => _showWhiteboardCard = !_showWhiteboardCard,
+                        );
+                      },
+                    ),
+                    const SizedBox(width: 6),
                     _OfficeOverlayChip(
                       icon: Icons.pets_outlined,
                       label: _showAmbientLife ? 'Ambient On' : 'Ambient Off',
@@ -280,7 +324,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                   ],
                 ),
               ),
-              if (scene.desks.isEmpty)
+              if (scene.desks.isEmpty && !_showWhiteboardCard)
                 Positioned(
                   left: 12,
                   bottom: 12,
@@ -300,7 +344,9 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                     ),
                   ),
                 ),
-              if (selectedDesk == null && waitingDesk != null)
+              if (selectedDesk == null &&
+                  waitingDesk != null &&
+                  !_showWhiteboardCard)
                 Positioned(
                   left: 12,
                   bottom: 12,
@@ -335,6 +381,32 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                           AgentActivityJumpToSessionRequested(
                             selectedDesk.sessionId,
                           ),
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              else if (_showWhiteboardCard)
+                Positioned(
+                  left: 12,
+                  right: 12,
+                  bottom: 12,
+                  child: Align(
+                    alignment: Alignment.bottomLeft,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 480),
+                      child: _WhiteboardBreakdownCard(
+                        scene: scene,
+                        onClose: () =>
+                            setState(() => _showWhiteboardCard = false),
+                        onSelectDesk: (sessionId) {
+                          setState(() => _showWhiteboardCard = false);
+                          widget.store.dispatch(
+                            AgentOfficeSessionSelected(sessionId),
+                          );
+                        },
+                        onJumpToSession: (sessionId) => widget.store.dispatch(
+                          AgentActivityJumpToSessionRequested(sessionId),
                         ),
                       ),
                     ),
@@ -734,6 +806,134 @@ class _DeskInspectorCard extends StatelessWidget {
                     style: const TextStyle(
                       fontSize: 10,
                       color: Color(0xff9eb0b3),
+                    ),
+                  ),
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _WhiteboardBreakdownCard extends StatelessWidget {
+  const _WhiteboardBreakdownCard({
+    required this.scene,
+    required this.onClose,
+    required this.onSelectDesk,
+    required this.onJumpToSession,
+  });
+
+  final VirtualOfficeScene scene;
+  final VoidCallback onClose;
+  final ValueChanged<String> onSelectDesk;
+  final ValueChanged<String> onJumpToSession;
+
+  @override
+  Widget build(BuildContext context) {
+    final wb = scene.whiteboard;
+    return Material(
+      color: const Color(0xf41a1816),
+      borderRadius: BorderRadius.circular(12),
+      elevation: 8,
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xff7fd1c7), width: 1.1),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.analytics_outlined,
+                  size: 16,
+                  color: Color(0xff7fd1c7),
+                ),
+                const SizedBox(width: 6),
+                const Expanded(
+                  child: Text(
+                    'Office Whiteboard',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xfff2ede6),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Close whiteboard',
+                  iconSize: 16,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 26,
+                    minHeight: 26,
+                  ),
+                  onPressed: onClose,
+                  icon: const Icon(Icons.close, color: Color(0xffa69e94)),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Active ${wb.activeAgents}  |  Waiting ${wb.waitingApprovals}  |  '
+              '${formatCompactTokens(wb.totalTokens)} tok  |  '
+              '${formatUsdMicros(wb.totalCostUsdMicros)}',
+              style: const TextStyle(fontSize: 11, color: Color(0xffc9c0b5)),
+            ),
+            if (scene.desks.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              const Divider(height: 1, color: Color(0xff2e2a26)),
+              const SizedBox(height: 6),
+              for (final desk in scene.desks.take(4))
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: () => onSelectDesk(desk.sessionId),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 3,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              desk.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xffe6dfd5),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            '${formatCompactTokens(desk.totalTokens)} tok  '
+                            '${formatUsdMicros(desk.estimatedCostUsdMicros)}',
+                            style: const TextStyle(
+                              fontSize: 10,
+                              color: Color(0xff9bb0b3),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          GestureDetector(
+                            onTap: () => onJumpToSession(desk.sessionId),
+                            child: const Icon(
+                              Icons.open_in_new,
+                              size: 13,
+                              color: Color(0xff7fd1c7),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),

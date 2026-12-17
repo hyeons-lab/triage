@@ -216,6 +216,94 @@ void main() {
     },
   );
 
+  testWidgets(
+    'Weather chip cycles weather payload and tapping whiteboard opens breakdown card',
+    (tester) async {
+      final updateJsons = <Map<String, dynamic>>[];
+      const channel = MethodChannel('triage/office_3d_agentopia_test');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        switch (call.method) {
+          case 'create':
+            return <String, dynamic>{'available': true, 'textureId': 11};
+          case 'updateState':
+            updateJsons.add(
+              jsonDecode((call.arguments as Map)['json'] as String)
+                  as Map<String, dynamic>,
+            );
+            return null;
+          case 'hitTest':
+            return kOfficeWhiteboardHitId;
+          default:
+            return null;
+        }
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final store = AgentActivityStore();
+      store.dispatch(
+        const AgentActivitySeeded(
+          events: [],
+          telemetry: [
+            SessionAgentTelemetryVm(
+              sessionId: 's1',
+              agentKind: 'claude',
+              model: 'claude-sonnet-4-6',
+              workState: 'running_tool',
+              inputTokens: 1000,
+              outputTokens: 500,
+              estimatedCostUsdMicros: 25000,
+              lastEventMs: 1000,
+            ),
+          ],
+        ),
+      );
+      addTearDown(store.dispose);
+
+      final controller = Office3DTextureController(channel: channel);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {'s1': 'triage / loft'},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+              enable3d: true,
+              controller3d: controller,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(updateJsons.last['weather'], 'clear');
+
+      await tester.tap(find.text('Sunny'));
+      await tester.pump();
+      expect(find.text('Cloudy'), findsOneWidget);
+      expect(updateJsons.last['weather'], 'clouds');
+
+      await tester.tap(find.text('Cloudy'));
+      await tester.pump();
+      expect(find.text('Rain'), findsOneWidget);
+      expect(updateJsons.last['weather'], 'rain');
+
+      // Tap texture -> hitTest returns __whiteboard__ -> opens Office Whiteboard card.
+      await tester.tap(find.byType(Texture));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('Office Whiteboard'), findsOneWidget);
+      expect(find.text('triage / loft'), findsOneWidget);
+    },
+  );
+
   test('isPlatformOffice3dSupported enables macOS and Android only', () {
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
 

@@ -3,6 +3,17 @@
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
+pub const OFFICE_DOOR_POS: Vec3 = Vec3::new(-6.6, 0.0, -2.5);
+pub const WHITEBOARD_HIT_ID: &str = "__whiteboard__";
+
+const RESIDENT_WAYPOINTS: [Vec3; 5] = [
+    Vec3::new(4.8, 0.0, -2.2),
+    Vec3::new(3.2, 0.0, -3.5),
+    Vec3::new(-5.6, 0.0, -3.8),
+    Vec3::new(-2.8, 0.0, 2.2),
+    Vec3::new(1.5, 0.0, 3.2),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkyPhase {
@@ -11,6 +22,15 @@ pub enum SkyPhase {
     Day,
     Sunset,
     Night,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeatherKind {
+    #[default]
+    Clear,
+    Clouds,
+    Rain,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -80,6 +100,8 @@ pub struct ResidentInput {
 pub struct OfficeSceneInput {
     #[serde(default)]
     pub sky_phase: SkyPhase,
+    #[serde(default)]
+    pub weather: WeatherKind,
     #[serde(default = "default_true")]
     pub show_ambient_life: bool,
     #[serde(default)]
@@ -99,11 +121,33 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone)]
+pub struct SubagentEntity {
+    pub name: String,
+    pub current_world: Vec3,
+    pub target_world: Vec3,
+    pub facing_yaw: f32,
+    pub is_walking: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct DeskEntity {
     pub data: DeskInput,
     pub desk_world: Vec3,
     pub current_worker_world: Vec3,
     pub target_worker_world: Vec3,
+    pub facing_yaw: f32,
+    pub is_walking: bool,
+    pub subagents: Vec<SubagentEntity>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResidentEntity {
+    pub data: ResidentInput,
+    pub current_world: Vec3,
+    pub waypoint_index: usize,
+    pub facing_yaw: f32,
+    pub is_walking: bool,
+    pub pause_remaining: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,12 +176,13 @@ pub fn floor_to_world(nx: f32, ny: f32, y: f32) -> Vec3 {
 #[derive(Debug)]
 pub struct OfficeWorld {
     pub sky_phase: SkyPhase,
+    pub weather: WeatherKind,
     pub show_ambient_life: bool,
     pub waiting_approvals: u32,
     pub active_agents: u32,
     pub whiteboard_metrics: Option<String>,
     pub desks: Vec<DeskEntity>,
-    pub residents: Vec<ResidentInput>,
+    pub residents: Vec<ResidentEntity>,
     pub elapsed: f32,
 }
 
@@ -145,6 +190,7 @@ impl Default for OfficeWorld {
     fn default() -> Self {
         Self {
             sky_phase: SkyPhase::Day,
+            weather: WeatherKind::Clear,
             show_ambient_life: true,
             waiting_approvals: 0,
             active_agents: 0,
@@ -159,27 +205,87 @@ impl Default for OfficeWorld {
 impl OfficeWorld {
     pub fn apply_input(&mut self, input: OfficeSceneInput) {
         self.sky_phase = input.sky_phase;
+        self.weather = input.weather;
         self.show_ambient_life = input.show_ambient_life;
         self.waiting_approvals = input.waiting_approvals;
         self.active_agents = input.active_agents;
         self.whiteboard_metrics = input.whiteboard_metrics;
-        self.residents = input.residents;
+
+        let mut next_residents = Vec::with_capacity(input.residents.len());
+        for (idx, res) in input.residents.into_iter().enumerate() {
+            if let Some(existing) = self.residents.iter().find(|r| r.data.id == res.id) {
+                next_residents.push(ResidentEntity {
+                    data: res,
+                    current_world: existing.current_world,
+                    waypoint_index: existing.waypoint_index,
+                    facing_yaw: existing.facing_yaw,
+                    is_walking: existing.is_walking,
+                    pause_remaining: existing.pause_remaining,
+                });
+            } else {
+                let start = floor_to_world(res.x, res.y, 0.0);
+                let waypoint_index = idx % RESIDENT_WAYPOINTS.len();
+                next_residents.push(ResidentEntity {
+                    data: res,
+                    current_world: start,
+                    waypoint_index,
+                    facing_yaw: 0.2,
+                    is_walking: true,
+                    pause_remaining: 0.0,
+                });
+            }
+        }
+        self.residents = next_residents;
 
         let mut next_desks = Vec::with_capacity(input.desks.len());
         for desk in input.desks {
             let desk_world = floor_to_world(desk.desk_x, desk.desk_y, 0.0);
             let target_worker_world = floor_to_world(desk.worker_x, desk.worker_y, 0.0);
-            let prev_pos = self
+            let existing = self
                 .desks
                 .iter()
-                .find(|existing| existing.data.session_id == desk.session_id)
-                .map(|existing| existing.current_worker_world)
+                .find(|d| d.data.session_id == desk.session_id);
+            let prev_pos = existing
+                .map(|d| d.current_worker_world)
                 .unwrap_or(target_worker_world);
+            let resting_yaw = if desk.mood == WorkerMood::WaitingApproval {
+                -1.25
+            } else {
+                std::f32::consts::PI
+            };
+            let facing_yaw = existing.map(|d| d.facing_yaw).unwrap_or(resting_yaw);
+            let is_walking = prev_pos.distance_squared(target_worker_world) > 0.0004;
+
+            let mut subagents = Vec::with_capacity(desk.active_subagents.len().min(3));
+            for (idx, sub_name) in desk.active_subagents.iter().take(3).enumerate() {
+                let target = desk_world + Vec3::new(1.18 + (idx as f32) * 0.46, 0.0, 0.42);
+                let prev_sub =
+                    existing.and_then(|d| d.subagents.iter().find(|s| s.name == *sub_name));
+                let cur = prev_sub.map(|s| s.current_world).unwrap_or(OFFICE_DOOR_POS);
+                let delta = target - cur;
+                let moving = delta.length_squared() > 0.0004;
+                let yaw = if moving {
+                    delta.x.atan2(delta.z)
+                } else {
+                    std::f32::consts::PI
+                };
+                subagents.push(SubagentEntity {
+                    name: sub_name.clone(),
+                    current_world: cur,
+                    target_world: target,
+                    facing_yaw: yaw,
+                    is_walking: moving,
+                });
+            }
+
             next_desks.push(DeskEntity {
                 data: desk,
                 desk_world,
                 current_worker_world: prev_pos,
                 target_worker_world,
+                facing_yaw,
+                is_walking,
+                subagents,
             });
         }
         self.desks = next_desks;
@@ -188,30 +294,104 @@ impl OfficeWorld {
     pub fn step(&mut self, dt: f32) -> bool {
         let clamped_dt = dt.clamp(0.0, 0.1);
         self.elapsed += clamped_dt;
-        let alpha = (clamped_dt * 6.5).clamp(0.0, 1.0);
+        let max_step = 3.2 * clamped_dt;
+        let sub_step = 2.9 * clamped_dt;
+        let resident_step = 1.15 * clamped_dt;
         let mut moved = false;
+
         for desk in &mut self.desks {
-            if desk
-                .current_worker_world
-                .distance_squared(desk.target_worker_world)
-                > 0.0002
-            {
-                desk.current_worker_world = desk
-                    .current_worker_world
-                    .lerp(desk.target_worker_world, alpha);
+            let resting_yaw = if desk.data.mood == WorkerMood::WaitingApproval {
+                -1.25
+            } else {
+                std::f32::consts::PI
+            };
+            if advance_toward(
+                &mut desk.current_worker_world,
+                desk.target_worker_world,
+                max_step,
+                &mut desk.facing_yaw,
+            ) {
+                desk.is_walking = true;
                 moved = true;
             } else {
-                desk.current_worker_world = desk.target_worker_world;
+                desk.is_walking = false;
+                desk.facing_yaw = resting_yaw;
+            }
+
+            for sub in &mut desk.subagents {
+                if advance_toward(
+                    &mut sub.current_world,
+                    sub.target_world,
+                    sub_step,
+                    &mut sub.facing_yaw,
+                ) {
+                    sub.is_walking = true;
+                    moved = true;
+                } else {
+                    sub.is_walking = false;
+                    sub.facing_yaw = std::f32::consts::PI;
+                }
+            }
+        }
+
+        for (idx, res) in self.residents.iter_mut().enumerate() {
+            if res.pause_remaining > 0.0 {
+                res.pause_remaining = (res.pause_remaining - clamped_dt).max(0.0);
+                res.is_walking = false;
+                continue;
+            }
+            let target = RESIDENT_WAYPOINTS[res.waypoint_index % RESIDENT_WAYPOINTS.len()];
+            if advance_toward(
+                &mut res.current_world,
+                target,
+                resident_step,
+                &mut res.facing_yaw,
+            ) {
+                res.is_walking = true;
+                moved = true;
+            } else {
+                res.is_walking = false;
+                res.pause_remaining = 2.2 + ((idx % 3) as f32) * 0.9;
+                res.waypoint_index =
+                    (res.waypoint_index + 1 + (idx % 2)) % RESIDENT_WAYPOINTS.len();
             }
         }
         moved
     }
 
-    pub fn cat_world_position(&self) -> Vec3 {
-        let phase = (self.elapsed * 0.42).sin() * 0.5 + 0.5;
-        let x = -4.9 + phase * 2.1;
-        let z = 3.2 + (self.elapsed * 0.85).cos() * 0.25;
-        Vec3::new(x, 0.0, z)
+    pub fn cat_world_position(&self) -> (Vec3, f32) {
+        let t = self.elapsed * 0.36;
+        let x = -4.2 + t.sin() * 1.35;
+        let z = 3.25 + (t * 1.6).cos() * 0.35;
+        let dx = t.cos() * 1.35 * 0.36;
+        let dz = -(t * 1.6).sin() * 0.35 * 0.36 * 1.6;
+        (Vec3::new(x, 0.0, z), dx.atan2(dz))
+    }
+
+    pub fn dog_world_position(&self) -> (Vec3, f32) {
+        let t = self.elapsed * 0.44 + 1.1;
+        let x = 2.4 + t.cos() * 2.1;
+        let z = 1.95 + (t * 1.2).sin() * 0.95;
+        let dx = -t.sin() * 2.1 * 0.44;
+        let dz = (t * 1.2).cos() * 0.95 * 0.44 * 1.2;
+        (Vec3::new(x, 0.0, z), dx.atan2(dz))
+    }
+}
+
+fn advance_toward(cur: &mut Vec3, target: Vec3, max_step: f32, yaw: &mut f32) -> bool {
+    let delta = target - *cur;
+    let dist = delta.length();
+    if dist <= 0.015 {
+        *cur = target;
+        return false;
+    }
+    *yaw = delta.x.atan2(delta.z);
+    if dist <= max_step {
+        *cur = target;
+        false
+    } else {
+        *cur += delta * (max_step / dist);
+        true
     }
 }
 
@@ -263,5 +443,36 @@ mod tests {
         assert_eq!(world.desks[0].current_worker_world, start);
         assert!(world.step(0.05));
         assert!(world.desks[0].current_worker_world.x < start.x);
+    }
+
+    #[test]
+    fn new_subagents_enter_through_office_door_and_walk_to_desk() {
+        let mut world = OfficeWorld::default();
+        world.apply_input(OfficeSceneInput {
+            desks: vec![DeskInput {
+                session_id: "s1".to_string(),
+                label: "triage / lead".to_string(),
+                agent_kind: Some("claude".to_string()),
+                mood: WorkerMood::Typing,
+                tool_kind: ToolKind::Edit,
+                bubble_text: None,
+                context_fill: 0.3,
+                monitor_count: 1,
+                active_subagents: vec!["helper-a".to_string()],
+                desk_x: 0.6,
+                desk_y: 0.5,
+                worker_x: 0.6,
+                worker_y: 0.56,
+                is_selected: false,
+            }],
+            ..Default::default()
+        });
+        let sub = &world.desks[0].subagents[0];
+        assert_eq!(sub.current_world, OFFICE_DOOR_POS);
+        assert!(sub.is_walking);
+
+        world.step(0.08);
+        let moved_sub = &world.desks[0].subagents[0];
+        assert!(moved_sub.current_world.x > OFFICE_DOOR_POS.x);
     }
 }

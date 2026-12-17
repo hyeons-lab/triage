@@ -227,6 +227,7 @@ impl AndroidOfficeRuntime {
                                     snap_world.desks = world.desks.clone();
                                     snap_world.residents = world.residents.clone();
                                     snap_world.sky_phase = world.sky_phase;
+                                    snap_world.weather = world.weather;
                                     snap_world.show_ambient_life = world.show_ambient_life;
                                     snap_world.waiting_approvals = world.waiting_approvals;
                                     snap_world.active_agents = world.active_agents;
