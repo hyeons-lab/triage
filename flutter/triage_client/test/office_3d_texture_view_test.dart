@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -135,4 +137,17 @@ void main() {
       expect(find.text('2D'), findsOneWidget);
     },
   );
+
+  test('isPlatformOffice3dSupported enables macOS and Android only', () {
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    expect(isPlatformOffice3dSupported(), isTrue);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    expect(isPlatformOffice3dSupported(), isTrue);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    expect(isPlatformOffice3dSupported(), isFalse);
+  });
 }

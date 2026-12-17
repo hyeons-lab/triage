@@ -10,7 +10,9 @@ import 'package:flutter/services.dart';
 import 'package:triage_client/models/virtual_office_scene.dart';
 
 bool isPlatformOffice3dSupported() {
-  return !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+  return !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.android);
 }
 
 class Office3DProjectedLabel {
