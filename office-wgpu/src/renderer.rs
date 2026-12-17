@@ -21,22 +21,15 @@ struct Uniforms {
     time_and_flags: [f32; 4],
 }
 
-struct RenderTargets {
-    width: u32,
-    height: u32,
-    padded_bytes_per_row: u32,
-    _msaa_texture: wgpu::Texture,
-    msaa_view: wgpu::TextureView,
-    resolve_texture: wgpu::Texture,
-    resolve_view: wgpu::TextureView,
-    _depth_texture: wgpu::Texture,
-    depth_view: wgpu::TextureView,
-    staging_buffer: wgpu::Buffer,
+pub(crate) struct PassTargets<'a> {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) color_view: &'a wgpu::TextureView,
+    pub(crate) resolve_view: Option<&'a wgpu::TextureView>,
+    pub(crate) depth_view: &'a wgpu::TextureView,
 }
 
-pub struct OffscreenWgpuRenderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+pub(crate) struct SceneDrawResources {
     pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
@@ -44,33 +37,15 @@ pub struct OffscreenWgpuRenderer {
     vertex_capacity: usize,
     index_buffer: wgpu::Buffer,
     index_capacity: usize,
-    targets: RenderTargets,
     mesh_scratch: OfficeMeshData,
 }
 
-impl OffscreenWgpuRenderer {
-    pub fn new(width: u32, height: u32) -> Result<Self, String> {
-        let (safe_w, safe_h) = clamp_dimensions(width, height);
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| format!("failed to acquire wgpu adapter: {e}"))?;
-
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("triage_office_wgpu_device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-            default_queue: wgpu::QueueDescriptor::default(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        }))
-        .map_err(|e| format!("failed to create wgpu device: {e}"))?;
-
+impl SceneDrawResources {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("office_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/office.wgsl").into()),
@@ -151,7 +126,7 @@ impl OffscreenWgpuRenderer {
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                    format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -173,7 +148,7 @@ impl OffscreenWgpuRenderer {
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState {
-                count: MSAA_SAMPLE_COUNT,
+                count: sample_count,
                 mask: !0,
                 alpha_to_coverage_enabled: false,
             },
@@ -194,11 +169,7 @@ impl OffscreenWgpuRenderer {
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         });
 
-        let targets = create_targets(&device, safe_w, safe_h);
-
-        Ok(Self {
-            device,
-            queue,
+        Self {
             pipeline,
             uniform_buffer,
             uniform_bind_group,
@@ -206,39 +177,26 @@ impl OffscreenWgpuRenderer {
             vertex_capacity: initial_v_cap,
             index_buffer,
             index_capacity: initial_i_cap,
-            targets,
             mesh_scratch: OfficeMeshData::default(),
-        })
-    }
-
-    pub fn dimensions(&self) -> (u32, u32) {
-        (self.targets.width, self.targets.height)
-    }
-
-    pub fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
         }
-        let (safe_w, safe_h) = clamp_dimensions(width, height);
-        if safe_w == self.targets.width && safe_h == self.targets.height {
-            return;
-        }
-        self.targets = create_targets(&self.device, safe_w, safe_h);
     }
 
-    pub fn render_frame(
+    pub(crate) fn encode_pass(
         &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         world: &OfficeWorld,
         camera: &OrbitCamera,
-        out_bgra: &mut Vec<u8>,
-    ) -> Result<(), String> {
+        targets: &PassTargets<'_>,
+    ) {
         build_office_mesh(world, &mut self.mesh_scratch);
         let vert_count = self.mesh_scratch.vertices.len();
         let idx_count = self.mesh_scratch.indices.len();
 
         if vert_count > self.vertex_capacity {
             let next_cap = vert_count.next_power_of_two();
-            self.vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("office_vb_resized"),
                 size: (next_cap * std::mem::size_of::<Vertex>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
@@ -248,7 +206,7 @@ impl OffscreenWgpuRenderer {
         }
         if idx_count > self.index_capacity {
             let next_cap = idx_count.next_power_of_two();
-            self.index_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("office_ib_resized"),
                 size: (next_cap * std::mem::size_of::<u32>()) as u64,
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
@@ -258,21 +216,21 @@ impl OffscreenWgpuRenderer {
         }
 
         if vert_count > 0 {
-            self.queue.write_buffer(
+            queue.write_buffer(
                 &self.vertex_buffer,
                 0,
                 bytemuck::cast_slice(&self.mesh_scratch.vertices),
             );
         }
         if idx_count > 0 {
-            self.queue.write_buffer(
+            queue.write_buffer(
                 &self.index_buffer,
                 0,
                 bytemuck::cast_slice(&self.mesh_scratch.indices),
             );
         }
 
-        let aspect = self.targets.width as f32 / self.targets.height as f32;
+        let aspect = targets.width as f32 / targets.height.max(1) as f32;
         let vp = camera.view_proj(aspect);
         let eye = camera.eye_position();
         let (ambient_rgb, key_intensity) = match world.sky_phase {
@@ -298,52 +256,151 @@ impl OffscreenWgpuRenderer {
             ],
             time_and_flags: [world.elapsed, 0.0, 0.0, 0.0],
         };
-        self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
+        let color_store = if targets.resolve_view.is_some() {
+            wgpu::StoreOp::Discard
+        } else {
+            wgpu::StoreOp::Store
+        };
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("office_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: targets.color_view,
+                depth_slice: None,
+                resolve_target: targets.resolve_view,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.059,
+                        g: 0.082,
+                        b: 0.090,
+                        a: 1.0,
+                    }),
+                    store: color_store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: targets.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+        if idx_count > 0 {
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..idx_count as u32, 0, 0..1);
+        }
+    }
+}
+
+struct RenderTargets {
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    _msaa_texture: wgpu::Texture,
+    msaa_view: wgpu::TextureView,
+    resolve_texture: wgpu::Texture,
+    resolve_view: wgpu::TextureView,
+    _depth_texture: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    staging_buffer: wgpu::Buffer,
+}
+
+pub struct OffscreenWgpuRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    draw: SceneDrawResources,
+    targets: RenderTargets,
+}
+
+impl OffscreenWgpuRenderer {
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        let (safe_w, safe_h) = clamp_dimensions(width, height);
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("failed to acquire wgpu adapter: {e}"))?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("triage_office_wgpu_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            default_queue: wgpu::QueueDescriptor::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        }))
+        .map_err(|e| format!("failed to create wgpu device: {e}"))?;
+
+        let draw = SceneDrawResources::new(
+            &device,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            MSAA_SAMPLE_COUNT,
+        );
+        let targets = create_targets(&device, safe_w, safe_h);
+
+        Ok(Self {
+            device,
+            queue,
+            draw,
+            targets,
+        })
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.targets.width, self.targets.height)
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let (safe_w, safe_h) = clamp_dimensions(width, height);
+        if safe_w == self.targets.width && safe_h == self.targets.height {
+            return;
+        }
+        self.targets = create_targets(&self.device, safe_w, safe_h);
+    }
+
+    pub fn render_frame(
+        &mut self,
+        world: &OfficeWorld,
+        camera: &OrbitCamera,
+        out_bgra: &mut Vec<u8>,
+    ) -> Result<(), String> {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("office_encoder"),
             });
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("office_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.msaa_view,
-                    depth_slice: None,
-                    resolve_target: Some(&self.targets.resolve_view),
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.059,
-                            g: 0.082,
-                            b: 0.090,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Discard,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.targets.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            if idx_count > 0 {
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..idx_count as u32, 0, 0..1);
-            }
-        }
+        self.draw.encode_pass(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            world,
+            camera,
+            &PassTargets {
+                width: self.targets.width,
+                height: self.targets.height,
+                color_view: &self.targets.msaa_view,
+                resolve_view: Some(&self.targets.resolve_view),
+                depth_view: &self.targets.depth_view,
+            },
+        );
 
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -402,7 +459,7 @@ impl OffscreenWgpuRenderer {
     }
 }
 
-fn clamp_dimensions(width: u32, height: u32) -> (u32, u32) {
+pub(crate) fn clamp_dimensions(width: u32, height: u32) -> (u32, u32) {
     let mut w = width.max(64);
     let mut h = height.max(64);
     let max_edge = w.max(h);
@@ -412,6 +469,17 @@ fn clamp_dimensions(width: u32, height: u32) -> (u32, u32) {
         h = ((h as f32) * scale).round().max(64.0) as u32;
     }
     (w, h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn select_surface_format(
+    formats: &[wgpu::TextureFormat],
+) -> Option<wgpu::TextureFormat> {
+    formats
+        .iter()
+        .copied()
+        .find(|f| f.has_srgb_suffix())
+        .or_else(|| formats.first().copied())
 }
 
 fn create_targets(device: &wgpu::Device, width: u32, height: u32) -> RenderTargets {
@@ -527,5 +595,30 @@ mod tests {
         renderer.render_frame(&world, &cam, &mut pixels).unwrap();
         assert_eq!(pixels.len(), 333 * 222 * 4);
         assert!(pixels.iter().any(|&b| b > 40));
+    }
+
+    #[test]
+    fn select_surface_format_prefers_srgb_and_falls_back() {
+        assert_eq!(
+            select_surface_format(&[
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+            ]),
+            Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+        );
+        assert_eq!(
+            select_surface_format(&[wgpu::TextureFormat::Rgba8Unorm]),
+            Some(wgpu::TextureFormat::Rgba8Unorm)
+        );
+        assert_eq!(select_surface_format(&[]), None);
+    }
+
+    #[test]
+    fn clamp_dimensions_caps_max_edge_and_enforces_floor() {
+        assert_eq!(clamp_dimensions(10, 20), (64, 64));
+        let (w, h) = clamp_dimensions(2560, 1280);
+        assert_eq!(w, 1280);
+        assert_eq!(h, 640);
     }
 }

@@ -7,10 +7,26 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/models/virtual_office_scene.dart';
 
 bool isPlatformOffice3dSupported() {
-  return !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+  return !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.android);
+}
+
+(int, int) clampOffice3dDimensions(double rawW, double rawH) {
+  const int maxEdge = 1280;
+  var w = math.max(64.0, rawW.isFinite ? rawW : 800.0);
+  var h = math.max(64.0, rawH.isFinite ? rawH : 520.0);
+  final largest = math.max(w, h);
+  if (largest > maxEdge) {
+    final scale = maxEdge / largest;
+    w = math.max(64.0, w * scale);
+    h = math.max(64.0, h * scale);
+  }
+  return (w.round().clamp(64, maxEdge), h.round().clamp(64, maxEdge));
 }
 
 class Office3DProjectedLabel {
@@ -73,19 +89,37 @@ class Office3DTextureController {
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     if (call.method == 'labelsUpdated' && call.arguments is Map) {
-      final args = Map<String, dynamic>.from(call.arguments as Map);
-      final w = (args['width'] as num?)?.toInt() ?? 0;
-      final h = (args['height'] as num?)?.toInt() ?? 0;
-      final raw = args['labels']?.toString() ?? '[]';
-      final decoded = jsonDecode(raw);
-      if (decoded is List) {
-        final labels = [
-          for (final item in decoded)
-            if (item is Map)
-              Office3DProjectedLabel.fromJson(Map<String, dynamic>.from(item)),
-        ];
-        onLabelsUpdated?.call(w, h, labels);
+      _dispatchLabelsPayload(Map<String, dynamic>.from(call.arguments as Map));
+    }
+  }
+
+  Future<void> pullLatestLabels() async {
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>(
+        'latestLabels',
+      );
+      if (res != null) {
+        _dispatchLabelsPayload(res);
       }
+    } on MissingPluginException {
+      // Headless or mocked channels may not register latestLabels.
+    } on PlatformException {
+      // Ignore transient platform fetch errors.
+    }
+  }
+
+  void _dispatchLabelsPayload(Map<String, dynamic> args) {
+    final w = (args['width'] as num?)?.toInt() ?? 0;
+    final h = (args['height'] as num?)?.toInt() ?? 0;
+    final raw = args['labels']?.toString() ?? '[]';
+    final decoded = jsonDecode(raw);
+    if (decoded is List) {
+      final labels = [
+        for (final item in decoded)
+          if (item is Map)
+            Office3DProjectedLabel.fromJson(Map<String, dynamic>.from(item)),
+      ];
+      onLabelsUpdated?.call(w, h, labels);
     }
   }
 
@@ -152,6 +186,7 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
     with WidgetsBindingObserver {
   late final Office3DTextureController _controller;
   int? _textureId;
+  bool _initStarted = false;
   bool _disposed = false;
   int _lastWidth = 800;
   int _lastHeight = 520;
@@ -160,6 +195,7 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
   List<Office3DProjectedLabel> _labels = const [];
   String _lastSceneJson = '';
   double _lastScale = 1.0;
+  Timer? _labelSyncTimer;
 
   @override
   void initState() {
@@ -168,6 +204,10 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
     _controller = widget.controller ?? Office3DTextureController();
     _controller.onLabelsUpdated = (fw, fh, labels) {
       if (!mounted || _disposed) return;
+      if (labels.isNotEmpty) {
+        _labelSyncTimer?.cancel();
+        _labelSyncTimer = null;
+      }
       setState(() {
         if (fw > 0 && fh > 0) {
           _frameW = fw;
@@ -176,15 +216,11 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
         _labels = labels;
       });
     };
-    unawaited(_initTexture());
   }
 
-  Future<void> _initTexture() async {
+  Future<void> _initTexture(int width, int height) async {
     try {
-      final id = await _controller.create(
-        width: _lastWidth,
-        height: _lastHeight,
-      );
+      final id = await _controller.create(width: width, height: height);
       if (!mounted || _disposed) {
         if (id != null) {
           unawaited(_controller.disposeTexture());
@@ -197,6 +233,13 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
       }
       setState(() => _textureId = id);
       _pushScene();
+      unawaited(_controller.pullLatestLabels());
+      _labelSyncTimer?.cancel();
+      _labelSyncTimer = Timer(const Duration(milliseconds: 200), () {
+        if (mounted && !_disposed && _labels.isEmpty) {
+          unawaited(_controller.pullLatestLabels());
+        }
+      });
     } on MissingPluginException {
       if (mounted && !_disposed) widget.onUnavailable();
     } on PlatformException {
@@ -238,6 +281,8 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
   @override
   void dispose() {
     _disposed = true;
+    _labelSyncTimer?.cancel();
+    _labelSyncTimer = null;
     WidgetsBinding.instance.removeObserver(this);
     _controller.onLabelsUpdated = null;
     if (_textureId != null) {
@@ -248,20 +293,33 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
 
   @override
   Widget build(BuildContext context) {
-    final tid = _textureId;
-    if (tid == null) {
-      return const Center(
-        child: CircularProgressIndicator(color: Color(0xff7fd1c7)),
-      );
-    }
-
     final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 1.5);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final vw = math.max(64.0, constraints.maxWidth);
-        final vh = math.max(64.0, constraints.maxHeight);
-        final targetW = (vw * dpr).round().clamp(64, 1280);
-        final targetH = (vh * dpr).round().clamp(64, 1280);
+        final vw = constraints.maxWidth.isFinite
+            ? math.max(64.0, constraints.maxWidth)
+            : 800.0;
+        final vh = constraints.maxHeight.isFinite
+            ? math.max(64.0, constraints.maxHeight)
+            : 520.0;
+        final (targetW, targetH) = clampOffice3dDimensions(vw * dpr, vh * dpr);
+
+        if (!_initStarted) {
+          _initStarted = true;
+          _lastWidth = targetW;
+          _lastHeight = targetH;
+          _frameW = targetW;
+          _frameH = targetH;
+          unawaited(_initTexture(targetW, targetH));
+        }
+
+        final tid = _textureId;
+        if (tid == null) {
+          return const Center(
+            child: CircularProgressIndicator(color: Color(0xff7fd1c7)),
+          );
+        }
+
         if (targetW != _lastWidth || targetH != _lastHeight) {
           _lastWidth = targetW;
           _lastHeight = targetH;
@@ -316,12 +374,15 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
               fit: StackFit.expand,
               children: [
                 Texture(textureId: tid),
-                IgnorePointer(
-                  child: CustomPaint(
-                    painter: _ProjectedLabelsPainter(
-                      labels: _labels,
-                      frameWidth: _frameW.toDouble(),
-                      frameHeight: _frameH.toDouble(),
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: CustomPaint(
+                      size: Size(vw, vh),
+                      painter: _ProjectedLabelsPainter(
+                        labels: _labels,
+                        frameWidth: _frameW.toDouble(),
+                        frameHeight: _frameH.toDouble(),
+                      ),
                     ),
                   ),
                 ),
@@ -351,6 +412,8 @@ class _ProjectedLabelsPainter extends CustomPainter {
     final scaleX = size.width / frameWidth;
     final scaleY = size.height / frameHeight;
 
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
     for (final label in labels) {
       final sx = label.x * scaleX;
       final sy = label.y * scaleY;
@@ -365,7 +428,7 @@ class _ProjectedLabelsPainter extends CustomPainter {
         _paintPill(
           canvas,
           label.bubble!,
-          Offset(sx, sy - 22),
+          Offset(sx, sy - 24),
           bg: label.waiting
               ? const Color(0xe8332711)
               : label.error
@@ -380,24 +443,31 @@ class _ProjectedLabelsPainter extends CustomPainter {
         );
       }
 
-      final display = label.text.length > 20
-          ? '${label.text.substring(0, 17)}...'
+      final isWhiteboard = label.kind == 'whiteboard';
+      final isCafe = label.kind == 'cafe';
+      final display = !isWhiteboard && label.text.length > 22
+          ? '${label.text.substring(0, 19)}...'
           : label.text;
       _paintPill(
         canvas,
         display,
         Offset(sx, sy),
-        bg: const Color(0xe011191b),
-        border: label.selected
-            ? const Color(0xff7fd1c7)
-            : label.waiting
+        bg: isCafe ? const Color(0xe01c1610) : const Color(0xe011191b),
+        border: label.waiting
             ? const Color(0xffffc857)
+            : (label.selected || isWhiteboard)
+            ? const Color(0xff7fd1c7)
+            : isCafe
+            ? const Color(0xffd4a373)
             : const Color(0xff2c3b3f),
-        fg: label.selected || label.waiting
+        fg: label.selected || label.waiting || isWhiteboard
             ? const Color(0xffe6eded)
+            : isCafe
+            ? const Color(0xffe8ccb0)
             : const Color(0xff9bb0b3),
       );
     }
+    canvas.restore();
   }
 
   void _paintPill(
@@ -411,13 +481,13 @@ class _ProjectedLabelsPainter extends CustomPainter {
     final tp = TextPainter(
       text: TextSpan(
         text: text,
-        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: fg),
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: fg),
       ),
       maxLines: 1,
       textDirection: TextDirection.ltr,
     )..layout();
     final bw = tp.width + 12;
-    const bh = 17.0;
+    const bh = 19.0;
     final rrect = RRect.fromRectAndRadius(
       Rect.fromCenter(center: center, width: bw, height: bh),
       const Radius.circular(6),
@@ -468,6 +538,9 @@ String encodeOffice3dSceneJson(
     'sky_phase': scene.skyPhase.name,
     'show_ambient_life': showAmbientLife,
     'waiting_approvals': scene.whiteboard.waitingApprovals,
+    'active_agents': scene.whiteboard.activeAgents,
+    'whiteboard_metrics':
+        '${formatCompactTokens(scene.whiteboard.totalTokens)} tok  ${formatUsdMicros(scene.whiteboard.totalCostUsdMicros)}',
     'desks': [
       for (final d in scene.desks)
         {
