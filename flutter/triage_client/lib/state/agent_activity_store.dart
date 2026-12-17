@@ -14,6 +14,14 @@ enum AgentActivityCategory {
   final String label;
 }
 
+enum AgentActivityViewMode {
+  feed('Feed'),
+  office('Office');
+
+  const AgentActivityViewMode(this.label);
+  final String label;
+}
+
 @immutable
 class AgentActivityState {
   const AgentActivityState({
@@ -21,6 +29,8 @@ class AgentActivityState {
     this.telemetryBySession = const <String, SessionAgentTelemetryVm>{},
     this.categoryFilter = AgentActivityCategory.all,
     this.sessionFilter,
+    this.viewMode = AgentActivityViewMode.feed,
+    this.selectedOfficeSessionId,
   });
 
   static const int maxBufferedEvents = 500;
@@ -29,6 +39,8 @@ class AgentActivityState {
   final Map<String, SessionAgentTelemetryVm> telemetryBySession;
   final AgentActivityCategory categoryFilter;
   final String? sessionFilter;
+  final AgentActivityViewMode viewMode;
+  final String? selectedOfficeSessionId;
 
   int get activeAgentCount =>
       telemetryBySession.values.where((t) => t.workState != 'idle').length;
@@ -86,6 +98,9 @@ class AgentActivityState {
     AgentActivityCategory? categoryFilter,
     String? sessionFilter,
     bool clearSessionFilter = false,
+    AgentActivityViewMode? viewMode,
+    String? selectedOfficeSessionId,
+    bool clearSelectedOfficeSession = false,
   }) {
     return AgentActivityState(
       events: events ?? this.events,
@@ -94,6 +109,10 @@ class AgentActivityState {
       sessionFilter: clearSessionFilter
           ? null
           : (sessionFilter ?? this.sessionFilter),
+      viewMode: viewMode ?? this.viewMode,
+      selectedOfficeSessionId: clearSelectedOfficeSession
+          ? null
+          : (selectedOfficeSessionId ?? this.selectedOfficeSessionId),
     );
   }
 }
@@ -147,6 +166,18 @@ final class AgentActivityJumpToSessionRequested extends AgentActivityIntent {
   const AgentActivityJumpToSessionRequested(this.sessionId);
 
   final String sessionId;
+}
+
+final class AgentActivityViewModeSelected extends AgentActivityIntent {
+  const AgentActivityViewModeSelected(this.mode);
+
+  final AgentActivityViewMode mode;
+}
+
+final class AgentOfficeSessionSelected extends AgentActivityIntent {
+  const AgentOfficeSessionSelected(this.sessionId);
+
+  final String? sessionId;
 }
 
 sealed class AgentActivityEffect {
@@ -211,6 +242,7 @@ AgentActivityState reduceAgentActivity(
           if (entry.key != sessionId) entry.key: entry.value,
       }),
       clearSessionFilter: state.sessionFilter == sessionId,
+      clearSelectedOfficeSession: state.selectedOfficeSessionId == sessionId,
     ),
     AgentActivityCategorySelected(:final category) => state.copyWith(
       categoryFilter: category,
@@ -218,6 +250,13 @@ AgentActivityState reduceAgentActivity(
     AgentActivitySessionFilterSelected(:final sessionId) => state.copyWith(
       sessionFilter: sessionId,
       clearSessionFilter: sessionId == null,
+    ),
+    AgentActivityViewModeSelected(:final mode) => state.copyWith(
+      viewMode: mode,
+    ),
+    AgentOfficeSessionSelected(:final sessionId) => state.copyWith(
+      selectedOfficeSessionId: sessionId,
+      clearSelectedOfficeSession: sessionId == null,
     ),
     AgentActivityCleared() => const AgentActivityState(),
     AgentActivityJumpToSessionRequested() => state,

@@ -1,0 +1,441 @@
+import 'dart:math' as math;
+import 'dart:ui' show Offset;
+
+import 'package:flutter/foundation.dart';
+import 'package:triage_client/models/agent_activity.dart';
+import 'package:triage_client/state/agent_activity_store.dart';
+
+enum OfficeSkyPhase { dawn, day, sunset, night }
+
+enum OfficeToolVisualKind { read, edit, execute, search, think, other }
+
+enum OfficeWorkerMood {
+  typing,
+  thinking,
+  waitingApproval,
+  napping,
+  completed,
+  errorSpark,
+}
+
+@immutable
+class OfficeDeskNode {
+  const OfficeDeskNode({
+    required this.sessionId,
+    required this.label,
+    this.agentKind,
+    this.model,
+    required this.workState,
+    required this.mood,
+    required this.toolKind,
+    this.currentTool,
+    this.pendingApprovalReason,
+    this.bubbleText,
+    required this.contextFillFraction,
+    required this.monitorCount,
+    required this.totalTokens,
+    required this.estimatedCostUsdMicros,
+    required this.contextUsedTokens,
+    required this.contextWindowTokens,
+    this.activeSubagents = const <String>[],
+    required this.deskPosition,
+    required this.workerPosition,
+    required this.isSelected,
+    this.recentEvents = const <AgentActivityEventVm>[],
+  });
+
+  final String sessionId;
+  final String label;
+  final String? agentKind;
+  final String? model;
+  final String workState;
+  final OfficeWorkerMood mood;
+  final OfficeToolVisualKind toolKind;
+  final String? currentTool;
+  final String? pendingApprovalReason;
+  final String? bubbleText;
+  final double contextFillFraction;
+  final int monitorCount;
+  final int totalTokens;
+  final int estimatedCostUsdMicros;
+  final int contextUsedTokens;
+  final int contextWindowTokens;
+  final List<String> activeSubagents;
+  final Offset deskPosition;
+  final Offset workerPosition;
+  final bool isSelected;
+  final List<AgentActivityEventVm> recentEvents;
+}
+
+@immutable
+class OfficeResidentNode {
+  const OfficeResidentNode({
+    required this.id,
+    required this.name,
+    required this.accentColorValue,
+    required this.basePosition,
+    required this.activityLabel,
+  });
+
+  final String id;
+  final String name;
+  final int accentColorValue;
+  final Offset basePosition;
+  final String activityLabel;
+}
+
+@immutable
+class OfficeWhiteboardData {
+  const OfficeWhiteboardData({
+    required this.activeAgents,
+    required this.waitingApprovals,
+    required this.totalTokens,
+    required this.totalCostUsdMicros,
+    required this.stickyNoteCount,
+  });
+
+  final int activeAgents;
+  final int waitingApprovals;
+  final int totalTokens;
+  final int totalCostUsdMicros;
+  final int stickyNoteCount;
+}
+
+@immutable
+class VirtualOfficeScene {
+  const VirtualOfficeScene({
+    required this.skyPhase,
+    required this.clockHour,
+    required this.clockMinute,
+    required this.desks,
+    required this.residents,
+    required this.whiteboard,
+    this.selectedSessionId,
+  });
+
+  final OfficeSkyPhase skyPhase;
+  final int clockHour;
+  final int clockMinute;
+  final List<OfficeDeskNode> desks;
+  final List<OfficeResidentNode> residents;
+  final OfficeWhiteboardData whiteboard;
+  final String? selectedSessionId;
+
+  OfficeDeskNode? get selectedDesk {
+    final target = selectedSessionId;
+    if (target == null) return null;
+    for (final desk in desks) {
+      if (desk.sessionId == target) return desk;
+    }
+    return null;
+  }
+
+  /// Resolves a tap in normalized floor coordinates (`0..1`) to the closest
+  /// matching session, checking waiting-approval characters at the lounge
+  /// before desk stations.
+  String? hitTestSession(Offset normalizedPos, {double radius = 0.085}) {
+    final maxDistSq = radius * radius;
+    String? bestSession;
+    var bestDistSq = maxDistSq;
+
+    for (final desk in desks) {
+      if (desk.mood == OfficeWorkerMood.waitingApproval) {
+        final d = (desk.workerPosition - normalizedPos).distanceSquared;
+        if (d <= bestDistSq) {
+          bestDistSq = d;
+          bestSession = desk.sessionId;
+        }
+      }
+    }
+    if (bestSession != null) return bestSession;
+
+    for (final desk in desks) {
+      final dDesk = (desk.deskPosition - normalizedPos).distanceSquared;
+      if (dDesk <= bestDistSq) {
+        bestDistSq = dDesk;
+        bestSession = desk.sessionId;
+      }
+      final dWorker = (desk.workerPosition - normalizedPos).distanceSquared;
+      if (dWorker <= bestDistSq) {
+        bestDistSq = dWorker;
+        bestSession = desk.sessionId;
+      }
+    }
+    return bestSession;
+  }
+}
+
+OfficeSkyPhase skyPhaseForHour(int hour) {
+  if (hour >= 5 && hour < 8) return OfficeSkyPhase.dawn;
+  if (hour >= 8 && hour < 17) return OfficeSkyPhase.day;
+  if (hour >= 17 && hour < 20) return OfficeSkyPhase.sunset;
+  return OfficeSkyPhase.night;
+}
+
+OfficeToolVisualKind classifyOfficeTool(String? toolName) {
+  final raw = (toolName ?? '').trim().toLowerCase();
+  if (raw.isEmpty) return OfficeToolVisualKind.other;
+  if (raw.contains('update_steps') ||
+      raw.contains('update_plan') ||
+      raw.contains('todo') ||
+      raw.contains('task_boundary') ||
+      raw.contains('plan_mode') ||
+      raw.contains('think')) {
+    return OfficeToolVisualKind.think;
+  }
+  if (raw.contains('grep') ||
+      raw.contains('search') ||
+      raw.contains('find') ||
+      raw.contains('glob')) {
+    return OfficeToolVisualKind.search;
+  }
+  if (raw.contains('read') ||
+      raw.contains('view_file') ||
+      raw.contains('list_dir') ||
+      raw.contains('list_directory')) {
+    return OfficeToolVisualKind.read;
+  }
+  if (raw.contains('edit') ||
+      raw.contains('write') ||
+      raw.contains('replace') ||
+      raw.contains('patch')) {
+    return OfficeToolVisualKind.edit;
+  }
+  if (raw.contains('command') ||
+      raw.contains('bash') ||
+      raw.contains('exec') ||
+      raw.contains('shell') ||
+      raw.contains('terminal')) {
+    return OfficeToolVisualKind.execute;
+  }
+  return OfficeToolVisualKind.other;
+}
+
+int monitorCountForContextFill(double fillFraction) {
+  if (fillFraction >= 0.75) return 3;
+  if (fillFraction >= 0.40) return 2;
+  return 1;
+}
+
+String? clipOfficeBubbleText(String? raw, {int maxChars = 22}) {
+  if (raw == null) return null;
+  final collapsed = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (collapsed.isEmpty) return null;
+  if (collapsed.length <= maxChars) return collapsed;
+  return '${collapsed.substring(0, math.max(1, maxChars - 3)).trimRight()}...';
+}
+
+OfficeWorkerMood _deriveWorkerMood(
+  SessionAgentTelemetryVm telemetry,
+  List<AgentActivityEventVm> recentEvents,
+) {
+  if (telemetry.workState == 'waiting_approval') {
+    return OfficeWorkerMood.waitingApproval;
+  }
+  if (telemetry.workState == 'running_tool') {
+    return OfficeWorkerMood.typing;
+  }
+  if (telemetry.workState == 'thinking') {
+    return OfficeWorkerMood.thinking;
+  }
+  if (recentEvents.isNotEmpty) {
+    final latest = recentEvents.first;
+    final lowerSummary = latest.summary.toLowerCase();
+    if (latest.decision == 'deny' ||
+        (latest.kind == 'tool_result' &&
+            (lowerSummary.contains('error') ||
+                lowerSummary.contains('failed')))) {
+      return OfficeWorkerMood.errorSpark;
+    }
+  }
+  if (telemetry.workState == 'completed') {
+    return OfficeWorkerMood.completed;
+  }
+  return OfficeWorkerMood.napping;
+}
+
+String? _deriveBubbleText(
+  SessionAgentTelemetryVm telemetry,
+  OfficeWorkerMood mood,
+  List<AgentActivityEventVm> recentEvents,
+) {
+  return switch (mood) {
+    OfficeWorkerMood.waitingApproval => clipOfficeBubbleText(
+      telemetry.pendingApprovalReason ??
+          (telemetry.currentTool != null
+              ? 'OK ${telemetry.currentTool}?'
+              : 'Need your OK!'),
+    ),
+    OfficeWorkerMood.typing => clipOfficeBubbleText(
+      telemetry.currentTool ??
+          (recentEvents.isNotEmpty ? recentEvents.first.summary : null),
+    ),
+    OfficeWorkerMood.thinking => clipOfficeBubbleText(
+      telemetry.currentTool ?? 'Thinking...',
+    ),
+    OfficeWorkerMood.errorSpark => clipOfficeBubbleText(
+      recentEvents.isNotEmpty ? recentEvents.first.summary : 'Tool failed',
+    ),
+    OfficeWorkerMood.completed => 'Done!',
+    OfficeWorkerMood.napping => null,
+  };
+}
+
+List<Offset> _computeDeskSlots(int count) {
+  if (count <= 0) return const [];
+  final cols = count <= 2
+      ? math.max(1, count)
+      : count <= 6
+      ? 2
+      : 3;
+  final rows = (count / cols).ceil();
+  const minX = 0.37;
+  const maxX = 0.87;
+  const minY = 0.36;
+  const maxY = 0.83;
+
+  final slots = <Offset>[];
+  for (var i = 0; i < count; i++) {
+    final row = i ~/ cols;
+    final col = i % cols;
+    final xFrac = cols == 1 ? 0.5 : col / (cols - 1);
+    final yFrac = rows == 1 ? 0.45 : row / (rows - 1);
+    // Subtle isometric stagger across rows so overlapping depth reads clearly.
+    final stagger = (row.isOdd && cols > 1) ? 0.035 : -0.02;
+    final x = (minX + (maxX - minX) * xFrac + stagger).clamp(0.32, 0.90);
+    final y = (minY + (maxY - minY) * yFrac).clamp(0.33, 0.86);
+    slots.add(Offset(x, y));
+  }
+  return slots;
+}
+
+VirtualOfficeScene buildVirtualOfficeScene({
+  required AgentActivityState state,
+  required Map<String, String> sessionLabelsById,
+  required DateTime now,
+  bool showAmbientLife = true,
+}) {
+  final eventsBySession = <String, List<AgentActivityEventVm>>{};
+  for (final event in state.events) {
+    final list = eventsBySession.putIfAbsent(event.sessionId, () => []);
+    if (list.length < 3) {
+      list.add(event);
+    }
+  }
+
+  final telemetryList = state.sortedTelemetry.toList();
+  if (telemetryList.isEmpty && eventsBySession.isNotEmpty) {
+    for (final entry in eventsBySession.entries) {
+      final first = entry.value.first;
+      telemetryList.add(
+        SessionAgentTelemetryVm(
+          sessionId: entry.key,
+          agentKind: first.agentKind,
+          workState: 'idle',
+          currentTool: first.toolName,
+          lastEventMs: first.timestampMs,
+        ),
+      );
+    }
+    telemetryList.sort((a, b) => b.lastEventMs.compareTo(a.lastEventMs));
+  }
+
+  final deskSlots = _computeDeskSlots(telemetryList.length);
+  var waitingSlotIndex = 0;
+  final desks = <OfficeDeskNode>[];
+
+  for (var i = 0; i < telemetryList.length; i++) {
+    final item = telemetryList[i];
+    final recent =
+        eventsBySession[item.sessionId] ?? const <AgentActivityEventVm>[];
+    final deskPos = deskSlots[i];
+    final mood = _deriveWorkerMood(item, recent);
+    final isWaiting = mood == OfficeWorkerMood.waitingApproval;
+    final workerPos = isWaiting
+        ? Offset(
+            0.225 + (waitingSlotIndex % 2) * 0.045,
+            (0.60 + (waitingSlotIndex ~/ 2) * 0.095).clamp(0.58, 0.86),
+          )
+        : Offset(deskPos.dx, (deskPos.dy + 0.068).clamp(0.35, 0.90));
+    if (isWaiting) {
+      waitingSlotIndex++;
+    }
+
+    final rawLabel = sessionLabelsById[item.sessionId];
+    final label = (rawLabel != null && rawLabel.trim().isNotEmpty)
+        ? rawLabel.trim()
+        : item.sessionId;
+    final fill = item.contextFillFraction;
+
+    desks.add(
+      OfficeDeskNode(
+        sessionId: item.sessionId,
+        label: label,
+        agentKind: item.agentKind,
+        model: item.model,
+        workState: item.workState,
+        mood: mood,
+        toolKind: classifyOfficeTool(item.currentTool),
+        currentTool: item.currentTool,
+        pendingApprovalReason: item.pendingApprovalReason,
+        bubbleText: _deriveBubbleText(item, mood, recent),
+        contextFillFraction: fill,
+        monitorCount: monitorCountForContextFill(fill),
+        totalTokens: item.totalTokens,
+        estimatedCostUsdMicros: item.estimatedCostUsdMicros,
+        contextUsedTokens: item.contextUsedTokens,
+        contextWindowTokens: item.contextWindowTokens,
+        activeSubagents: item.activeSubagents,
+        deskPosition: deskPos,
+        workerPosition: workerPos,
+        isSelected: state.selectedOfficeSessionId == item.sessionId,
+        recentEvents: List<AgentActivityEventVm>.unmodifiable(recent),
+      ),
+    );
+  }
+
+  final residents = <OfficeResidentNode>[];
+  if (showAmbientLife && desks.length < 3) {
+    residents.add(
+      const OfficeResidentNode(
+        id: 'resident-coffee',
+        name: 'Nova',
+        accentColorValue: 0xff7fd1c7,
+        basePosition: Offset(0.84, 0.34),
+        activityLabel: 'brewing coffee',
+      ),
+    );
+    if (desks.length < 2) {
+      residents.add(
+        const OfficeResidentNode(
+          id: 'resident-board',
+          name: 'Pip',
+          accentColorValue: 0xffe4b363,
+          basePosition: Offset(0.18, 0.38),
+          activityLabel: 'reading board',
+        ),
+      );
+    }
+  }
+
+  final localNow = now.toLocal();
+  final stickyCount = state.events.isEmpty
+      ? 2
+      : math.min(10, 2 + (state.events.length ~/ 4));
+
+  return VirtualOfficeScene(
+    skyPhase: skyPhaseForHour(localNow.hour),
+    clockHour: localNow.hour,
+    clockMinute: localNow.minute,
+    desks: List<OfficeDeskNode>.unmodifiable(desks),
+    residents: List<OfficeResidentNode>.unmodifiable(residents),
+    whiteboard: OfficeWhiteboardData(
+      activeAgents: state.activeAgentCount,
+      waitingApprovals: state.waitingApprovalCount,
+      totalTokens: state.totalTokens,
+      totalCostUsdMicros: state.totalCostUsdMicros,
+      stickyNoteCount: stickyCount,
+    ),
+    selectedSessionId: state.selectedOfficeSessionId,
+  );
+}
