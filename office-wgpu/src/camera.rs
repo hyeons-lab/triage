@@ -15,7 +15,7 @@ pub struct OrbitCamera {
 impl Default for OrbitCamera {
     fn default() -> Self {
         Self {
-            yaw: -0.68,
+            yaw: 0.78,
             pitch: 0.56,
             distance: 16.0,
             target: Vec3::new(0.0, 0.75, 0.15),
@@ -76,7 +76,42 @@ impl OrbitCamera {
         width: f32,
         height: f32,
     ) -> Vec<ProjectedLabel> {
-        let mut out = Vec::with_capacity(world.desks.len() + world.residents.len() + 1);
+        let mut out = Vec::with_capacity(world.desks.len() + world.residents.len() + 3);
+
+        // Whiteboard status label on the right half of the back wall.
+        let whiteboard_anchor = Vec3::new(3.2, 2.65, -5.12);
+        if let Some((x, y)) = self.project_point(whiteboard_anchor, width, height) {
+            out.push(ProjectedLabel {
+                kind: "whiteboard",
+                session_id: None,
+                text: format!(
+                    "WHITEBOARD  Active {}  Wait {}",
+                    world.active_agents, world.waiting_approvals
+                ),
+                bubble: world.whiteboard_metrics.clone(),
+                x,
+                y,
+                waiting: world.waiting_approvals > 0,
+                selected: false,
+                error: false,
+            });
+        }
+
+        // Cafe corner label.
+        let cafe_anchor = Vec3::new(5.5, 1.85, -3.5);
+        if let Some((x, y)) = self.project_point(cafe_anchor, width, height) {
+            out.push(ProjectedLabel {
+                kind: "cafe",
+                session_id: None,
+                text: "CAFE".to_string(),
+                bubble: None,
+                x,
+                y,
+                waiting: false,
+                selected: false,
+                error: false,
+            });
+        }
 
         // Lounge host label.
         let host_anchor = Vec3::new(-4.95, 1.55, 1.75);
@@ -277,5 +312,47 @@ mod tests {
             before.0,
             after.0
         );
+    }
+
+    #[test]
+    fn project_labels_includes_whiteboard_cafe_host_and_desks_in_viewport() {
+        let cam = OrbitCamera::default();
+        let mut world = OfficeWorld::default();
+        world.apply_input(OfficeSceneInput {
+            waiting_approvals: 1,
+            active_agents: 2,
+            whiteboard_metrics: Some("12k tok  $0.04".to_string()),
+            desks: vec![DeskInput {
+                session_id: "s-label".to_string(),
+                label: "triage / label".to_string(),
+                agent_kind: Some("claude".to_string()),
+                mood: WorkerMood::Typing,
+                tool_kind: ToolKind::Edit,
+                bubble_text: Some("edit_file".to_string()),
+                context_fill: 0.4,
+                monitor_count: 1,
+                active_subagents: vec![],
+                desk_x: 0.55,
+                desk_y: 0.55,
+                worker_x: 0.55,
+                worker_y: 0.62,
+                is_selected: false,
+            }],
+            ..Default::default()
+        });
+
+        let labels = cam.project_labels(&world, 800.0, 600.0);
+        for kind in ["whiteboard", "cafe", "host", "session"] {
+            let label = labels
+                .iter()
+                .find(|l| l.kind == kind)
+                .unwrap_or_else(|| panic!("expected label kind {kind}"));
+            assert!(
+                label.x >= 0.0 && label.x <= 800.0 && label.y >= 0.0 && label.y <= 600.0,
+                "label {kind} out of bounds: ({}, {})",
+                label.x,
+                label.y
+            );
+        }
     }
 }

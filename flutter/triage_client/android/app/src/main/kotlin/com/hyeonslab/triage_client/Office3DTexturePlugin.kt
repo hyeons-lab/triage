@@ -14,7 +14,7 @@ import kotlin.math.roundToInt
 
 private const val MAX_OFFSCREEN_EDGE = 1280
 
-private object Office3DNative {
+internal object Office3DNative {
   interface FrameCallback {
     fun onFramePresented(width: Int, height: Int, labelsJson: String?)
   }

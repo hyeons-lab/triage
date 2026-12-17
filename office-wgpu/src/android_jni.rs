@@ -228,22 +228,27 @@ impl AndroidOfficeRuntime {
                                     snap_world.sky_phase = world.sky_phase;
                                     snap_world.show_ambient_life = world.show_ambient_life;
                                     snap_world.waiting_approvals = world.waiting_approvals;
+                                    snap_world.active_agents = world.active_agents;
+                                    snap_world.whiteboard_metrics =
+                                        world.whiteboard_metrics.clone();
                                     snap_world.elapsed = world.elapsed;
                                 }
 
                                 let labels_arg = if labels_json != last_pushed_labels {
-                                    last_pushed_labels = labels_json.clone();
-                                    Some(labels_json)
+                                    Some(labels_json.as_str())
                                 } else {
                                     None
                                 };
-                                notify_frame_presented(
+                                if notify_frame_presented(
                                     &mut env,
                                     callback.as_obj(),
                                     fw,
                                     fh,
-                                    labels_arg.as_deref(),
-                                );
+                                    labels_arg,
+                                ) && labels_arg.is_some()
+                                {
+                                    last_pushed_labels = labels_json;
+                                }
                             }
                         }
                     } else {
@@ -431,17 +436,13 @@ fn notify_frame_presented(
     width: u32,
     height: u32,
     labels_json: Option<&str>,
-) {
-    let Ok(null_or_str) = (match labels_json {
-        Some(text) => env.new_string(text).map(JObject::from),
-        None => Ok(JObject::null()),
-    }) else {
-        let _ = env.exception_clear();
-        return;
-    };
-
-    if env
-        .call_method(
+) -> bool {
+    let result = env.with_local_frame(16, |env| -> jni::errors::Result<bool> {
+        let null_or_str = match labels_json {
+            Some(text) => JObject::from(env.new_string(text)?),
+            None => JObject::null(),
+        };
+        env.call_method(
             callback,
             "onFramePresented",
             "(IILjava/lang/String;)V",
@@ -450,13 +451,16 @@ fn notify_frame_presented(
                 JValue::Int(height as i32),
                 JValue::Object(&null_or_str),
             ],
-        )
-        .is_err()
-        || env.exception_check().unwrap_or(false)
-    {
-        let _ = env.exception_clear();
+        )?;
+        Ok(!env.exception_check().unwrap_or(false))
+    });
+    match result {
+        Ok(true) => true,
+        _ => {
+            let _ = env.exception_clear();
+            false
+        }
     }
-    let _ = env.delete_local_ref(null_or_str);
 }
 
 unsafe fn runtime_from_handle<'a>(handle: jlong) -> Option<&'a AndroidOfficeRuntime> {
