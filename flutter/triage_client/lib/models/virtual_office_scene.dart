@@ -65,6 +65,29 @@ class OfficeDeskNode {
   final Offset workerPosition;
   final bool isSelected;
   final List<AgentActivityEventVm> recentEvents;
+
+  String get statusSubtext {
+    final parts = <String>[];
+    final kind = (agentKind ?? '').trim();
+    if (kind.isNotEmpty) {
+      parts.add('${kind[0].toUpperCase()}${kind.substring(1).toLowerCase()}');
+    }
+    if (contextWindowTokens > 0) {
+      parts.add('${(contextFillFraction * 100).round()}% ctx');
+    }
+    if (totalTokens > 0) {
+      parts.add('${formatCompactTokens(totalTokens)} tok');
+    }
+    if (activeSubagents.isNotEmpty) {
+      parts.add('+${activeSubagents.length} sub');
+    }
+    if (parts.isEmpty) {
+      if (workState == 'completed') return 'Completed';
+      if (workState != 'idle' && workState.isNotEmpty) return 'Active';
+      return 'Idle';
+    }
+    return parts.join(' · ');
+  }
 }
 
 @immutable
@@ -120,6 +143,13 @@ class VirtualOfficeScene {
   final List<OfficeResidentNode> residents;
   final OfficeWhiteboardData whiteboard;
   final String? selectedSessionId;
+
+  String get formattedClock12h {
+    final h12 = clockHour % 12 == 0 ? 12 : clockHour % 12;
+    final period = clockHour >= 12 ? 'PM' : 'AM';
+    final mm = clockMinute.toString().padLeft(2, '0');
+    return '$h12:$mm $period';
+  }
 
   OfficeDeskNode? get selectedDesk {
     final target = selectedSessionId;
@@ -259,26 +289,60 @@ String? _deriveBubbleText(
   OfficeWorkerMood mood,
   List<AgentActivityEventVm> recentEvents,
 ) {
-  return switch (mood) {
-    OfficeWorkerMood.waitingApproval => clipOfficeBubbleText(
-      telemetry.pendingApprovalReason ??
-          (telemetry.currentTool != null
-              ? 'OK ${telemetry.currentTool}?'
-              : 'Need your OK!'),
-    ),
-    OfficeWorkerMood.typing => clipOfficeBubbleText(
-      telemetry.currentTool ??
-          (recentEvents.isNotEmpty ? recentEvents.first.summary : null),
-    ),
-    OfficeWorkerMood.thinking => clipOfficeBubbleText(
-      telemetry.currentTool ?? 'Thinking...',
-    ),
-    OfficeWorkerMood.errorSpark => clipOfficeBubbleText(
-      recentEvents.isNotEmpty ? recentEvents.first.summary : 'Tool failed',
-    ),
-    OfficeWorkerMood.completed => 'Done!',
-    OfficeWorkerMood.napping => null,
-  };
+  final recentSummary = recentEvents.isNotEmpty
+      ? recentEvents.first.summary.trim()
+      : '';
+  switch (mood) {
+    case OfficeWorkerMood.waitingApproval:
+      final reason = telemetry.pendingApprovalReason?.trim() ?? '';
+      if (reason.isNotEmpty) {
+        final lower = reason.toLowerCase();
+        final text =
+            (lower.startsWith('approve') ||
+                lower.startsWith('confirm') ||
+                lower.startsWith('need'))
+            ? reason
+            : 'Approve: $reason';
+        return clipOfficeBubbleText(text, maxChars: 38);
+      }
+      return clipOfficeBubbleText(
+        telemetry.currentTool != null
+            ? 'Approve ${telemetry.currentTool}?'
+            : 'Needs your approval!',
+        maxChars: 38,
+      );
+    case OfficeWorkerMood.typing:
+      return clipOfficeBubbleText(
+        recentSummary.isNotEmpty
+            ? recentSummary
+            : (telemetry.currentTool != null
+                  ? 'Running ${telemetry.currentTool}'
+                  : 'Working...'),
+        maxChars: 38,
+      );
+    case OfficeWorkerMood.thinking:
+      return clipOfficeBubbleText(
+        recentSummary.isNotEmpty
+            ? 'Thinking: $recentSummary'
+            : (telemetry.currentTool ?? 'Thinking...'),
+        maxChars: 38,
+      );
+    case OfficeWorkerMood.errorSpark:
+      return clipOfficeBubbleText(
+        recentSummary.isNotEmpty ? 'Err: $recentSummary' : 'Tool failed',
+        maxChars: 38,
+      );
+    case OfficeWorkerMood.completed:
+      return clipOfficeBubbleText(
+        recentSummary.isNotEmpty ? 'Done: $recentSummary' : 'Done!',
+        maxChars: 38,
+      );
+    case OfficeWorkerMood.napping:
+      return clipOfficeBubbleText(
+        recentSummary.isNotEmpty ? 'Idle: $recentSummary' : 'Idle · Zzz',
+        maxChars: 38,
+      );
+  }
 }
 
 List<Offset> _computeDeskSlots(int count) {

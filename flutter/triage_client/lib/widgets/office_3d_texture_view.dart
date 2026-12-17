@@ -51,7 +51,9 @@ class Office3DProjectedLabel {
     required this.kind,
     this.sessionId,
     required this.text,
+    this.subtext,
     this.bubble,
+    this.mood,
     required this.x,
     required this.y,
     required this.waiting,
@@ -62,7 +64,9 @@ class Office3DProjectedLabel {
   final String kind;
   final String? sessionId;
   final String text;
+  final String? subtext;
   final String? bubble;
+  final String? mood;
   final double x;
   final double y;
   final bool waiting;
@@ -74,7 +78,9 @@ class Office3DProjectedLabel {
       kind: map['kind']?.toString() ?? 'session',
       sessionId: map['session_id']?.toString(),
       text: map['text']?.toString() ?? '',
+      subtext: map['subtext']?.toString(),
       bubble: map['bubble']?.toString(),
+      mood: map['mood']?.toString(),
       x: (map['x'] as num?)?.toDouble() ?? 0.0,
       y: (map['y'] as num?)?.toDouble() ?? 0.0,
       waiting: map['waiting'] == true,
@@ -426,71 +432,275 @@ class _ProjectedLabelsPainter extends CustomPainter {
   final double frameWidth;
   final double frameHeight;
 
+  int _priorityScore(Office3DProjectedLabel l) {
+    if (l.waiting) return 0;
+    if (l.selected) return 1;
+    return switch (l.kind) {
+      'session' => 2,
+      'subagent' => 3,
+      'whiteboard' => 4,
+      'host' => 5,
+      'resident' => 6,
+      'window' => 7,
+      'cafe' => 8,
+      _ => 9,
+    };
+  }
+
+  Color? _statusDotColor(Office3DProjectedLabel label) {
+    if (label.error) return const Color(0xffff7b72);
+    if (label.waiting) return const Color(0xffffc857);
+    return switch (label.kind) {
+      'session' => switch (label.mood) {
+        'typing' => const Color(0xff5fd38d),
+        'thinking' => const Color(0xffcfa8ff),
+        'completed' => const Color(0xff7fd1c7),
+        'napping' => const Color(0xff6d7c7f),
+        _ => const Color(0xff7fd1c7),
+      },
+      'subagent' => const Color(0xff5fd38d),
+      'resident' => const Color(0xffe4b363),
+      'host' => const Color(0xff7fd1c7),
+      _ => null,
+    };
+  }
+
+  (Color bg, Color border, Color fg) _bubblePalette(
+    Office3DProjectedLabel label,
+  ) {
+    if (label.waiting) {
+      return (
+        const Color(0xe8332711),
+        const Color(0xffffc857),
+        const Color(0xffffe2a8),
+      );
+    }
+    if (label.error) {
+      return (
+        const Color(0xe835191c),
+        const Color(0xffff7b72),
+        const Color(0xffffb8b2),
+      );
+    }
+    return switch (label.mood ?? label.kind) {
+      'thinking' => (
+        const Color(0xe8211b30),
+        const Color(0xffcfa8ff),
+        const Color(0xffe9dcff),
+      ),
+      'subagent' => (
+        const Color(0xe8142725),
+        const Color(0xff5fd38d),
+        const Color(0xffd9f7e6),
+      ),
+      'resident' => (
+        const Color(0xe8241d15),
+        const Color(0xffd4a373),
+        const Color(0xfff2dfc8),
+      ),
+      _ => (
+        const Color(0xe8162528),
+        const Color(0xff4b878d),
+        const Color(0xffe6eded),
+      ),
+    };
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     if (frameWidth <= 0 || frameHeight <= 0 || labels.isEmpty) return;
     final scaleX = size.width / frameWidth;
     final scaleY = size.height / frameHeight;
 
-    canvas.save();
-    canvas.clipRect(Offset.zero & size);
-    for (final label in labels) {
+    final sorted = [...labels]
+      ..sort((a, b) => _priorityScore(a).compareTo(_priorityScore(b)));
+
+    final placed =
+        <
+          (
+            Office3DProjectedLabel,
+            Offset,
+            TextPainter,
+            TextPainter?,
+            bool,
+            double,
+            double,
+          )
+        >[];
+    final occupied = <Rect>[];
+
+    for (final label in sorted) {
       final sx = label.x * scaleX;
-      final sy = label.y * scaleY;
+      final syBase = label.y * scaleY;
       if (sx < -40 ||
           sx > size.width + 40 ||
-          sy < -40 ||
-          sy > size.height + 40) {
+          syBase < -40 ||
+          syBase > size.height + 40) {
         continue;
-      }
-
-      if (label.bubble != null && label.bubble!.isNotEmpty) {
-        _paintPill(
-          canvas,
-          label.bubble!,
-          Offset(sx, sy - 24),
-          bg: label.waiting
-              ? const Color(0xe8332711)
-              : label.error
-              ? const Color(0xe835191c)
-              : const Color(0xe81a282c),
-          border: label.waiting
-              ? const Color(0xffffc857)
-              : label.error
-              ? const Color(0xffff7b72)
-              : const Color(0xff3d6166),
-          fg: label.waiting ? const Color(0xffffe2a8) : const Color(0xffe6eded),
-        );
       }
 
       final isWhiteboard = label.kind == 'whiteboard';
       final isCafe = label.kind == 'cafe';
-      final display = !isWhiteboard && label.text.length > 22
-          ? '${label.text.substring(0, 19)}...'
+      final isWindow = label.kind == 'window';
+      final maxLen = (isWhiteboard || isWindow) ? 44 : 24;
+      final display = label.text.length > maxLen
+          ? '${label.text.substring(0, maxLen - 3)}...'
           : label.text;
-      _paintPill(
-        canvas,
-        display,
-        Offset(sx, sy),
-        bg: isCafe ? const Color(0xe01c1610) : const Color(0xe011191b),
-        border: label.waiting
-            ? const Color(0xffffc857)
-            : (label.selected || isWhiteboard)
-            ? const Color(0xff7fd1c7)
-            : isCafe
-            ? const Color(0xffd4a373)
-            : const Color(0xff2c3b3f),
-        fg: label.selected || label.waiting || isWhiteboard
-            ? const Color(0xffe6eded)
-            : isCafe
-            ? const Color(0xffe8ccb0)
-            : const Color(0xff9bb0b3),
+
+      final dotColor = _statusDotColor(label);
+      final titleFg = label.selected || label.waiting || isWhiteboard
+          ? const Color(0xffe6eded)
+          : isCafe
+          ? const Color(0xffe8ccb0)
+          : isWindow
+          ? const Color(0xffbde4f4)
+          : const Color(0xffb8cbce);
+
+      final titleTp = TextPainter(
+        text: TextSpan(
+          text: display,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: titleFg,
+          ),
+        ),
+        maxLines: 1,
+        textDirection: TextDirection.ltr,
+      )..layout();
+
+      TextPainter? subTp;
+      final subtext = label.subtext?.trim() ?? '';
+      if (subtext.isNotEmpty) {
+        subTp = TextPainter(
+          text: TextSpan(
+            text: subtext,
+            style: TextStyle(
+              fontSize: 9.5,
+              fontWeight: FontWeight.w500,
+              color: label.waiting
+                  ? const Color(0xfff0cf8a)
+                  : const Color(0xff8fa7ab),
+            ),
+          ),
+          maxLines: 1,
+          textDirection: TextDirection.ltr,
+        )..layout();
+      }
+
+      final hasDot = dotColor != null;
+      final contentW = math.max(
+        titleTp.width + (hasDot ? 11.0 : 0.0),
+        subTp?.width ?? 0.0,
       );
+      final pillW = contentW + 14.0;
+      final pillH = subTp != null ? 31.0 : 20.0;
+      final hasBubble = label.bubble != null && label.bubble!.isNotEmpty;
+      final totalTopExtra = hasBubble ? 26.0 : 0.0;
+
+      var sy = syBase;
+      for (var step = 0; step < 3; step++) {
+        final candidate = Rect.fromLTRB(
+          sx - pillW * 0.5,
+          sy - pillH * 0.5 - totalTopExtra,
+          sx + pillW * 0.5,
+          sy + pillH * 0.5,
+        );
+        if (!occupied.any((r) => r.overlaps(candidate))) {
+          occupied.add(candidate);
+          break;
+        }
+        sy -= 22.0;
+      }
+
+      placed.add((label, Offset(sx, sy), titleTp, subTp, hasDot, pillW, pillH));
+    }
+
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    // Paint lower-priority labels first so waiting/selected session cards layer cleanly on top.
+    for (final entry in placed.reversed) {
+      final (label, center, titleTp, subTp, hasDot, pillW, pillH) = entry;
+      final isWhiteboard = label.kind == 'whiteboard';
+      final isCafe = label.kind == 'cafe';
+      final isWindow = label.kind == 'window';
+      final bubbleOffsetY = (pillH * 0.5) + 15.0;
+
+      if (label.bubble != null && label.bubble!.isNotEmpty) {
+        final (bBg, bBorder, bFg) = _bubblePalette(label);
+        _paintSpeechBubble(
+          canvas,
+          label.bubble!,
+          Offset(center.dx, center.dy - bubbleOffsetY),
+          bg: bBg,
+          border: bBorder,
+          fg: bFg,
+        );
+      }
+
+      final rrect = RRect.fromRectAndRadius(
+        Rect.fromCenter(center: center, width: pillW, height: pillH),
+        const Radius.circular(6),
+      );
+      canvas.drawRRect(
+        rrect.shift(const Offset(0, 1.5)),
+        Paint()..color = const Color(0x66000000),
+      );
+      canvas.drawRRect(
+        rrect,
+        Paint()
+          ..color = isCafe
+              ? const Color(0xe01c1610)
+              : isWindow
+              ? const Color(0xe0101d24)
+              : const Color(0xe011191b),
+      );
+      canvas.drawRRect(
+        rrect,
+        Paint()
+          ..color = label.waiting
+              ? const Color(0xffffc857)
+              : label.error
+              ? const Color(0xffff7b72)
+              : (label.selected || isWhiteboard)
+              ? const Color(0xff7fd1c7)
+              : isCafe
+              ? const Color(0xffd4a373)
+              : isWindow
+              ? const Color(0xff4a7b94)
+              : const Color(0xff2c3b3f)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0,
+      );
+
+      final titleRowW = titleTp.width + (hasDot ? 11.0 : 0.0);
+      final titleLeft = center.dx - titleRowW * 0.5;
+      final titleTop = subTp != null
+          ? center.dy - pillH * 0.5 + 3.5
+          : center.dy - titleTp.height * 0.5;
+      if (hasDot) {
+        final dotColor = _statusDotColor(label)!;
+        canvas.drawCircle(
+          Offset(titleLeft + 3.0, titleTop + titleTp.height * 0.5),
+          3.0,
+          Paint()..color = dotColor,
+        );
+      }
+      titleTp.paint(canvas, Offset(titleLeft + (hasDot ? 9.5 : 0.0), titleTop));
+      if (subTp != null) {
+        subTp.paint(
+          canvas,
+          Offset(
+            center.dx - subTp.width * 0.5,
+            titleTop + titleTp.height + 1.0,
+          ),
+        );
+      }
     }
     canvas.restore();
   }
 
-  void _paintPill(
+  void _paintSpeechBubble(
     Canvas canvas,
     String text,
     Offset center, {
@@ -501,20 +711,22 @@ class _ProjectedLabelsPainter extends CustomPainter {
     final tp = TextPainter(
       text: TextSpan(
         text: text,
-        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: fg),
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+          color: fg,
+        ),
       ),
       maxLines: 1,
       textDirection: TextDirection.ltr,
     )..layout();
-    final bw = tp.width + 12;
+    final bw = tp.width + 14;
     const bh = 19.0;
-    final rrect = RRect.fromRectAndRadius(
-      Rect.fromCenter(center: center, width: bw, height: bh),
-      const Radius.circular(6),
-    );
+    final rect = Rect.fromCenter(center: center, width: bw, height: bh);
+    final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(7));
     canvas.drawRRect(
       rrect.shift(const Offset(0, 1.5)),
-      Paint()..color = const Color(0x66000000),
+      Paint()..color = const Color(0x55000000),
     );
     canvas.drawRRect(rrect, Paint()..color = bg);
     canvas.drawRRect(
@@ -524,6 +736,28 @@ class _ProjectedLabelsPainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.0,
     );
+
+    final tail = Path()
+      ..moveTo(center.dx - 4, rect.bottom - 0.5)
+      ..lineTo(center.dx, rect.bottom + 4.5)
+      ..lineTo(center.dx + 4, rect.bottom - 0.5)
+      ..close();
+    canvas.drawPath(tail, Paint()..color = bg);
+    canvas.drawLine(
+      Offset(center.dx - 4, rect.bottom),
+      Offset(center.dx, rect.bottom + 4.5),
+      Paint()
+        ..color = border
+        ..strokeWidth = 1.0,
+    );
+    canvas.drawLine(
+      Offset(center.dx + 4, rect.bottom),
+      Offset(center.dx, rect.bottom + 4.5),
+      Paint()
+        ..color = border
+        ..strokeWidth = 1.0,
+    );
+
     tp.paint(
       canvas,
       Offset(center.dx - tp.width / 2, center.dy - tp.height / 2),
@@ -562,11 +796,12 @@ String encodeOffice3dSceneJson(
   return jsonEncode({
     'sky_phase': scene.skyPhase.name,
     'weather': weather.name,
+    'clock_label': scene.formattedClock12h,
     'show_ambient_life': showAmbientLife,
     'waiting_approvals': scene.whiteboard.waitingApprovals,
     'active_agents': scene.whiteboard.activeAgents,
     'whiteboard_metrics':
-        '${formatCompactTokens(scene.whiteboard.totalTokens)} tok  ${formatUsdMicros(scene.whiteboard.totalCostUsdMicros)}',
+        '${formatCompactTokens(scene.whiteboard.totalTokens)} tok · ${formatUsdMicros(scene.whiteboard.totalCostUsdMicros)} · Tap',
     'desks': [
       for (final d in scene.desks)
         {
@@ -576,6 +811,7 @@ String encodeOffice3dSceneJson(
           'mood': moodName(d.mood),
           'tool_kind': toolName(d.toolKind),
           'bubble_text': d.bubbleText,
+          'status_line': d.statusSubtext,
           'context_fill': d.contextFillFraction,
           'monitor_count': d.monitorCount,
           'active_subagents': d.activeSubagents,

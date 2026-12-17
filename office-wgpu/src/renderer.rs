@@ -603,6 +603,7 @@ mod tests {
                 mood: WorkerMood::WaitingApproval,
                 tool_kind: ToolKind::Execute,
                 bubble_text: Some("cargo test".to_string()),
+                status_line: None,
                 context_fill: 0.65,
                 monitor_count: 2,
                 active_subagents: vec!["sub".to_string()],

@@ -97,10 +97,25 @@ void main() {
       );
 
       expect(find.text('Ambient On'), findsOneWidget);
+      expect(find.text('LIVE'), findsOneWidget);
       expect(find.text('triage / wait wants approval'), findsOneWidget);
       expect(find.widgetWithText(FilledButton, 'Review'), findsOneWidget);
 
-      // Tapping ambient toggle flips Ambient On <-> Ambient Off cleanly.
+      // Tapping an event row in the live ticker selects its session cleanly.
+      await tester.tap(find.textContaining('Reading lib/main.dart'));
+      await tester.pump();
+      expect(find.text('Jump to Terminal'), findsOneWidget);
+      await tester.tap(find.byTooltip('Close inspector'));
+      await tester.pump();
+
+      // Tapping Live toggles the ticker visibility, and ambient toggle flips Ambient On <-> Ambient Off.
+      await tester.tap(find.text('Live'));
+      await tester.pump();
+      expect(find.text('LIVE'), findsNothing);
+      await tester.tap(find.text('Live'));
+      await tester.pump();
+      expect(find.text('LIVE'), findsOneWidget);
+
       await tester.tap(find.text('Ambient On'));
       await tester.pump();
       expect(find.text('Ambient Off'), findsOneWidget);

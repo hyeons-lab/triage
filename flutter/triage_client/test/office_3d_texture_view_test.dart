@@ -94,11 +94,17 @@ void main() {
           jsonDecode((updateCall.arguments as Map)['json'] as String)
               as Map<String, dynamic>;
       expect(decoded['sky_phase'], 'day');
+      expect(decoded['clock_label'], '2:00 PM');
       expect(decoded['active_agents'], 1);
       expect(decoded['whiteboard_metrics'], isA<String>());
-      expect((decoded['desks'] as List).single['monitor_count'], 2);
+      final encodedDesk =
+          (decoded['desks'] as List).single as Map<String, dynamic>;
+      expect(encodedDesk['monitor_count'], 2);
+      expect(encodedDesk['status_line'], 'Claude · 40% ctx');
+      expect(find.text('LIVE'), findsOneWidget);
+      expect(find.textContaining('Editing widget'), findsOneWidget);
 
-      // Deliver label projections from native callback.
+      // Deliver label projections from native callback (including window, resident, subagent, and subtext).
       await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
         channel.name,
         channel.codec.encodeMethodCall(
@@ -107,12 +113,47 @@ void main() {
             'height': 600,
             'labels': jsonEncode([
               {
+                'kind': 'window',
+                'text': 'SF · 2:00 PM · Sunny',
+                'mood': 'window',
+                'x': 240.0,
+                'y': 110.0,
+                'waiting': false,
+                'selected': false,
+                'error': false,
+              },
+              {
+                'kind': 'resident',
+                'text': 'Nova',
+                'bubble': 'Brewing espresso',
+                'mood': 'resident',
+                'x': 610.0,
+                'y': 220.0,
+                'waiting': false,
+                'selected': false,
+                'error': false,
+              },
+              {
                 'kind': 'session',
                 'session_id': 's1',
                 'text': 'triage / 3d',
-                'bubble': 'edit_file',
+                'subtext': 'Claude · 40% ctx',
+                'bubble': 'Editing widget',
+                'mood': 'typing',
                 'x': 400.0,
                 'y': 300.0,
+                'waiting': false,
+                'selected': false,
+                'error': false,
+              },
+              {
+                'kind': 'subagent',
+                'session_id': 's1',
+                'text': 'researcher',
+                'bubble': 'Assisting',
+                'mood': 'subagent',
+                'x': 440.0,
+                'y': 320.0,
                 'waiting': false,
                 'selected': false,
                 'error': false,

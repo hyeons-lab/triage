@@ -2,7 +2,7 @@
 
 use glam::{Mat4, Vec3, Vec4};
 
-use crate::scene::{OfficeWorld, ProjectedLabel, WHITEBOARD_HIT_ID, WorkerMood};
+use crate::scene::{OfficeWorld, ProjectedLabel, WHITEBOARD_HIT_ID, WeatherKind, WorkerMood};
 
 #[derive(Debug, Clone)]
 pub struct OrbitCamera {
@@ -85,19 +85,46 @@ impl OrbitCamera {
         width: f32,
         height: f32,
     ) -> Vec<ProjectedLabel> {
-        let mut out = Vec::with_capacity(world.desks.len() + world.residents.len() + 3);
+        let mut out = Vec::with_capacity(world.desks.len() * 2 + world.residents.len() + 4);
+
+        // SF Skyline window live time & weather badge.
+        let window_anchor = Vec3::new(-2.8, 3.52, -5.12);
+        if let Some((x, y)) = self.project_point(window_anchor, width, height) {
+            let weather = weather_label(world.weather);
+            let text = match world.clock_label.as_deref() {
+                Some(clock) if !clock.trim().is_empty() => {
+                    format!("SF · {} · {weather}", clock.trim())
+                }
+                _ => format!("SF SKYLINE · {weather}"),
+            };
+            out.push(ProjectedLabel {
+                kind: "window",
+                session_id: None,
+                text,
+                subtext: None,
+                bubble: None,
+                mood: Some("window"),
+                x,
+                y,
+                waiting: false,
+                selected: false,
+                error: false,
+            });
+        }
 
         // Whiteboard status label on the right half of the back wall.
-        let whiteboard_anchor = Vec3::new(3.2, 2.65, -5.12);
+        let whiteboard_anchor = Vec3::new(3.2, 2.75, -5.12);
         if let Some((x, y)) = self.project_point(whiteboard_anchor, width, height) {
             out.push(ProjectedLabel {
                 kind: "whiteboard",
                 session_id: None,
                 text: format!(
-                    "WHITEBOARD  Active {}  Wait {}",
+                    "WHITEBOARD · {} Active · {} Wait",
                     world.active_agents, world.waiting_approvals
                 ),
-                bubble: world.whiteboard_metrics.clone(),
+                subtext: world.whiteboard_metrics.clone(),
+                bubble: None,
+                mood: Some("whiteboard"),
                 x,
                 y,
                 waiting: world.waiting_approvals > 0,
@@ -113,7 +140,9 @@ impl OrbitCamera {
                 kind: "cafe",
                 session_id: None,
                 text: "CAFE".to_string(),
+                subtext: None,
                 bubble: None,
+                mood: Some("cafe"),
                 x,
                 y,
                 waiting: false,
@@ -128,8 +157,15 @@ impl OrbitCamera {
             out.push(ProjectedLabel {
                 kind: "host",
                 session_id: None,
-                text: "You (Review)".to_string(),
-                bubble: None,
+                text: if world.waiting_approvals > 0 {
+                    "You (Review)".to_string()
+                } else {
+                    "You (Lounge)".to_string()
+                },
+                subtext: None,
+                bubble: (world.waiting_approvals > 0)
+                    .then(|| format!("Review {} waiting!", world.waiting_approvals)),
+                mood: Some("host"),
                 x,
                 y,
                 waiting: world.waiting_approvals > 0,
@@ -146,7 +182,11 @@ impl OrbitCamera {
                         kind: "resident",
                         session_id: None,
                         text: res.data.name.clone(),
-                        bubble: None,
+                        subtext: None,
+                        bubble: Some(
+                            resident_activity(res.waypoint_index, res.is_walking).to_string(),
+                        ),
+                        mood: Some("resident"),
                         x,
                         y,
                         waiting: false,
@@ -164,13 +204,38 @@ impl OrbitCamera {
                     kind: "session",
                     session_id: Some(desk.data.session_id.clone()),
                     text: desk.data.label.clone(),
+                    subtext: desk.data.status_line.clone(),
                     bubble: desk.data.bubble_text.clone(),
+                    mood: Some(mood_tag(desk.data.mood)),
                     x,
                     y,
                     waiting: desk.data.mood == WorkerMood::WaitingApproval,
                     selected: desk.data.is_selected,
                     error: desk.data.mood == WorkerMood::ErrorSpark,
                 });
+            }
+
+            for sub in &desk.subagents {
+                let sub_anchor = sub.current_world + Vec3::new(0.0, 1.32, 0.0);
+                if let Some((x, y)) = self.project_point(sub_anchor, width, height) {
+                    out.push(ProjectedLabel {
+                        kind: "subagent",
+                        session_id: Some(desk.data.session_id.clone()),
+                        text: sub.name.clone(),
+                        subtext: None,
+                        bubble: Some(if sub.is_walking {
+                            "Walking in...".to_string()
+                        } else {
+                            "Assisting".to_string()
+                        }),
+                        mood: Some("subagent"),
+                        x,
+                        y,
+                        waiting: false,
+                        selected: desk.data.is_selected,
+                        error: false,
+                    });
+                }
             }
         }
         out
@@ -240,6 +305,40 @@ impl OrbitCamera {
     }
 }
 
+fn weather_label(weather: WeatherKind) -> &'static str {
+    match weather {
+        WeatherKind::Clear => "Sunny",
+        WeatherKind::Clouds => "Cloudy",
+        WeatherKind::Rain => "Rain",
+    }
+}
+
+fn resident_activity(waypoint_index: usize, is_walking: bool) -> &'static str {
+    match (waypoint_index, is_walking) {
+        (0, true) => "Heading to cafe",
+        (0, false) => "Brewing espresso",
+        (1, true) => "Heading to board",
+        (1, false) => "Checking metrics",
+        (2, true) => "Heading to shelf",
+        (2, false) => "Browsing books",
+        (3, true) => "Heading to lounge",
+        (3, false) => "Relaxing in lounge",
+        (_, true) => "Strolling office",
+        (_, false) => "Chatting by desks",
+    }
+}
+
+fn mood_tag(mood: WorkerMood) -> &'static str {
+    match mood {
+        WorkerMood::Typing => "typing",
+        WorkerMood::Thinking => "thinking",
+        WorkerMood::WaitingApproval => "waiting",
+        WorkerMood::Napping => "napping",
+        WorkerMood::Completed => "completed",
+        WorkerMood::ErrorSpark => "error",
+    }
+}
+
 fn perspective_rh(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> Mat4 {
     let f = 1.0 / (fov_y_rad * 0.5).tan();
     let nf = 1.0 / (z_near - z_far);
@@ -266,7 +365,7 @@ fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::{DeskInput, OfficeSceneInput, ToolKind};
+    use crate::scene::{DeskInput, OfficeSceneInput, ResidentInput, ToolKind};
 
     #[test]
     fn orbit_clamps_pitch_and_distance() {
@@ -293,6 +392,7 @@ mod tests {
                 mood: WorkerMood::Typing,
                 tool_kind: ToolKind::Edit,
                 bubble_text: None,
+                status_line: None,
                 context_fill: 0.2,
                 monitor_count: 1,
                 active_subagents: vec![],
@@ -350,6 +450,7 @@ mod tests {
                 mood: WorkerMood::Typing,
                 tool_kind: ToolKind::Edit,
                 bubble_text: Some("edit_file".to_string()),
+                status_line: Some("Claude · 40% ctx".to_string()),
                 context_fill: 0.4,
                 monitor_count: 1,
                 active_subagents: vec![],
@@ -391,6 +492,7 @@ mod tests {
                 mood: WorkerMood::Typing,
                 tool_kind: ToolKind::Read,
                 bubble_text: None,
+                status_line: None,
                 context_fill: 0.3,
                 monitor_count: 1,
                 active_subagents: vec![],
@@ -429,5 +531,87 @@ mod tests {
             cam.hit_test(wx, wy, 800.0, 600.0, &world).as_deref(),
             Some(WHITEBOARD_HIT_ID)
         );
+    }
+
+    #[test]
+    fn project_labels_includes_window_resident_activity_and_subagents() {
+        let cam = OrbitCamera::default();
+        let mut world = OfficeWorld::default();
+        world.apply_input(OfficeSceneInput {
+            weather: WeatherKind::Clouds,
+            clock_label: Some("10:15 AM".to_string()),
+            show_ambient_life: true,
+            waiting_approvals: 1,
+            active_agents: 1,
+            whiteboard_metrics: Some("24k tok · $0.08 · Tap".to_string()),
+            desks: vec![DeskInput {
+                session_id: "s-main".to_string(),
+                label: "triage / main".to_string(),
+                agent_kind: Some("claude".to_string()),
+                mood: WorkerMood::Typing,
+                tool_kind: ToolKind::Edit,
+                bubble_text: Some("Editing renderer.rs".to_string()),
+                status_line: Some("Claude · 45% ctx · 24k tok · +1 sub".to_string()),
+                context_fill: 0.45,
+                monitor_count: 2,
+                active_subagents: vec!["researcher".to_string()],
+                desk_x: 0.55,
+                desk_y: 0.55,
+                worker_x: 0.55,
+                worker_y: 0.62,
+                is_selected: true,
+            }],
+            residents: vec![ResidentInput {
+                id: "res-1".to_string(),
+                name: "Nova".to_string(),
+                color: 0xff7fd1c7,
+                x: 0.84,
+                y: 0.34,
+            }],
+            ..Default::default()
+        });
+
+        let labels = cam.project_labels(&world, 1000.0, 700.0);
+        let win = labels
+            .iter()
+            .find(|l| l.kind == "window")
+            .expect("window label");
+        assert!(win.text.contains("10:15 AM"));
+        assert!(win.text.contains("Cloudy"));
+
+        let wb = labels
+            .iter()
+            .find(|l| l.kind == "whiteboard")
+            .expect("whiteboard label");
+        assert_eq!(wb.subtext.as_deref(), Some("24k tok · $0.08 · Tap"));
+
+        let host = labels
+            .iter()
+            .find(|l| l.kind == "host")
+            .expect("host label");
+        assert_eq!(host.bubble.as_deref(), Some("Review 1 waiting!"));
+
+        let res = labels
+            .iter()
+            .find(|l| l.kind == "resident")
+            .expect("resident label");
+        assert_eq!(res.bubble.as_deref(), Some("Heading to cafe"));
+
+        let sess = labels
+            .iter()
+            .find(|l| l.kind == "session")
+            .expect("session label");
+        assert_eq!(
+            sess.subtext.as_deref(),
+            Some("Claude · 45% ctx · 24k tok · +1 sub")
+        );
+        assert_eq!(sess.mood, Some("typing"));
+
+        let sub = labels
+            .iter()
+            .find(|l| l.kind == "subagent")
+            .expect("subagent label");
+        assert_eq!(sub.text, "researcher");
+        assert_eq!(sub.bubble.as_deref(), Some("Walking in..."));
     }
 }

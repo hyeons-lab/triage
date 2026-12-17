@@ -355,8 +355,8 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
     );
     for sx in [-5.41_f32, -0.19] {
         out.add_box(
-            Vec3::new(sx, win_c.y - 0.04, win_c.z),
-            Vec3::new(0.07, 0.93, 0.06),
+            Vec3::new(sx, 2.345, win_c.z),
+            Vec3::new(0.07, 0.92, 0.06),
             oak,
             0.0,
         );
@@ -432,14 +432,14 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
 
     // Sky backdrop (non-overlapping top + horizon gradient bands).
     out.add_box(
-        Vec3::new(win_c.x, 2.81, -5.338),
-        Vec3::new(2.54, 0.46, 0.012),
+        Vec3::new(win_c.x, 2.81, -5.330),
+        Vec3::new(2.53, 0.46, 0.008),
         top_sky,
         0.55,
     );
     out.add_box(
-        Vec3::new(win_c.x, 1.885, -5.338),
-        Vec3::new(2.54, 0.465, 0.012),
+        Vec3::new(win_c.x, 1.885, -5.330),
+        Vec3::new(2.53, 0.465, 0.008),
         horizon_sky,
         0.58,
     );
@@ -447,8 +447,8 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
     // Sun or Moon + stars at night.
     if weather != WeatherKind::Rain {
         out.add_box(
-            Vec3::new(-4.35, 2.86, -5.308),
-            Vec3::new(0.18, 0.18, 0.008),
+            Vec3::new(-4.35, 2.86, -5.302),
+            Vec3::new(0.18, 0.18, 0.006),
             orb_color,
             0.92,
         );
@@ -466,8 +466,8 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
         {
             let twinkle = 0.5 + 0.5 * (elapsed * 2.4 + i as f32).sin();
             out.add_box(
-                Vec3::new(sx, sy, -5.308),
-                Vec3::new(0.03, 0.03, 0.008),
+                Vec3::new(sx, sy, -5.302),
+                Vec3::new(0.03, 0.03, 0.006),
                 [0.95, 0.96, 1.0, 1.0],
                 0.55 + twinkle * 0.4,
             );
@@ -477,20 +477,20 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
     // San Francisco Bay + Golden Gate bridge on the left windowpane.
     let bridge_red = [0.76, 0.25, 0.19, 1.0];
     out.add_box(
-        Vec3::new(-4.48, 1.88, -5.286),
-        Vec3::new(0.04, 0.36, 0.008),
+        Vec3::new(-4.48, 1.88, -5.280),
+        Vec3::new(0.04, 0.36, 0.006),
         bridge_red,
         0.15,
     );
     out.add_box(
-        Vec3::new(-3.82, 1.88, -5.286),
-        Vec3::new(0.04, 0.36, 0.008),
+        Vec3::new(-3.82, 1.88, -5.280),
+        Vec3::new(0.04, 0.36, 0.006),
         bridge_red,
         0.15,
     );
     out.add_box(
-        Vec3::new(-4.15, 1.72, -5.268),
-        Vec3::new(0.88, 0.025, 0.006),
+        Vec3::new(-4.15, 1.72, -5.260),
+        Vec3::new(0.88, 0.025, 0.005),
         bridge_red,
         0.15,
     );
@@ -512,21 +512,21 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
     for &(bx, bw, bh) in buildings {
         let base_y = 1.48 + bh * 0.5;
         out.add_box(
-            Vec3::new(bx, base_y, -5.286),
-            Vec3::new(bw, bh * 0.5, 0.008),
+            Vec3::new(bx, base_y, -5.280),
+            Vec3::new(bw, bh * 0.5, 0.006),
             silhouette,
             0.05,
         );
         if city_lit > 0.1 {
             out.add_box(
-                Vec3::new(bx - bw * 0.35, base_y + 0.05, -5.268),
-                Vec3::new(0.035, 0.035, 0.006),
+                Vec3::new(bx - bw * 0.35, base_y + 0.05, -5.260),
+                Vec3::new(0.035, 0.035, 0.005),
                 [1.0, 0.86, 0.48, 1.0],
                 city_lit,
             );
             out.add_box(
-                Vec3::new(bx + bw * 0.30, base_y - 0.08, -5.268),
-                Vec3::new(0.035, 0.035, 0.006),
+                Vec3::new(bx + bw * 0.30, base_y - 0.08, -5.260),
+                Vec3::new(0.035, 0.035, 0.005),
                 [1.0, 0.86, 0.48, 1.0],
                 city_lit,
             );
@@ -534,13 +534,13 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
     }
     // Transamerica pyramid peak stacked cleanly above base top (2.20).
     out.add_box(
-        Vec3::new(-2.62, 2.31, -5.286),
-        Vec3::new(0.08, 0.11, 0.008),
+        Vec3::new(-2.62, 2.31, -5.280),
+        Vec3::new(0.08, 0.11, 0.006),
         silhouette,
         0.05,
     );
 
-    // Drifting clouds or animated rain inside the window.
+    // Drifting clouds or animated rain inside the window (per-cloud staggered Z prevents coplanar overlap).
     let cloud_color = if weather == WeatherKind::Rain {
         [0.48, 0.54, 0.62, 1.0]
     } else {
@@ -556,8 +556,8 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
         let cx = (win_c.x + offset).clamp(-4.8, -0.8);
         let cy = 2.68 + ((ci % 2) as f32) * 0.24;
         out.add_box(
-            Vec3::new(cx, cy, -5.248),
-            Vec3::new(0.32, 0.09, 0.008),
+            Vec3::new(cx, cy, -5.242 + (ci as f32) * 0.004),
+            Vec3::new(0.32, 0.09, 0.0015),
             cloud_color,
             0.32,
         );
@@ -568,8 +568,8 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
             let cycle = (elapsed * 3.4 + ri as f32 * 0.37).fract();
             let ry = 2.95 - cycle * 1.35;
             out.add_box_yaw(
-                Vec3::new(rx, ry, -5.226),
-                Vec3::new(0.014, 0.11, 0.006),
+                Vec3::new(rx, ry, -5.214),
+                Vec3::new(0.014, 0.11, 0.004),
                 0.0,
                 [0.72, 0.86, 0.98, 1.0],
                 0.55,
@@ -580,8 +580,8 @@ fn add_skyline_window(out: &mut OfficeMeshData, sky: SkyPhase, weather: WeatherK
     // Window mullions on front of glass.
     for mx in [-3.65_f32, -1.95] {
         out.add_box(
-            Vec3::new(mx, win_c.y - 0.04, -5.198),
-            Vec3::new(0.04, 0.93, 0.014),
+            Vec3::new(mx, 2.345, -5.184),
+            Vec3::new(0.04, 0.92, 0.012),
             oak,
             0.0,
         );
@@ -1768,6 +1768,7 @@ mod tests {
                 mood: WorkerMood::Typing,
                 tool_kind: ToolKind::Edit,
                 bubble_text: Some("edit_file".to_string()),
+                status_line: None,
                 context_fill: 0.85,
                 monitor_count: 3,
                 active_subagents: vec!["helper-1".to_string()],

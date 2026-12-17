@@ -70,6 +70,8 @@ pub struct DeskInput {
     #[serde(default)]
     pub bubble_text: Option<String>,
     #[serde(default)]
+    pub status_line: Option<String>,
+    #[serde(default)]
     pub context_fill: f32,
     #[serde(default = "default_monitor_count")]
     pub monitor_count: u8,
@@ -110,6 +112,8 @@ pub struct OfficeSceneInput {
     pub active_agents: u32,
     #[serde(default)]
     pub whiteboard_metrics: Option<String>,
+    #[serde(default)]
+    pub clock_label: Option<String>,
     #[serde(default)]
     pub desks: Vec<DeskInput>,
     #[serde(default)]
@@ -157,7 +161,11 @@ pub struct ProjectedLabel {
     pub session_id: Option<String>,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtext: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bubble: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mood: Option<&'static str>,
     pub x: f32,
     pub y: f32,
     pub waiting: bool,
@@ -181,6 +189,7 @@ pub struct OfficeWorld {
     pub waiting_approvals: u32,
     pub active_agents: u32,
     pub whiteboard_metrics: Option<String>,
+    pub clock_label: Option<String>,
     pub desks: Vec<DeskEntity>,
     pub residents: Vec<ResidentEntity>,
     pub elapsed: f32,
@@ -195,6 +204,7 @@ impl Default for OfficeWorld {
             waiting_approvals: 0,
             active_agents: 0,
             whiteboard_metrics: None,
+            clock_label: None,
             desks: Vec::new(),
             residents: Vec::new(),
             elapsed: 0.0,
@@ -210,6 +220,7 @@ impl OfficeWorld {
         self.waiting_approvals = input.waiting_approvals;
         self.active_agents = input.active_agents;
         self.whiteboard_metrics = input.whiteboard_metrics;
+        self.clock_label = input.clock_label;
 
         let mut next_residents = Vec::with_capacity(input.residents.len());
         for (idx, res) in input.residents.into_iter().enumerate() {
@@ -409,6 +420,7 @@ mod tests {
             mood: WorkerMood::Typing,
             tool_kind: ToolKind::Read,
             bubble_text: Some("read_file".to_string()),
+            status_line: None,
             context_fill: 0.45,
             monitor_count: 2,
             active_subagents: vec!["sub-1".to_string()],
@@ -456,6 +468,7 @@ mod tests {
                 mood: WorkerMood::Typing,
                 tool_kind: ToolKind::Edit,
                 bubble_text: None,
+                status_line: None,
                 context_fill: 0.3,
                 monitor_count: 1,
                 active_subagents: vec!["helper-a".to_string()],

@@ -37,6 +37,8 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
       TransformationController();
   final Map<String, Offset> _lerpedWorkerPositions = <String, Offset>{};
   bool _showAmbientLife = true;
+  bool _showLiveTicker = true;
+  bool _tickerExpanded = true;
   bool _native3dUnavailable = false;
   bool _showWhiteboardCard = false;
   OfficeWeather _weather = OfficeWeather.clear;
@@ -169,250 +171,305 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
 
         return Container(
           color: const Color(0xff1b1917),
-          child: Stack(
-            children: [
-              Positioned.fill(
-                child: show3d
-                    ? Office3DTextureView(
-                        scene: scene,
-                        showAmbientLife: _showAmbientLife,
-                        weather: _weather,
-                        resetToken: _cameraResetToken,
-                        controller: widget.controller3d,
-                        onSelectSession: (id) {
-                          if (id == kOfficeWhiteboardHitId) {
-                            widget.store.dispatch(
-                              const AgentOfficeSessionSelected(null),
-                            );
-                            if (mounted) {
-                              setState(() => _showWhiteboardCard = true);
-                            }
-                            return;
-                          }
-                          if (_showWhiteboardCard && mounted) {
-                            setState(() => _showWhiteboardCard = false);
-                          }
-                          widget.store.dispatch(AgentOfficeSessionSelected(id));
-                        },
-                        onJumpToSession: (id) => widget.store.dispatch(
-                          AgentActivityJumpToSessionRequested(id),
-                        ),
-                        onUnavailable: () {
-                          if (mounted) {
-                            setState(() => _native3dUnavailable = true);
-                          }
-                        },
-                      )
-                    : LayoutBuilder(
-                        builder: (context, constraints) {
-                          return InteractiveViewer(
-                            transformationController: _transformController,
-                            minScale: 0.8,
-                            maxScale: 2.8,
-                            boundaryMargin: const EdgeInsets.all(64),
-                            child: SizedBox(
-                              width: constraints.maxWidth,
-                              height: constraints.maxHeight,
-                              child: Center(
-                                child: FittedBox(
-                                  fit: BoxFit.contain,
-                                  child: SizedBox(
-                                    width: _logicalSize.width,
-                                    height: _logicalSize.height,
-                                    child: GestureDetector(
-                                      behavior: HitTestBehavior.opaque,
-                                      onTapUp: (details) => _handleCanvasTap(
-                                        scene,
-                                        details.localPosition,
-                                      ),
-                                      onDoubleTap: () =>
-                                          _handleCanvasDoubleTap(scene),
-                                      child: AnimatedBuilder(
-                                        animation: _controller,
-                                        builder: (context, _) {
-                                          final phase = animate
-                                              ? _controller.value
-                                              : 0.25;
-                                          final workerPositions =
-                                              _resolveWorkerPositions(
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final tickerTop = box.maxWidth >= 900 ? 10.0 : 48.0;
+              return Stack(
+                children: [
+                  Positioned.fill(
+                    child: show3d
+                        ? Office3DTextureView(
+                            scene: scene,
+                            showAmbientLife: _showAmbientLife,
+                            weather: _weather,
+                            resetToken: _cameraResetToken,
+                            controller: widget.controller3d,
+                            onSelectSession: (id) {
+                              if (id == kOfficeWhiteboardHitId) {
+                                widget.store.dispatch(
+                                  const AgentOfficeSessionSelected(null),
+                                );
+                                if (mounted) {
+                                  setState(() => _showWhiteboardCard = true);
+                                }
+                                return;
+                              }
+                              if (_showWhiteboardCard && mounted) {
+                                setState(() => _showWhiteboardCard = false);
+                              }
+                              widget.store.dispatch(
+                                AgentOfficeSessionSelected(id),
+                              );
+                            },
+                            onJumpToSession: (id) => widget.store.dispatch(
+                              AgentActivityJumpToSessionRequested(id),
+                            ),
+                            onUnavailable: () {
+                              if (mounted) {
+                                setState(() => _native3dUnavailable = true);
+                              }
+                            },
+                          )
+                        : LayoutBuilder(
+                            builder: (context, constraints) {
+                              return InteractiveViewer(
+                                transformationController: _transformController,
+                                minScale: 0.8,
+                                maxScale: 2.8,
+                                boundaryMargin: const EdgeInsets.all(64),
+                                child: SizedBox(
+                                  width: constraints.maxWidth,
+                                  height: constraints.maxHeight,
+                                  child: Center(
+                                    child: FittedBox(
+                                      fit: BoxFit.contain,
+                                      child: SizedBox(
+                                        width: _logicalSize.width,
+                                        height: _logicalSize.height,
+                                        child: GestureDetector(
+                                          behavior: HitTestBehavior.opaque,
+                                          onTapUp: (details) =>
+                                              _handleCanvasTap(
                                                 scene,
-                                                animate: animate,
+                                                details.localPosition,
+                                              ),
+                                          onDoubleTap: () =>
+                                              _handleCanvasDoubleTap(scene),
+                                          child: AnimatedBuilder(
+                                            animation: _controller,
+                                            builder: (context, _) {
+                                              final phase = animate
+                                                  ? _controller.value
+                                                  : 0.25;
+                                              final workerPositions =
+                                                  _resolveWorkerPositions(
+                                                    scene,
+                                                    animate: animate,
+                                                  );
+                                              return CustomPaint(
+                                                size: _logicalSize,
+                                                painter: _VirtualOfficePainter(
+                                                  scene: scene,
+                                                  phase: phase,
+                                                  workerPositions:
+                                                      workerPositions,
+                                                  showAmbientLife:
+                                                      _showAmbientLife,
+                                                ),
                                               );
-                                          return CustomPaint(
-                                            size: _logicalSize,
-                                            painter: _VirtualOfficePainter(
-                                              scene: scene,
-                                              phase: phase,
-                                              workerPositions: workerPositions,
-                                              showAmbientLife: _showAmbientLife,
-                                            ),
-                                          );
-                                        },
+                                            },
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),
                                 ),
+                              );
+                            },
+                          ),
+                  ),
+                  Positioned(
+                    top: 10,
+                    right: 12,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (canUse3d) ...[
+                          _OfficeOverlayChip(
+                            icon: show3d
+                                ? Icons.view_in_ar
+                                : Icons.layers_outlined,
+                            label: show3d ? '3D' : '2D',
+                            active: show3d,
+                            onTap: () => widget.store.dispatch(
+                              AgentOfficeRenderModeSelected(
+                                show3d
+                                    ? OfficeRenderMode.mode2d
+                                    : OfficeRenderMode.mode3d,
                               ),
                             ),
-                          );
-                        },
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        if (show3d) ...[
+                          _OfficeOverlayChip(
+                            icon: switch (_weather) {
+                              OfficeWeather.clear => Icons.wb_sunny_outlined,
+                              OfficeWeather.clouds => Icons.cloud_outlined,
+                              OfficeWeather.rain => Icons.grain,
+                            },
+                            label: _weather.label,
+                            active: _weather != OfficeWeather.clear,
+                            onTap: () =>
+                                setState(() => _weather = _weather.next),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        _OfficeOverlayChip(
+                          icon: Icons.analytics_outlined,
+                          label: 'Board',
+                          active: _showWhiteboardCard,
+                          onTap: () {
+                            if (!_showWhiteboardCard) {
+                              widget.store.dispatch(
+                                const AgentOfficeSessionSelected(null),
+                              );
+                            }
+                            setState(
+                              () => _showWhiteboardCard = !_showWhiteboardCard,
+                            );
+                          },
+                        ),
+                        const SizedBox(width: 6),
+                        _OfficeOverlayChip(
+                          icon: Icons.bolt_outlined,
+                          label: 'Live',
+                          active: _showLiveTicker,
+                          onTap: () => setState(
+                            () => _showLiveTicker = !_showLiveTicker,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        _OfficeOverlayChip(
+                          icon: Icons.pets_outlined,
+                          label: _showAmbientLife
+                              ? 'Ambient On'
+                              : 'Ambient Off',
+                          active: _showAmbientLife,
+                          onTap: () => setState(
+                            () => _showAmbientLife = !_showAmbientLife,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        _OfficeOverlayButton(
+                          tooltip: 'Reset office zoom',
+                          icon: Icons.center_focus_strong,
+                          onTap: _resetZoom,
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (_showLiveTicker &&
+                      (state.events.isNotEmpty || scene.desks.isNotEmpty))
+                    Positioned(
+                      top: tickerTop,
+                      left: 12,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 320),
+                        child: _LiveOfficeTicker(
+                          scene: scene,
+                          events: state.events.take(3).toList(),
+                          sessionLabelsById: widget.sessionLabelsById,
+                          expanded: _tickerExpanded,
+                          onToggleExpanded: () => setState(
+                            () => _tickerExpanded = !_tickerExpanded,
+                          ),
+                          onSelectSession: (sessionId) {
+                            setState(() => _showWhiteboardCard = false);
+                            widget.store.dispatch(
+                              AgentOfficeSessionSelected(sessionId),
+                            );
+                          },
+                        ),
                       ),
-              ),
-              Positioned(
-                top: 10,
-                right: 12,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (canUse3d) ...[
-                      _OfficeOverlayChip(
-                        icon: show3d ? Icons.view_in_ar : Icons.layers_outlined,
-                        label: show3d ? '3D' : '2D',
-                        active: show3d,
-                        onTap: () => widget.store.dispatch(
-                          AgentOfficeRenderModeSelected(
-                            show3d
-                                ? OfficeRenderMode.mode2d
-                                : OfficeRenderMode.mode3d,
+                    ),
+                  if (scene.desks.isEmpty && !_showWhiteboardCard)
+                    Positioned(
+                      left: 12,
+                      bottom: 12,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xe6141d20),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xff2a363a)),
+                        ),
+                        child: const Text(
+                          'Office is quiet. Start an agent session to assign a desk.',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: Color(0xff9bb0b3),
                           ),
                         ),
                       ),
-                      const SizedBox(width: 6),
-                    ],
-                    if (show3d) ...[
-                      _OfficeOverlayChip(
-                        icon: switch (_weather) {
-                          OfficeWeather.clear => Icons.wb_sunny_outlined,
-                          OfficeWeather.clouds => Icons.cloud_outlined,
-                          OfficeWeather.rain => Icons.grain,
-                        },
-                        label: _weather.label,
-                        active: _weather != OfficeWeather.clear,
-                        onTap: () => setState(() => _weather = _weather.next),
-                      ),
-                      const SizedBox(width: 6),
-                    ],
-                    _OfficeOverlayChip(
-                      icon: Icons.analytics_outlined,
-                      label: 'Board',
-                      active: _showWhiteboardCard,
-                      onTap: () {
-                        if (!_showWhiteboardCard) {
-                          widget.store.dispatch(
-                            const AgentOfficeSessionSelected(null),
-                          );
-                        }
-                        setState(
-                          () => _showWhiteboardCard = !_showWhiteboardCard,
-                        );
-                      },
                     ),
-                    const SizedBox(width: 6),
-                    _OfficeOverlayChip(
-                      icon: Icons.pets_outlined,
-                      label: _showAmbientLife ? 'Ambient On' : 'Ambient Off',
-                      active: _showAmbientLife,
-                      onTap: () =>
-                          setState(() => _showAmbientLife = !_showAmbientLife),
-                    ),
-                    const SizedBox(width: 6),
-                    _OfficeOverlayButton(
-                      tooltip: 'Reset office zoom',
-                      icon: Icons.center_focus_strong,
-                      onTap: _resetZoom,
-                    ),
-                  ],
-                ),
-              ),
-              if (scene.desks.isEmpty && !_showWhiteboardCard)
-                Positioned(
-                  left: 12,
-                  bottom: 12,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xe6141d20),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: const Color(0xff2a363a)),
-                    ),
-                    child: const Text(
-                      'Office is quiet. Start an agent session to assign a desk.',
-                      style: TextStyle(fontSize: 11, color: Color(0xff9bb0b3)),
-                    ),
-                  ),
-                ),
-              if (selectedDesk == null &&
-                  waitingDesk != null &&
-                  !_showWhiteboardCard)
-                Positioned(
-                  left: 12,
-                  bottom: 12,
-                  child: _WaitingApprovalBanner(
-                    waitingCount: scene.whiteboard.waitingApprovals,
-                    firstSessionLabel: waitingDesk.label,
-                    onSelectWaiting: () => widget.store.dispatch(
-                      AgentOfficeSessionSelected(waitingDesk.sessionId),
-                    ),
-                    onReviewNow: () => widget.store.dispatch(
-                      AgentActivityJumpToSessionRequested(
-                        waitingDesk.sessionId,
-                      ),
-                    ),
-                  ),
-                ),
-              if (selectedDesk != null)
-                Positioned(
-                  left: 12,
-                  right: 12,
-                  bottom: 12,
-                  child: Align(
-                    alignment: Alignment.bottomLeft,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 460),
-                      child: _DeskInspectorCard(
-                        desk: selectedDesk,
-                        onClose: () => widget.store.dispatch(
-                          const AgentOfficeSessionSelected(null),
+                  if (selectedDesk == null &&
+                      waitingDesk != null &&
+                      !_showWhiteboardCard)
+                    Positioned(
+                      left: 12,
+                      bottom: 12,
+                      child: _WaitingApprovalBanner(
+                        waitingCount: scene.whiteboard.waitingApprovals,
+                        firstSessionLabel: waitingDesk.label,
+                        onSelectWaiting: () => widget.store.dispatch(
+                          AgentOfficeSessionSelected(waitingDesk.sessionId),
                         ),
-                        onJumpToSession: () => widget.store.dispatch(
+                        onReviewNow: () => widget.store.dispatch(
                           AgentActivityJumpToSessionRequested(
-                            selectedDesk.sessionId,
+                            waitingDesk.sessionId,
                           ),
                         ),
                       ),
                     ),
-                  ),
-                )
-              else if (_showWhiteboardCard)
-                Positioned(
-                  left: 12,
-                  right: 12,
-                  bottom: 12,
-                  child: Align(
-                    alignment: Alignment.bottomLeft,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 480),
-                      child: _WhiteboardBreakdownCard(
-                        scene: scene,
-                        onClose: () =>
-                            setState(() => _showWhiteboardCard = false),
-                        onSelectDesk: (sessionId) {
-                          setState(() => _showWhiteboardCard = false);
-                          widget.store.dispatch(
-                            AgentOfficeSessionSelected(sessionId),
-                          );
-                        },
-                        onJumpToSession: (sessionId) => widget.store.dispatch(
-                          AgentActivityJumpToSessionRequested(sessionId),
+                  if (selectedDesk != null)
+                    Positioned(
+                      left: 12,
+                      right: 12,
+                      bottom: 12,
+                      child: Align(
+                        alignment: Alignment.bottomLeft,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 460),
+                          child: _DeskInspectorCard(
+                            desk: selectedDesk,
+                            onClose: () => widget.store.dispatch(
+                              const AgentOfficeSessionSelected(null),
+                            ),
+                            onJumpToSession: () => widget.store.dispatch(
+                              AgentActivityJumpToSessionRequested(
+                                selectedDesk.sessionId,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                  else if (_showWhiteboardCard)
+                    Positioned(
+                      left: 12,
+                      right: 12,
+                      bottom: 12,
+                      child: Align(
+                        alignment: Alignment.bottomLeft,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 480),
+                          child: _WhiteboardBreakdownCard(
+                            scene: scene,
+                            onClose: () =>
+                                setState(() => _showWhiteboardCard = false),
+                            onSelectDesk: (sessionId) {
+                              setState(() => _showWhiteboardCard = false);
+                              widget.store.dispatch(
+                                AgentOfficeSessionSelected(sessionId),
+                              );
+                            },
+                            onJumpToSession: (sessionId) =>
+                                widget.store.dispatch(
+                                  AgentActivityJumpToSessionRequested(
+                                    sessionId,
+                                  ),
+                                ),
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ),
-            ],
+                ],
+              );
+            },
           ),
         );
       },
@@ -1857,5 +1914,162 @@ class _VirtualOfficePainter extends CustomPainter {
         oldDelegate.phase != phase ||
         oldDelegate.showAmbientLife != showAmbientLife ||
         oldDelegate.workerPositions != workerPositions;
+  }
+}
+
+class _LiveOfficeTicker extends StatelessWidget {
+  const _LiveOfficeTicker({
+    required this.scene,
+    required this.events,
+    required this.sessionLabelsById,
+    required this.expanded,
+    required this.onToggleExpanded,
+    required this.onSelectSession,
+  });
+
+  final VirtualOfficeScene scene;
+  final List<AgentActivityEventVm> events;
+  final Map<String, String> sessionLabelsById;
+  final bool expanded;
+  final VoidCallback onToggleExpanded;
+  final ValueChanged<String> onSelectSession;
+
+  Color _eventDotColor(AgentActivityEventVm event) {
+    if (event.kind == 'approval_requested' || event.decision == 'deny') {
+      return const Color(0xffffc857);
+    }
+    if (event.kind == 'subagent_started' || event.kind == 'subagent_stopped') {
+      return const Color(0xff5fd38d);
+    }
+    if (event.kind == 'tool_use' || event.kind == 'tool_result') {
+      return const Color(0xff7fd1c7);
+    }
+    return const Color(0xff9bb0b3);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasWaiting = scene.whiteboard.waitingApprovals > 0;
+    final hasActive = scene.whiteboard.activeAgents > 0;
+    final headerDot = hasWaiting
+        ? const Color(0xffffc857)
+        : hasActive
+        ? const Color(0xff5fd38d)
+        : const Color(0xff7f8b8d);
+
+    return Material(
+      color: const Color(0xe611191b),
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: hasWaiting
+                ? const Color(0x99ffc857)
+                : const Color(0xff2c383b),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            InkWell(
+              onTap: onToggleExpanded,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      color: headerDot,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  const Text(
+                    'LIVE',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0.6,
+                      color: Color(0xffe6eded),
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                  Flexible(
+                    child: Text(
+                      '${scene.whiteboard.activeAgents} active · '
+                      '${scene.whiteboard.waitingApprovals} wait · '
+                      '${formatCompactTokens(scene.whiteboard.totalTokens)} tok',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xffb8cbce),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    expanded
+                        ? Icons.keyboard_arrow_up
+                        : Icons.keyboard_arrow_down,
+                    size: 14,
+                    color: const Color(0xff8a999b),
+                  ),
+                ],
+              ),
+            ),
+            if (expanded && events.isNotEmpty) ...[
+              const SizedBox(height: 5),
+              for (final event in events)
+                InkWell(
+                  onTap: () => onSelectSession(event.sessionId),
+                  borderRadius: BorderRadius.circular(5),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            color: _eventDotColor(event),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          formatTimestampHms(event.timestampMs),
+                          style: const TextStyle(
+                            fontSize: 9.5,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                            color: Color(0xff7f8b8d),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '${(sessionLabelsById[event.sessionId] ?? event.sessionId).trim()}: ${event.summary}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              color: Color(0xffd2dfe1),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 }
