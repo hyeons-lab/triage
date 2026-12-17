@@ -212,11 +212,23 @@ private class OfficeTextureSession private constructor(
     if (requestedWidth <= 0 || requestedHeight <= 0 || handle == 0L) return
     val (cw, ch) = clampDimensions(requestedWidth, requestedHeight)
     synchronized(surfaceLock) {
+      if (disposed.get() || handle == 0L) return
       if (cw == width && ch == height) return
       width = cw
       height = ch
       producer.setSize(cw, ch)
-      Office3DNative.nativeResize(handle, cw, ch)
+      // ImageReaderSurfaceProducer allocates a new Surface lazily on producer.surface
+      // after setSize(); re-attach so wgpu recreates its swapchain against the new queue.
+      val nextSurface = producer.surface
+      if (nextSurface.isValid && nextSurface !== attachedSurface) {
+        attachedSurface = null
+        Office3DNative.nativeDetachSurface(handle)
+        if (Office3DNative.nativeAttachSurface(handle, nextSurface, cw, ch)) {
+          attachedSurface = nextSurface
+        }
+      } else {
+        Office3DNative.nativeResize(handle, cw, ch)
+      }
     }
   }
 

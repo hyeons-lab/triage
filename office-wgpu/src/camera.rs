@@ -30,7 +30,7 @@ impl OrbitCamera {
     }
 
     pub fn zoom(&mut self, delta: f32) {
-        self.distance = (self.distance + delta).clamp(7.5, 26.0);
+        self.distance = (self.distance + delta).clamp(7.5, 30.0);
     }
 
     pub fn reset(&mut self) {
@@ -47,7 +47,16 @@ impl OrbitCamera {
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         let safe_aspect = aspect.max(0.25);
-        let proj = perspective_rh(42.0_f32.to_radians(), safe_aspect, 0.2, 80.0);
+        let base_fov_y = 42.0_f32.to_radians();
+        // Expand vertical FOV on portrait viewports so horizontal room framing stays intact.
+        let fov_y = if safe_aspect < 1.0 {
+            let desired_half_tan_x = (base_fov_y * 0.5).tan() * 1.45;
+            let adaptive_y = 2.0 * (desired_half_tan_x / safe_aspect).atan();
+            adaptive_y.clamp(base_fov_y, 85.0_f32.to_radians())
+        } else {
+            base_fov_y
+        };
+        let proj = perspective_rh(fov_y, safe_aspect, 0.2, 80.0);
         let view = look_at_rh(self.eye_position(), self.target, Vec3::Y);
         proj * view
     }
@@ -257,7 +266,7 @@ mod tests {
         cam.zoom(-100.0);
         assert!((cam.distance - 7.5).abs() < 1e-4);
         cam.zoom(100.0);
-        assert!((cam.distance - 26.0).abs() < 1e-4);
+        assert!((cam.distance - 30.0).abs() < 1e-4);
     }
 
     #[test]
@@ -350,6 +359,47 @@ mod tests {
             assert!(
                 label.x >= 0.0 && label.x <= 800.0 && label.y >= 0.0 && label.y <= 600.0,
                 "label {kind} out of bounds: ({}, {})",
+                label.x,
+                label.y
+            );
+        }
+    }
+
+    #[test]
+    fn project_labels_fits_room_in_portrait_viewport() {
+        let cam = OrbitCamera::default();
+        let mut world = OfficeWorld::default();
+        world.apply_input(OfficeSceneInput {
+            waiting_approvals: 1,
+            active_agents: 1,
+            desks: vec![DeskInput {
+                session_id: "s-center".to_string(),
+                label: "triage / center".to_string(),
+                agent_kind: Some("claude".to_string()),
+                mood: WorkerMood::Typing,
+                tool_kind: ToolKind::Read,
+                bubble_text: None,
+                context_fill: 0.3,
+                monitor_count: 1,
+                active_subagents: vec![],
+                desk_x: 0.5,
+                desk_y: 0.5,
+                worker_x: 0.5,
+                worker_y: 0.55,
+                is_selected: false,
+            }],
+            ..Default::default()
+        });
+
+        let labels = cam.project_labels(&world, 420.0, 760.0);
+        for kind in ["whiteboard", "cafe", "host", "session"] {
+            let label = labels
+                .iter()
+                .find(|l| l.kind == kind)
+                .unwrap_or_else(|| panic!("expected label kind {kind}"));
+            assert!(
+                label.x >= 0.0 && label.x <= 420.0 && label.y >= 0.0 && label.y <= 760.0,
+                "portrait label {kind} out of bounds: ({}, {})",
                 label.x,
                 label.y
             );

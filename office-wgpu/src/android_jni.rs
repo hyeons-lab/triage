@@ -169,6 +169,7 @@ impl AndroidOfficeRuntime {
                             AndroidSurfaceRenderer::new(window, init_w, init_h)
                         {
                             renderer = Some(new_renderer);
+                            last_pushed_labels.clear();
                             let mut ctrl = thread_shared
                                 .control
                                 .lock()

@@ -228,4 +228,13 @@ void main() {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     expect(isPlatformOffice3dSupported(), isFalse);
   });
+
+  test(
+    'clampOffice3dDimensions preserves aspect ratio within 1280 edge cap',
+    () {
+      expect(clampOffice3dDimensions(1800, 900), (1280, 640));
+      expect(clampOffice3dDimensions(600, 1600), (480, 1280));
+      expect(clampOffice3dDimensions(20, 30), (64, 64));
+    },
+  );
 }
