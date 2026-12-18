@@ -4,7 +4,7 @@ mod android_jni;
 mod android_surface;
 pub mod camera;
 pub mod ffi;
-pub mod mesh;
+pub mod office_scene;
 pub mod renderer;
 pub mod runtime;
 pub mod scene;

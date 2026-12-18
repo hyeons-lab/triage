@@ -5,9 +5,11 @@ use raw_window_handle::{
     AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
 
+use triage_engine3d::renderer::{EnginePassTargets, EngineRenderer};
+
 use crate::camera::OrbitCamera;
-use crate::renderer::{PassTargets, SceneDrawResources, clamp_dimensions, select_surface_format};
-use crate::scene::OfficeWorld;
+use crate::office_scene::OfficeSceneGraph;
+use crate::renderer::{clamp_dimensions, select_surface_format};
 
 #[link(name = "android")]
 unsafe extern "C" {
@@ -71,7 +73,7 @@ pub(crate) struct AndroidSurfaceRenderer {
     owned_surface: OwnedAndroidSurface,
     config: wgpu::SurfaceConfiguration,
     sample_count: u32,
-    draw: SceneDrawResources,
+    engine_renderer: EngineRenderer,
     attachments: SurfaceAttachments,
 }
 
@@ -160,7 +162,7 @@ impl AndroidSurfaceRenderer {
         };
         surface_ref.configure(&device, &config);
 
-        let draw = SceneDrawResources::new(&device, format, sample_count);
+        let engine_renderer = EngineRenderer::new(&adapter, &device, &queue, format, sample_count);
         let attachments = create_attachments(&device, format, sample_count, safe_w, safe_h);
 
         Ok(Self {
@@ -169,7 +171,7 @@ impl AndroidSurfaceRenderer {
             owned_surface,
             config,
             sample_count,
-            draw,
+            engine_renderer,
             attachments,
         })
     }
@@ -202,7 +204,7 @@ impl AndroidSurfaceRenderer {
 
     pub(crate) fn render_frame(
         &mut self,
-        world: &OfficeWorld,
+        scene: &OfficeSceneGraph,
         camera: &OrbitCamera,
     ) -> Result<bool, String> {
         let Some(surface) = self.owned_surface.surface.as_ref() else {
@@ -238,13 +240,13 @@ impl AndroidSurfaceRenderer {
             None => (&frame_view, None),
         };
 
-        self.draw.encode_pass(
+        self.engine_renderer.encode_passes(
             &self.device,
             &self.queue,
             &mut encoder,
-            world,
+            &scene.engine,
             camera,
-            &PassTargets {
+            &EnginePassTargets {
                 width: self.config.width,
                 height: self.config.height,
                 color_view,
