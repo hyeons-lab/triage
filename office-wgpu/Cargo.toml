@@ -1,5 +1,5 @@
 [workspace]
-members = ["."]
+members = [".", "crates/triage-engine3d"]
 resolver = "3"
 
 [package]
@@ -13,6 +13,7 @@ name = "triage_office_wgpu"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+triage-engine3d = { path = "crates/triage-engine3d" }
 wgpu = "31"
 glam = "0.34"
 bytemuck = { version = "1.25", features = ["derive"] }

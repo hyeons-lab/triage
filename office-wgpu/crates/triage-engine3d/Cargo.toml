@@ -1,0 +1,14 @@
+[package]
+name = "triage-engine3d"
+version = "0.3.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+glam = "0.34"
+gltf = { version = "1", default-features = false, features = ["utils", "names"] }
+hecs = "0.10"
+png = "0.17"
+pollster = "0.4"
+wgpu = "31"
