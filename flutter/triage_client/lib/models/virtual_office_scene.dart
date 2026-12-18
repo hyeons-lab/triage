@@ -35,6 +35,11 @@ class OfficeDeskNode {
     required this.monitorCount,
     required this.totalTokens,
     required this.estimatedCostUsdMicros,
+    this.inputTokens = 0,
+    this.outputTokens = 0,
+    this.cacheReadTokens = 0,
+    this.cacheCreationTokens = 0,
+    this.lastEventMs = 0,
     required this.contextUsedTokens,
     required this.contextWindowTokens,
     this.activeSubagents = const <String>[],
@@ -58,6 +63,11 @@ class OfficeDeskNode {
   final int monitorCount;
   final int totalTokens;
   final int estimatedCostUsdMicros;
+  final int inputTokens;
+  final int outputTokens;
+  final int cacheReadTokens;
+  final int cacheCreationTokens;
+  final int lastEventMs;
   final int contextUsedTokens;
   final int contextWindowTokens;
   final List<String> activeSubagents;
@@ -65,6 +75,29 @@ class OfficeDeskNode {
   final Offset workerPosition;
   final bool isSelected;
   final List<AgentActivityEventVm> recentEvents;
+
+  String get statusSubtext {
+    final parts = <String>[];
+    final kind = (agentKind ?? '').trim();
+    if (kind.isNotEmpty) {
+      parts.add('${kind[0].toUpperCase()}${kind.substring(1).toLowerCase()}');
+    }
+    if (contextWindowTokens > 0) {
+      parts.add('${(contextFillFraction * 100).round()}% ctx');
+    }
+    if (totalTokens > 0) {
+      parts.add('${formatCompactTokens(totalTokens)} tok');
+    }
+    if (activeSubagents.isNotEmpty) {
+      parts.add('+${activeSubagents.length} sub');
+    }
+    if (parts.isEmpty) {
+      if (workState == 'completed') return 'Completed';
+      if (workState != 'idle' && workState.isNotEmpty) return 'Active';
+      return 'Idle';
+    }
+    return parts.join(' · ');
+  }
 }
 
 @immutable
@@ -92,6 +125,10 @@ class OfficeWhiteboardData {
     required this.totalTokens,
     required this.totalCostUsdMicros,
     required this.stickyNoteCount,
+    this.totalInputTokens = 0,
+    this.totalOutputTokens = 0,
+    this.totalCacheReadTokens = 0,
+    this.totalCacheCreationTokens = 0,
   });
 
   final int activeAgents;
@@ -99,6 +136,25 @@ class OfficeWhiteboardData {
   final int totalTokens;
   final int totalCostUsdMicros;
   final int stickyNoteCount;
+  final int totalInputTokens;
+  final int totalOutputTokens;
+  final int totalCacheReadTokens;
+  final int totalCacheCreationTokens;
+}
+
+String formatRelativeAge(int timestampMs, DateTime now) {
+  if (timestampMs <= 0) return '--';
+  final diffSec = math.max(
+    0,
+    (now.millisecondsSinceEpoch - timestampMs) ~/ 1000,
+  );
+  if (diffSec < 10) return 'just now';
+  if (diffSec < 60) return '${diffSec}s ago';
+  final diffMin = diffSec ~/ 60;
+  if (diffMin < 60) return '${diffMin}m ago';
+  final diffHrs = diffMin ~/ 60;
+  if (diffHrs < 24) return '${diffHrs}h ago';
+  return '${diffHrs ~/ 24}d ago';
 }
 
 @immutable
@@ -120,6 +176,13 @@ class VirtualOfficeScene {
   final List<OfficeResidentNode> residents;
   final OfficeWhiteboardData whiteboard;
   final String? selectedSessionId;
+
+  String get formattedClock12h {
+    final h12 = clockHour % 12 == 0 ? 12 : clockHour % 12;
+    final period = clockHour >= 12 ? 'PM' : 'AM';
+    final mm = clockMinute.toString().padLeft(2, '0');
+    return '$h12:$mm $period';
+  }
 
   OfficeDeskNode? get selectedDesk {
     final target = selectedSessionId;
@@ -259,26 +322,60 @@ String? _deriveBubbleText(
   OfficeWorkerMood mood,
   List<AgentActivityEventVm> recentEvents,
 ) {
-  return switch (mood) {
-    OfficeWorkerMood.waitingApproval => clipOfficeBubbleText(
-      telemetry.pendingApprovalReason ??
-          (telemetry.currentTool != null
-              ? 'OK ${telemetry.currentTool}?'
-              : 'Need your OK!'),
-    ),
-    OfficeWorkerMood.typing => clipOfficeBubbleText(
-      telemetry.currentTool ??
-          (recentEvents.isNotEmpty ? recentEvents.first.summary : null),
-    ),
-    OfficeWorkerMood.thinking => clipOfficeBubbleText(
-      telemetry.currentTool ?? 'Thinking...',
-    ),
-    OfficeWorkerMood.errorSpark => clipOfficeBubbleText(
-      recentEvents.isNotEmpty ? recentEvents.first.summary : 'Tool failed',
-    ),
-    OfficeWorkerMood.completed => 'Done!',
-    OfficeWorkerMood.napping => null,
-  };
+  final recentSummary = recentEvents.isNotEmpty
+      ? recentEvents.first.summary.trim()
+      : '';
+  switch (mood) {
+    case OfficeWorkerMood.waitingApproval:
+      final reason = telemetry.pendingApprovalReason?.trim() ?? '';
+      if (reason.isNotEmpty) {
+        final lower = reason.toLowerCase();
+        final text =
+            (lower.startsWith('approve') ||
+                lower.startsWith('confirm') ||
+                lower.startsWith('need'))
+            ? reason
+            : 'Approve: $reason';
+        return clipOfficeBubbleText(text, maxChars: 38);
+      }
+      return clipOfficeBubbleText(
+        telemetry.currentTool != null
+            ? 'Approve ${telemetry.currentTool}?'
+            : 'Needs your approval!',
+        maxChars: 38,
+      );
+    case OfficeWorkerMood.typing:
+      return clipOfficeBubbleText(
+        recentSummary.isNotEmpty
+            ? recentSummary
+            : (telemetry.currentTool != null
+                  ? 'Running ${telemetry.currentTool}'
+                  : 'Working...'),
+        maxChars: 38,
+      );
+    case OfficeWorkerMood.thinking:
+      return clipOfficeBubbleText(
+        recentSummary.isNotEmpty
+            ? 'Thinking: $recentSummary'
+            : (telemetry.currentTool ?? 'Thinking...'),
+        maxChars: 38,
+      );
+    case OfficeWorkerMood.errorSpark:
+      return clipOfficeBubbleText(
+        recentSummary.isNotEmpty ? 'Err: $recentSummary' : 'Tool failed',
+        maxChars: 38,
+      );
+    case OfficeWorkerMood.completed:
+      return clipOfficeBubbleText(
+        recentSummary.isNotEmpty ? 'Done: $recentSummary' : 'Done!',
+        maxChars: 38,
+      );
+    case OfficeWorkerMood.napping:
+      return clipOfficeBubbleText(
+        recentSummary.isNotEmpty ? 'Idle: $recentSummary' : 'Idle · Zzz',
+        maxChars: 38,
+      );
+  }
 }
 
 List<Offset> _computeDeskSlots(int count) {
@@ -314,11 +411,12 @@ VirtualOfficeScene buildVirtualOfficeScene({
   required Map<String, String> sessionLabelsById,
   required DateTime now,
   bool showAmbientLife = true,
+  int? clockOverrideMinutes,
 }) {
   final eventsBySession = <String, List<AgentActivityEventVm>>{};
   for (final event in state.events) {
     final list = eventsBySession.putIfAbsent(event.sessionId, () => []);
-    if (list.length < 3) {
+    if (list.length < 8) {
       list.add(event);
     }
   }
@@ -383,6 +481,11 @@ VirtualOfficeScene buildVirtualOfficeScene({
         monitorCount: monitorCountForContextFill(fill),
         totalTokens: item.totalTokens,
         estimatedCostUsdMicros: item.estimatedCostUsdMicros,
+        inputTokens: item.inputTokens,
+        outputTokens: item.outputTokens,
+        cacheReadTokens: item.cacheReadTokens,
+        cacheCreationTokens: item.cacheCreationTokens,
+        lastEventMs: item.lastEventMs,
         contextUsedTokens: item.contextUsedTokens,
         contextWindowTokens: item.contextWindowTokens,
         activeSubagents: item.activeSubagents,
@@ -419,14 +522,31 @@ VirtualOfficeScene buildVirtualOfficeScene({
   }
 
   final localNow = now.toLocal();
+  final resolvedHour = clockOverrideMinutes != null
+      ? (clockOverrideMinutes ~/ 60) % 24
+      : localNow.hour;
+  final resolvedMinute = clockOverrideMinutes != null
+      ? clockOverrideMinutes % 60
+      : localNow.minute;
   final stickyCount = state.events.isEmpty
       ? 2
       : math.min(10, 2 + (state.events.length ~/ 4));
 
+  var totalIn = 0;
+  var totalOut = 0;
+  var totalCacheRead = 0;
+  var totalCacheCreate = 0;
+  for (final item in telemetryList) {
+    totalIn += item.inputTokens;
+    totalOut += item.outputTokens;
+    totalCacheRead += item.cacheReadTokens;
+    totalCacheCreate += item.cacheCreationTokens;
+  }
+
   return VirtualOfficeScene(
-    skyPhase: skyPhaseForHour(localNow.hour),
-    clockHour: localNow.hour,
-    clockMinute: localNow.minute,
+    skyPhase: skyPhaseForHour(resolvedHour),
+    clockHour: resolvedHour,
+    clockMinute: resolvedMinute,
     desks: List<OfficeDeskNode>.unmodifiable(desks),
     residents: List<OfficeResidentNode>.unmodifiable(residents),
     whiteboard: OfficeWhiteboardData(
@@ -435,6 +555,10 @@ VirtualOfficeScene buildVirtualOfficeScene({
       totalTokens: state.totalTokens,
       totalCostUsdMicros: state.totalCostUsdMicros,
       stickyNoteCount: stickyCount,
+      totalInputTokens: totalIn,
+      totalOutputTokens: totalOut,
+      totalCacheReadTokens: totalCacheRead,
+      totalCacheCreationTokens: totalCacheCreate,
     ),
     selectedSessionId: state.selectedOfficeSessionId,
   );

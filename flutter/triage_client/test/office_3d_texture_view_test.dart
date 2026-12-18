@@ -94,11 +94,17 @@ void main() {
           jsonDecode((updateCall.arguments as Map)['json'] as String)
               as Map<String, dynamic>;
       expect(decoded['sky_phase'], 'day');
+      expect(decoded['clock_label'], '2:00 PM');
       expect(decoded['active_agents'], 1);
       expect(decoded['whiteboard_metrics'], isA<String>());
-      expect((decoded['desks'] as List).single['monitor_count'], 2);
+      final encodedDesk =
+          (decoded['desks'] as List).single as Map<String, dynamic>;
+      expect(encodedDesk['monitor_count'], 2);
+      expect(encodedDesk['status_line'], 'Claude · 40% ctx');
+      expect(find.text('LIVE'), findsOneWidget);
+      expect(find.textContaining('Editing widget'), findsOneWidget);
 
-      // Deliver label projections from native callback.
+      // Deliver label projections from native callback (including window, resident, subagent, and subtext).
       await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
         channel.name,
         channel.codec.encodeMethodCall(
@@ -107,12 +113,47 @@ void main() {
             'height': 600,
             'labels': jsonEncode([
               {
+                'kind': 'window',
+                'text': 'SF · 2:00 PM · Sunny',
+                'mood': 'window',
+                'x': 240.0,
+                'y': 110.0,
+                'waiting': false,
+                'selected': false,
+                'error': false,
+              },
+              {
+                'kind': 'resident',
+                'text': 'Nova',
+                'bubble': 'Brewing espresso',
+                'mood': 'resident',
+                'x': 610.0,
+                'y': 220.0,
+                'waiting': false,
+                'selected': false,
+                'error': false,
+              },
+              {
                 'kind': 'session',
                 'session_id': 's1',
                 'text': 'triage / 3d',
-                'bubble': 'edit_file',
+                'subtext': 'Claude · 40% ctx',
+                'bubble': 'Editing widget',
+                'mood': 'typing',
                 'x': 400.0,
                 'y': 300.0,
+                'waiting': false,
+                'selected': false,
+                'error': false,
+              },
+              {
+                'kind': 'subagent',
+                'session_id': 's1',
+                'text': 'researcher',
+                'bubble': 'Assisting',
+                'mood': 'subagent',
+                'x': 440.0,
+                'y': 320.0,
                 'waiting': false,
                 'selected': false,
                 'error': false,
@@ -213,6 +254,171 @@ void main() {
 
       expect(calls, contains('latestLabels'));
       expect(find.byType(Texture), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Weather chip cycles weather payload and tapping whiteboard opens breakdown card',
+    (tester) async {
+      final updateJsons = <Map<String, dynamic>>[];
+      const channel = MethodChannel('triage/office_3d_agentopia_test');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        switch (call.method) {
+          case 'create':
+            return <String, dynamic>{'available': true, 'textureId': 11};
+          case 'updateState':
+            updateJsons.add(
+              jsonDecode((call.arguments as Map)['json'] as String)
+                  as Map<String, dynamic>,
+            );
+            return null;
+          case 'hitTest':
+            return kOfficeWhiteboardHitId;
+          default:
+            return null;
+        }
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final store = AgentActivityStore();
+      store.dispatch(
+        const AgentActivitySeeded(
+          events: [],
+          telemetry: [
+            SessionAgentTelemetryVm(
+              sessionId: 's1',
+              agentKind: 'claude',
+              model: 'claude-sonnet-4-6',
+              workState: 'running_tool',
+              inputTokens: 1000,
+              outputTokens: 500,
+              estimatedCostUsdMicros: 25000,
+              lastEventMs: 1000,
+            ),
+          ],
+        ),
+      );
+      addTearDown(store.dispose);
+
+      final controller = Office3DTextureController(channel: channel);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {'s1': 'triage / loft'},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+              enable3d: true,
+              controller3d: controller,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(updateJsons.last['weather'], 'clear');
+
+      await tester.tap(find.text('Sunny'));
+      await tester.pump();
+      expect(find.text('Cloudy'), findsOneWidget);
+      expect(updateJsons.last['weather'], 'clouds');
+
+      await tester.tap(find.text('Cloudy'));
+      await tester.pump();
+      expect(find.text('Rain'), findsOneWidget);
+      expect(updateJsons.last['weather'], 'rain');
+
+      // Tap texture -> hitTest returns __whiteboard__ -> opens Office Whiteboard card.
+      await tester.tap(find.byType(Texture));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('Office Whiteboard'), findsOneWidget);
+      expect(find.text('triage / loft'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    '3D room hits toggle lights/door/window and trigger pet/cafe animations',
+    (tester) async {
+      final updateJsons = <Map<String, dynamic>>[];
+      var nextHit = kOfficePetCatHitId;
+      const channel = MethodChannel('triage/office_3d_props_test');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        switch (call.method) {
+          case 'create':
+            return <String, dynamic>{'available': true, 'textureId': 15};
+          case 'updateState':
+            updateJsons.add(
+              jsonDecode((call.arguments as Map)['json'] as String)
+                  as Map<String, dynamic>,
+            );
+            return null;
+          case 'hitTest':
+            return nextHit;
+          default:
+            return null;
+        }
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+      final controller = Office3DTextureController(channel: channel);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+              enable3d: true,
+              controller3d: controller,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(updateJsons.last['lights_on'], isTrue);
+      expect(updateJsons.last['door_open'], isFalse);
+
+      for (final (hitId, expectedToast, key, expectedVal) in [
+        (kOfficePetCatHitId, 'Petted Mochi the cat!', 'cat_pet_seq', 1),
+        (kOfficePetDogHitId, 'Petted Biscuit the corgi!', 'dog_pet_seq', 1),
+        (kOfficeCafeHitId, 'Brewing fresh espresso...', 'cafe_brew_seq', 1),
+        (kOfficeDoorHitId, 'Opened office door', 'door_open', true),
+        (kOfficeLampHitId, 'Studio lights dimmed', 'lights_on', false),
+      ]) {
+        nextHit = hitId;
+        await tester.tap(find.byType(Texture));
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text(expectedToast), findsOneWidget);
+        expect(updateJsons.last[key], expectedVal);
+      }
+
+      // Clicking window toggles the Scene Atmosphere popover.
+      nextHit = kOfficeWindowHitId;
+      await tester.tap(find.byType(Texture));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('Office Atmosphere'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 3));
     },
   );
 

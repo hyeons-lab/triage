@@ -104,6 +104,7 @@ void main() {
       );
 
       expect(scene.skyPhase, OfficeSkyPhase.night);
+      expect(scene.formattedClock12h, '10:15 PM');
       expect(scene.desks.length, 2);
       expect(scene.residents.length, 1);
       expect(scene.selectedDesk?.sessionId, 's-run');
@@ -113,9 +114,13 @@ void main() {
       final waitDesk = scene.desks.firstWhere((d) => d.sessionId == 's-wait');
       final runDesk = scene.desks.firstWhere((d) => d.sessionId == 's-run');
       expect(waitDesk.mood, OfficeWorkerMood.waitingApproval);
+      expect(waitDesk.bubbleText, 'Confirm dangerous bash call');
+      expect(waitDesk.statusSubtext, 'Claude · 80% ctx · 15k tok');
       expect(waitDesk.monitorCount, 3);
       expect(waitDesk.workerPosition.dx, lessThan(0.30));
       expect(runDesk.mood, OfficeWorkerMood.typing);
+      expect(runDesk.bubbleText, 'Editing widget.dart');
+      expect(runDesk.statusSubtext, 'Antigravity · 25% ctx · 5k tok · +2 sub');
       expect(runDesk.monitorCount, 1);
       expect(runDesk.activeSubagents, ['researcher', 'reviewer']);
 
@@ -131,6 +136,50 @@ void main() {
       );
       expect(quietScene.skyPhase, OfficeSkyPhase.day);
       expect(quietScene.residents, isEmpty);
+      expect(scene.whiteboard.totalInputTokens, 16000);
+      expect(scene.whiteboard.totalOutputTokens, 4000);
+      expect(waitDesk.inputTokens, 12000);
+      expect(waitDesk.outputTokens, 3000);
+
+      final dawnOverride = buildVirtualOfficeScene(
+        state: state,
+        sessionLabelsById: const {},
+        now: DateTime(2026, 12, 16, 14, 0),
+        clockOverrideMinutes: 390,
+      );
+      expect(dawnOverride.skyPhase, OfficeSkyPhase.dawn);
+      expect(dawnOverride.formattedClock12h, '6:30 AM');
+
+      final nowRef = DateTime(2026, 12, 17, 12, 0, 0);
+      expect(formatRelativeAge(0, nowRef), '--');
+      expect(
+        formatRelativeAge(
+          nowRef.subtract(const Duration(seconds: 4)).millisecondsSinceEpoch,
+          nowRef,
+        ),
+        'just now',
+      );
+      expect(
+        formatRelativeAge(
+          nowRef.subtract(const Duration(seconds: 45)).millisecondsSinceEpoch,
+          nowRef,
+        ),
+        '45s ago',
+      );
+      expect(
+        formatRelativeAge(
+          nowRef.subtract(const Duration(minutes: 5)).millisecondsSinceEpoch,
+          nowRef,
+        ),
+        '5m ago',
+      );
+      expect(
+        formatRelativeAge(
+          nowRef.subtract(const Duration(hours: 2)).millisecondsSinceEpoch,
+          nowRef,
+        ),
+        '2h ago',
+      );
     },
   );
 }
