@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/foundation.dart'
     show TargetPlatform, debugDefaultTargetPlatformOverride;
@@ -419,6 +420,104 @@ void main() {
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.text('Office Atmosphere'), findsOneWidget);
       await tester.pump(const Duration(seconds: 3));
+    },
+  );
+
+  testWidgets(
+    'Mouse hover drives setHover/clearHover cursor and selections trigger smooth camera focusTarget',
+    (tester) async {
+      final calls = <MethodCall>[];
+      const channel = MethodChannel('triage/office_3d_hover_focus_test');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'create':
+            return <String, dynamic>{'available': true, 'textureId': 21};
+          case 'setHover':
+            return 's1';
+          case 'hitTest':
+            return 's1';
+          default:
+            return null;
+        }
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final store = AgentActivityStore();
+      store.dispatch(
+        const AgentActivitySeeded(
+          events: [],
+          telemetry: [
+            SessionAgentTelemetryVm(
+              sessionId: 's1',
+              agentKind: 'claude',
+              model: 'claude-sonnet-4-6',
+              workState: 'running_tool',
+              lastEventMs: 1000,
+            ),
+          ],
+        ),
+      );
+      addTearDown(store.dispose);
+
+      final controller = Office3DTextureController(channel: channel);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {'s1': 'triage / focus'},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+              enable3d: true,
+              controller3d: controller,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final textureRect = tester.getRect(find.byType(Texture));
+      final gesture = await tester.createGesture(
+        kind: PointerDeviceKind.mouse,
+      );
+      await gesture.addPointer(location: textureRect.center);
+      addTearDown(gesture.removePointer);
+      await tester.pump();
+      await gesture.moveTo(textureRect.center + const Offset(12, 6));
+      await tester.pump();
+
+      expect(calls.any((c) => c.method == 'setHover'), isTrue);
+      final region = tester.widget<MouseRegion>(
+        find
+            .ancestor(
+              of: find.byType(Texture),
+              matching: find.byType(MouseRegion),
+            )
+            .first,
+      );
+      expect(region.cursor, SystemMouseCursors.click);
+
+      // Tapping desk focuses camera on session s1.
+      await tester.tap(find.byType(Texture));
+      await tester.pump(const Duration(milliseconds: 350));
+      final focusCalls = calls
+          .where((c) => c.method == 'focusTarget')
+          .toList();
+      expect(focusCalls, isNotEmpty);
+      expect((focusCalls.last.arguments as Map)['targetId'], 's1');
+
+      await gesture.moveTo(const Offset(-50, -50));
+      await tester.pump();
+      expect(calls.any((c) => c.method == 'clearHover'), isTrue);
     },
   );
 

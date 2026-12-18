@@ -28,6 +28,8 @@ struct ControlState {
     desired_width: u32,
     desired_height: u32,
     pending_input: Option<OfficeSceneInput>,
+    pending_hover_id: Option<Option<String>>,
+    pending_focus_id: Option<String>,
     orbit_dx: f32,
     orbit_dy: f32,
     zoom_delta: f32,
@@ -41,6 +43,7 @@ struct SharedState {
     latest_frame: Mutex<CompletedFrame>,
     snapshot_camera: Mutex<OrbitCamera>,
     snapshot_pickables: Mutex<Vec<PickSnapshot>>,
+    last_hover_id: Mutex<Option<String>>,
     available: AtomicBool,
 }
 
@@ -67,6 +70,7 @@ impl OfficeRuntime {
             latest_frame: Mutex::new(CompletedFrame::default()),
             snapshot_camera: Mutex::new(OrbitCamera::default()),
             snapshot_pickables: Mutex::new(Vec::new()),
+            last_hover_id: Mutex::new(None),
             available: AtomicBool::new(false),
         });
 
@@ -108,6 +112,8 @@ impl OfficeRuntime {
                         target_w,
                         target_h,
                         pending_input,
+                        pending_hover,
+                        pending_focus,
                         odx,
                         ody,
                         zdelta,
@@ -127,6 +133,8 @@ impl OfficeRuntime {
                             break;
                         }
                         let pending = ctrl.pending_input.take();
+                        let pending_hover = ctrl.pending_hover_id.take();
+                        let pending_focus = ctrl.pending_focus_id.take();
                         let odx = std::mem::take(&mut ctrl.orbit_dx);
                         let ody = std::mem::take(&mut ctrl.orbit_dy);
                         let zdelta = std::mem::take(&mut ctrl.zoom_delta);
@@ -138,6 +146,8 @@ impl OfficeRuntime {
                             ctrl.desired_width,
                             ctrl.desired_height,
                             pending,
+                            pending_hover,
+                            pending_focus,
                             odx,
                             ody,
                             zdelta,
@@ -158,6 +168,18 @@ impl OfficeRuntime {
                     }
                     if reset_cam {
                         camera.reset();
+                    }
+                    if let Some(hover_opt) = pending_hover {
+                        scene.set_hovered_id(hover_opt.as_deref());
+                    }
+                    if let Some(focus_id) = pending_focus {
+                        if focus_id.is_empty() {
+                            camera.clear_focus();
+                        } else if let Some((target, dist)) =
+                            scene.focus_target_for_id(&world, &focus_id)
+                        {
+                            camera.set_focus(target, dist);
+                        }
                     }
                     if odx.abs() > 0.0 || ody.abs() > 0.0 {
                         camera.orbit(odx, ody);
@@ -336,6 +358,72 @@ impl OfficeRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         cam.hit_test_pickables(tap_x, tap_y, viewport_w, viewport_h, &picks)
+    }
+
+    pub fn set_hover(
+        &self,
+        hover_x: f32,
+        hover_y: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Option<String> {
+        let hit = self.hit_test(hover_x, hover_y, viewport_w, viewport_h);
+        let changed = {
+            let mut last = self
+                .shared
+                .last_hover_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if *last != hit {
+                *last = hit.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let mut ctrl = self
+                .shared
+                .control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            ctrl.pending_hover_id = Some(hit.clone());
+            ctrl.dirty = true;
+            self.shared.wake.notify_all();
+        }
+        hit
+    }
+
+    pub fn clear_hover(&self) {
+        let changed = {
+            let mut last = self
+                .shared
+                .last_hover_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            last.take().is_some()
+        };
+        if changed {
+            let mut ctrl = self
+                .shared
+                .control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            ctrl.pending_hover_id = Some(None);
+            ctrl.dirty = true;
+            self.shared.wake.notify_all();
+        }
+    }
+
+    pub fn focus_target(&self, id: &str) {
+        let mut ctrl = self
+            .shared
+            .control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        ctrl.pending_focus_id = Some(id.to_string());
+        ctrl.dirty = true;
+        self.shared.wake.notify_all();
     }
 
     pub fn latest_frame_dimensions(&self) -> (u32, u32) {

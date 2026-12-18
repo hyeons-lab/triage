@@ -19,6 +19,7 @@ pub struct EngineWorld {
     pub assets: AssetServer,
     pub lighting: LightingRig,
     pub hovered_entity: Option<hecs::Entity>,
+    hovered_members: Vec<hecs::Entity>,
 }
 
 impl EngineWorld {
@@ -124,26 +125,46 @@ impl EngineWorld {
             if self.hovered_entity == Some(e) {
                 self.hovered_entity = None;
             }
+            self.hovered_members.retain(|&m| m != e);
             let _ = self.world.despawn(e);
         }
     }
 
+    /// Highlights one root entity and all its descendants with `HoverHighlight`.
     pub fn set_hovered(&mut self, next: Option<hecs::Entity>) {
-        if self.hovered_entity == next {
-            return;
+        self.set_hovered_entities(next);
+    }
+
+    /// Highlights every entity subtree rooted in `roots`, clearing any previous hover first.
+    pub fn set_hovered_entities(&mut self, roots: impl IntoIterator<Item = hecs::Entity>) {
+        for prev in self.hovered_members.drain(..) {
+            if self.world.contains(prev) {
+                let _ = self.world.remove_one::<HoverHighlight>(prev);
+            }
         }
-        if let Some(prev) = self.hovered_entity
-            && self.world.contains(prev)
-        {
-            let _ = self.world.remove_one::<HoverHighlight>(prev);
+
+        let mut stack: Vec<hecs::Entity> = Vec::new();
+        let mut first_root: Option<hecs::Entity> = None;
+        for root in roots {
+            if self.world.contains(root) {
+                if first_root.is_none() {
+                    first_root = Some(root);
+                }
+                stack.push(root);
+            }
         }
-        if let Some(entity) = next
-            && self.world.contains(entity)
-        {
-            let _ = self.world.insert_one(entity, HoverHighlight::default());
-            self.hovered_entity = Some(entity);
-        } else {
-            self.hovered_entity = None;
+        self.hovered_entity = first_root;
+
+        let mut seen = HashSet::new();
+        while let Some(e) = stack.pop() {
+            if !seen.insert(e) || !self.world.contains(e) {
+                continue;
+            }
+            let _ = self.world.insert_one(e, HoverHighlight::default());
+            self.hovered_members.push(e);
+            if let Ok(children) = self.world.get::<&Children>(e) {
+                stack.extend(children.0.iter().copied());
+            }
         }
     }
 

@@ -185,6 +185,46 @@ class Office3DTextureController {
     'viewportW': viewportW,
     'viewportH': viewportH,
   });
+
+  Future<String?> setHover({
+    required double x,
+    required double y,
+    required double viewportW,
+    required double viewportH,
+  }) async {
+    try {
+      return await _channel.invokeMethod<String>('setHover', {
+        'x': x,
+        'y': y,
+        'viewportW': viewportW,
+        'viewportH': viewportH,
+      });
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  Future<void> clearHover() async {
+    try {
+      await _channel.invokeMethod<void>('clearHover');
+    } on MissingPluginException {
+      // Ignore unimplemented channel handlers in older tests or plugins.
+    } on PlatformException {
+      // Ignore transient platform channel errors.
+    }
+  }
+
+  Future<void> focusTarget(String targetId) async {
+    try {
+      await _channel.invokeMethod<void>('focusTarget', {'targetId': targetId});
+    } on MissingPluginException {
+      // Ignore unimplemented channel handlers in older tests or plugins.
+    } on PlatformException {
+      // Ignore transient platform channel errors.
+    }
+  }
 }
 
 class Office3DTextureView extends StatefulWidget {
@@ -199,6 +239,8 @@ class Office3DTextureView extends StatefulWidget {
     this.dogPetSeq = 0,
     this.cafeBrewSeq = 0,
     required this.resetToken,
+    this.focusTargetId,
+    this.focusToken = 0,
     required this.onSelectSession,
     required this.onJumpToSession,
     required this.onUnavailable,
@@ -214,6 +256,8 @@ class Office3DTextureView extends StatefulWidget {
   final int dogPetSeq;
   final int cafeBrewSeq;
   final int resetToken;
+  final String? focusTargetId;
+  final int focusToken;
   final ValueChanged<String?> onSelectSession;
   final ValueChanged<String> onJumpToSession;
   final VoidCallback onUnavailable;
@@ -237,6 +281,10 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
   String _lastSceneJson = '';
   double _lastScale = 1.0;
   Timer? _labelSyncTimer;
+  String? _hoveredHitId;
+  bool _hoverInFlight = false;
+  Offset? _lastHoverPos;
+  int _lastHoverMs = 0;
 
   @override
   void initState() {
@@ -304,6 +352,12 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
     if (widget.resetToken != oldWidget.resetToken && _textureId != null) {
       unawaited(_controller.resetCamera());
     }
+    if ((widget.focusToken != oldWidget.focusToken ||
+            widget.focusTargetId != oldWidget.focusTargetId) &&
+        widget.focusTargetId != null &&
+        _textureId != null) {
+      unawaited(_controller.focusTarget(widget.focusTargetId!));
+    }
     _pushScene();
   }
 
@@ -365,6 +419,51 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
     return null;
   }
 
+  void _handleHover(Offset localPos, double vw, double vh) {
+    if (_textureId == null || _disposed) return;
+    final labelHit = _hitTestProjectedLabel(localPos, vw, vh);
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final movedSmall =
+        _lastHoverPos != null &&
+        (localPos - _lastHoverPos!).distanceSquared < 9.0 &&
+        (nowMs - _lastHoverMs) < 24;
+    if (_hoverInFlight || (movedSmall && labelHit == _hoveredHitId)) {
+      return;
+    }
+
+    _lastHoverPos = localPos;
+    _lastHoverMs = nowMs;
+    _hoverInFlight = true;
+    final px = (localPos.dx / vw) * _frameW;
+    final py = (localPos.dy / vh) * _frameH;
+    unawaited(() async {
+      try {
+        final nativeHit = await _controller.setHover(
+          x: px,
+          y: py,
+          viewportW: _frameW.toDouble(),
+          viewportH: _frameH.toDouble(),
+        );
+        final resolved = labelHit ?? nativeHit;
+        if (mounted && !_disposed && resolved != _hoveredHitId) {
+          setState(() => _hoveredHitId = resolved);
+        }
+      } finally {
+        _hoverInFlight = false;
+      }
+    }());
+  }
+
+  void _handleHoverExit() {
+    _lastHoverPos = null;
+    if (_hoveredHitId != null && mounted && !_disposed) {
+      setState(() => _hoveredHitId = null);
+    }
+    if (_textureId != null && !_disposed) {
+      unawaited(_controller.clearHover());
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 1.5);
@@ -400,78 +499,86 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
           unawaited(_controller.resize(targetW, targetH));
         }
 
-        return Listener(
-          onPointerSignal: (event) {
-            if (event is PointerScrollEvent) {
-              final delta = (event.scrollDelta.dy * 0.025).clamp(-2.5, 2.5);
-              unawaited(_controller.zoom(delta));
-            }
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onScaleStart: (_) => _lastScale = 1.0,
-            onScaleUpdate: (details) {
-              if (details.pointerCount >= 2 &&
-                  (details.scale - _lastScale).abs() > 0.01) {
-                final delta = (_lastScale - details.scale) * 8.0;
-                _lastScale = details.scale;
+        return MouseRegion(
+          cursor: _hoveredHitId != null
+              ? SystemMouseCursors.click
+              : SystemMouseCursors.grab,
+          onHover: (event) => _handleHover(event.localPosition, vw, vh),
+          onExit: (_) => _handleHoverExit(),
+          child: Listener(
+            onPointerSignal: (event) {
+              if (event is PointerScrollEvent) {
+                final delta = (event.scrollDelta.dy * 0.025).clamp(-2.5, 2.5);
                 unawaited(_controller.zoom(delta));
-              } else {
-                unawaited(
-                  _controller.orbit(
-                    details.focalPointDelta.dx,
-                    details.focalPointDelta.dy,
-                  ),
-                );
               }
             },
-            onTapUp: (details) async {
-              final labelHit = _hitTestProjectedLabel(
-                details.localPosition,
-                vw,
-                vh,
-              );
-              if (labelHit != null) {
-                if (mounted && !_disposed) {
-                  widget.onSelectSession(labelHit);
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onScaleStart: (_) => _lastScale = 1.0,
+              onScaleUpdate: (details) {
+                if (details.pointerCount >= 2 &&
+                    (details.scale - _lastScale).abs() > 0.01) {
+                  final delta = (_lastScale - details.scale) * 8.0;
+                  _lastScale = details.scale;
+                  unawaited(_controller.zoom(delta));
+                } else {
+                  unawaited(
+                    _controller.orbit(
+                      details.focalPointDelta.dx,
+                      details.focalPointDelta.dy,
+                    ),
+                  );
                 }
-                return;
-              }
-              final px = (details.localPosition.dx / vw) * _frameW;
-              final py = (details.localPosition.dy / vh) * _frameH;
-              final hit = await _controller.hitTest(
-                x: px,
-                y: py,
-                viewportW: _frameW.toDouble(),
-                viewportH: _frameH.toDouble(),
-              );
-              if (mounted && !_disposed) {
-                widget.onSelectSession(hit);
-              }
-            },
-            onDoubleTap: () {
-              final sel = widget.scene.selectedSessionId;
-              if (sel != null) {
-                widget.onJumpToSession(sel);
-              }
-            },
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                Texture(textureId: tid),
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: CustomPaint(
-                      size: Size(vw, vh),
-                      painter: _ProjectedLabelsPainter(
-                        labels: _labels,
-                        frameWidth: _frameW.toDouble(),
-                        frameHeight: _frameH.toDouble(),
+              },
+              onTapUp: (details) async {
+                final labelHit = _hitTestProjectedLabel(
+                  details.localPosition,
+                  vw,
+                  vh,
+                );
+                if (labelHit != null) {
+                  if (mounted && !_disposed) {
+                    widget.onSelectSession(labelHit);
+                  }
+                  return;
+                }
+                final px = (details.localPosition.dx / vw) * _frameW;
+                final py = (details.localPosition.dy / vh) * _frameH;
+                final hit = await _controller.hitTest(
+                  x: px,
+                  y: py,
+                  viewportW: _frameW.toDouble(),
+                  viewportH: _frameH.toDouble(),
+                );
+                if (mounted && !_disposed) {
+                  widget.onSelectSession(hit);
+                }
+              },
+              onDoubleTap: () {
+                final sel = widget.scene.selectedSessionId;
+                if (sel != null) {
+                  widget.onJumpToSession(sel);
+                }
+              },
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Texture(textureId: tid),
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: CustomPaint(
+                        size: Size(vw, vh),
+                        painter: _ProjectedLabelsPainter(
+                          labels: _labels,
+                          frameWidth: _frameW.toDouble(),
+                          frameHeight: _frameH.toDouble(),
+                          hoveredId: _hoveredHitId,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         );
@@ -485,11 +592,31 @@ class _ProjectedLabelsPainter extends CustomPainter {
     required this.labels,
     required this.frameWidth,
     required this.frameHeight,
+    this.hoveredId,
   });
 
   final List<Office3DProjectedLabel> labels;
   final double frameWidth;
   final double frameHeight;
+  final String? hoveredId;
+
+  bool _isHovered(Office3DProjectedLabel label) {
+    final hid = hoveredId;
+    if (hid == null) return false;
+    if ((label.kind == 'session' || label.kind == 'subagent') &&
+        label.sessionId == hid) {
+      return true;
+    }
+    return switch (label.kind) {
+      'whiteboard' => hid == kOfficeWhiteboardHitId,
+      'window' => hid == kOfficeWindowHitId,
+      'cafe' => hid == kOfficeCafeHitId,
+      'pet' =>
+        (label.text == 'Mochi' && hid == kOfficePetCatHitId) ||
+            (label.text == 'Biscuit' && hid == kOfficePetDogHitId),
+      _ => false,
+    };
+  }
 
   int _priorityScore(Office3DProjectedLabel l) {
     if (l.waiting) return 0;
@@ -724,7 +851,9 @@ class _ProjectedLabelsPainter extends CustomPainter {
       canvas.drawRRect(
         rrect,
         Paint()
-          ..color = label.waiting
+          ..color = _isHovered(label)
+              ? const Color(0xff9cf0e4)
+              : label.waiting
               ? const Color(0xffffc857)
               : label.error
               ? const Color(0xffff7b72)
@@ -736,7 +865,7 @@ class _ProjectedLabelsPainter extends CustomPainter {
               ? const Color(0xff4a7b94)
               : const Color(0xff2c3b3f)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.0,
+          ..strokeWidth = _isHovered(label) ? 1.6 : 1.0,
       );
 
       final titleRowW = titleTp.width + (hasDot ? 11.0 : 0.0);
@@ -834,7 +963,8 @@ class _ProjectedLabelsPainter extends CustomPainter {
   bool shouldRepaint(covariant _ProjectedLabelsPainter oldDelegate) {
     return oldDelegate.labels != labels ||
         oldDelegate.frameWidth != frameWidth ||
-        oldDelegate.frameHeight != frameHeight;
+        oldDelegate.frameHeight != frameHeight ||
+        oldDelegate.hoveredId != hoveredId;
   }
 }
 

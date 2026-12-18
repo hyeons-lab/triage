@@ -126,6 +126,53 @@ pub unsafe extern "C" fn triage_office_hit_test(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn triage_office_set_hover(
+    handle: *mut OfficeHandle,
+    x: f32,
+    y: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> usize {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    let Some(hit_id) = h.runtime.set_hover(x, y, viewport_w, viewport_h) else {
+        return 0;
+    };
+    unsafe { copy_utf8_out(&hit_id, out_buf, out_cap) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn triage_office_clear_hover(handle: *mut OfficeHandle) {
+    if let Some(h) = unsafe { handle.as_ref() } {
+        h.runtime.clear_hover();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn triage_office_focus_target(
+    handle: *mut OfficeHandle,
+    id_ptr: *const u8,
+    id_len: usize,
+) -> bool {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    if id_ptr.is_null() {
+        h.runtime.focus_target("");
+        return true;
+    }
+    let bytes = unsafe { slice::from_raw_parts(id_ptr, id_len) };
+    let Ok(id) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    h.runtime.focus_target(id);
+    true
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn triage_office_latest_frame_size(
     handle: *mut OfficeHandle,
     out_w: *mut u32,

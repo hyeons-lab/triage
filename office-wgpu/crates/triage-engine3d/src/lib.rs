@@ -65,6 +65,33 @@ mod tests {
         assert!(engine.world.get::<&Parent>(child).is_ok());
         assert_eq!(engine.world.get::<&Children>(root).unwrap().0.len(), 1);
 
+        engine.set_hovered(Some(root));
+        assert!(
+            engine
+                .world
+                .get::<&crate::picking::HoverHighlight>(root)
+                .is_ok()
+        );
+        assert!(
+            engine
+                .world
+                .get::<&crate::picking::HoverHighlight>(child)
+                .is_ok()
+        );
+        assert!(
+            engine
+                .world
+                .get::<&crate::picking::HoverHighlight>(grandchild)
+                .is_ok()
+        );
+        engine.set_hovered(None);
+        assert!(
+            engine
+                .world
+                .get::<&crate::picking::HoverHighlight>(grandchild)
+                .is_err()
+        );
+
         engine.despawn_recursive(root);
         assert!(!engine.world.contains(root));
         assert!(!engine.world.contains(child));

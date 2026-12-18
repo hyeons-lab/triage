@@ -108,6 +108,7 @@ impl SharedAssets {
 }
 
 struct WindowRig {
+    root: Entity,
     top_sky: Entity,
     horizon_sky: Entity,
     orb: Entity,
@@ -121,12 +122,14 @@ struct WindowRig {
 }
 
 struct WhiteboardRig {
+    root: Entity,
     stickies: Vec<Entity>,
     active_bar: Entity,
     wait_bar: Entity,
 }
 
 struct CafeRig {
+    root: Entity,
     status_led: Entity,
     steam_puffs: Vec<Entity>,
     cafe_light: Entity,
@@ -134,11 +137,13 @@ struct CafeRig {
 
 struct LoungeRig {
     outer_rug: Entity,
+    floor_lamp_root: Entity,
     floor_lamp_shade: Entity,
     floor_lamp_light: Entity,
 }
 
 struct PendantRig {
+    roots: [Entity; 2],
     shades: [Entity; 2],
     bulbs: [Entity; 2],
     lights: [Entity; 2],
@@ -218,6 +223,7 @@ pub struct OfficeSceneGraph {
     residents: HashMap<String, CharacterRig>,
     desks: HashMap<String, DeskRig>,
     desk_lights: [Entity; DESK_POOL_LIGHTS],
+    hovered_id: Option<String>,
 }
 
 impl Default for OfficeSceneGraph {
@@ -286,9 +292,82 @@ impl OfficeSceneGraph {
             residents: HashMap::new(),
             desks: HashMap::new(),
             desk_lights,
+            hovered_id: None,
         };
         scene.sync(&OfficeWorld::default(), 0.0);
         scene
+    }
+
+    pub fn hovered_id(&self) -> Option<&str> {
+        self.hovered_id.as_deref()
+    }
+
+    pub fn set_hovered_id(&mut self, id: Option<&str>) {
+        let next = id.map(str::to_string);
+        if self.hovered_id == next {
+            return;
+        }
+        self.hovered_id = next;
+        self.apply_hover();
+    }
+
+    fn apply_hover(&mut self) {
+        let Some(id) = self.hovered_id.as_deref() else {
+            self.engine.set_hovered_entities([]);
+            return;
+        };
+        let roots: Vec<Entity> = match id {
+            WHITEBOARD_HIT_ID => vec![self.whiteboard.root],
+            WINDOW_HIT_ID => vec![self.window.root],
+            CAFE_HIT_ID => vec![self.cafe.root],
+            DOOR_HIT_ID => vec![self.door_hinge],
+            LAMP_HIT_ID => vec![
+                self.lounge.floor_lamp_root,
+                self.pendants.roots[0],
+                self.pendants.roots[1],
+            ],
+            PET_CAT_HIT_ID => vec![self.cat.root],
+            PET_DOG_HIT_ID => vec![self.dog.root],
+            session_id => {
+                if let Some(rig) = self.desks.get(session_id) {
+                    let mut list = vec![rig.root, rig.worker.root];
+                    for sub in rig.subagents.values() {
+                        list.push(sub.character.root);
+                    }
+                    list
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        self.engine.set_hovered_entities(roots);
+    }
+
+    pub fn focus_target_for_id(&self, world: &OfficeWorld, id: &str) -> Option<(Vec3, f32)> {
+        match id {
+            WHITEBOARD_HIT_ID => Some((Vec3::new(3.2, 2.05, -4.6), 9.5)),
+            WINDOW_HIT_ID => Some((Vec3::new(-2.8, 2.05, -4.6), 9.5)),
+            CAFE_HIT_ID => Some((Vec3::new(5.5, 0.95, -3.5), 9.0)),
+            DOOR_HIT_ID => Some((Vec3::new(-6.6, 1.05, -2.5), 9.5)),
+            LAMP_HIT_ID => Some((Vec3::new(-5.2, 1.10, 1.4), 9.5)),
+            PET_CAT_HIT_ID => Some((world.cat_world_position().0 + Vec3::new(0.0, 0.4, 0.0), 8.2)),
+            PET_DOG_HIT_ID => Some((
+                world.dog_world_position().0 + Vec3::new(0.0, 0.45, 0.0),
+                8.2,
+            )),
+            session_id => {
+                let desk = world
+                    .desks
+                    .iter()
+                    .find(|d| d.data.session_id == session_id)?;
+                let anchor = if desk.data.mood == WorkerMood::WaitingApproval {
+                    desk.current_worker_world
+                } else {
+                    desk.desk_world
+                };
+                Some((anchor + Vec3::new(0.0, 0.85, 0.0), 8.8))
+            }
+        }
     }
 
     pub fn sync(&mut self, world: &OfficeWorld, dt: f32) {
@@ -301,6 +380,9 @@ impl OfficeSceneGraph {
         self.update_lounge(world);
         self.update_ambient_life(world);
         self.sync_desks(world);
+        if self.hovered_id.is_some() {
+            self.apply_hover();
+        }
         self.engine.step(dt);
     }
 
@@ -1125,6 +1207,7 @@ fn build_loft_shell(engine: &mut EngineWorld, assets: &SharedAssets) {
 fn build_skyline_window(engine: &mut EngineWorld, assets: &SharedAssets) -> WindowRig {
     let win_c = Vec3::new(-2.8, 2.38, -5.29);
     let oak = [0.42, 0.29, 0.20, 1.0];
+    let root = engine.spawn_empty(LocalTransform::default());
 
     spawn_prop_collider(
         engine,
@@ -1135,7 +1218,7 @@ fn build_skyline_window(engine: &mut EngineWorld, assets: &SharedAssets) -> Wind
         PRIORITY_PROP,
     );
 
-    spawn_box_raw(
+    let top_bar = spawn_box_raw(
         engine,
         assets,
         assets.satin_wood,
@@ -1145,8 +1228,9 @@ fn build_skyline_window(engine: &mut EngineWorld, assets: &SharedAssets) -> Wind
         oak,
         0.0,
     );
+    let _ = engine.set_parent(top_bar, root);
     for sx in [-5.41_f32, -0.19] {
-        spawn_box_raw(
+        let side = spawn_box_raw(
             engine,
             assets,
             assets.satin_wood,
@@ -1156,8 +1240,9 @@ fn build_skyline_window(engine: &mut EngineWorld, assets: &SharedAssets) -> Wind
             oak,
             0.0,
         );
+        let _ = engine.set_parent(side, root);
     }
-    spawn_box_raw(
+    let sill = spawn_box_raw(
         engine,
         assets,
         assets.satin_wood,
@@ -1167,6 +1252,7 @@ fn build_skyline_window(engine: &mut EngineWorld, assets: &SharedAssets) -> Wind
         [0.52, 0.36, 0.25, 1.0],
         0.0,
     );
+    let _ = engine.set_parent(sill, root);
 
     for sx in [-4.75_f32, -1.05] {
         spawn_cyl_raw(
@@ -1348,7 +1434,7 @@ fn build_skyline_window(engine: &mut EngineWorld, assets: &SharedAssets) -> Wind
         .collect();
 
     for mx in [-3.65_f32, -1.95] {
-        spawn_box_raw(
+        let m = spawn_box_raw(
             engine,
             assets,
             assets.satin_wood,
@@ -1358,6 +1444,7 @@ fn build_skyline_window(engine: &mut EngineWorld, assets: &SharedAssets) -> Wind
             oak,
             0.0,
         );
+        let _ = engine.set_parent(m, root);
     }
 
     let window_light = engine.spawn_empty(LocalTransform::from_xyz(-2.8, 2.25, -4.3));
@@ -1372,6 +1459,7 @@ fn build_skyline_window(engine: &mut EngineWorld, assets: &SharedAssets) -> Wind
     );
 
     WindowRig {
+        root,
         top_sky,
         horizon_sky,
         orb,
@@ -1388,6 +1476,7 @@ fn build_skyline_window(engine: &mut EngineWorld, assets: &SharedAssets) -> Wind
 fn build_whiteboard(engine: &mut EngineWorld, assets: &SharedAssets) -> WhiteboardRig {
     let wb = Vec3::new(3.2, 2.34, -5.28);
     let oak = [0.45, 0.31, 0.21, 1.0];
+    let root = engine.spawn_empty(LocalTransform::default());
 
     spawn_prop_collider(
         engine,
@@ -1398,7 +1487,7 @@ fn build_whiteboard(engine: &mut EngineWorld, assets: &SharedAssets) -> Whiteboa
         PRIORITY_PROP,
     );
 
-    spawn_box_raw(
+    let top_bar = spawn_box_raw(
         engine,
         assets,
         assets.satin_wood,
@@ -1408,7 +1497,7 @@ fn build_whiteboard(engine: &mut EngineWorld, assets: &SharedAssets) -> Whiteboa
         oak,
         0.0,
     );
-    spawn_box_raw(
+    let bot_bar = spawn_box_raw(
         engine,
         assets,
         assets.satin_wood,
@@ -1418,8 +1507,10 @@ fn build_whiteboard(engine: &mut EngineWorld, assets: &SharedAssets) -> Whiteboa
         oak,
         0.0,
     );
+    let _ = engine.set_parent(top_bar, root);
+    let _ = engine.set_parent(bot_bar, root);
     for sx in [0.70_f32, 5.70] {
-        spawn_box_raw(
+        let side = spawn_box_raw(
             engine,
             assets,
             assets.satin_wood,
@@ -1429,8 +1520,9 @@ fn build_whiteboard(engine: &mut EngineWorld, assets: &SharedAssets) -> Whiteboa
             oak,
             0.0,
         );
+        let _ = engine.set_parent(side, root);
     }
-    spawn_box_raw(
+    let board = spawn_box_raw(
         engine,
         assets,
         assets.matte,
@@ -1440,9 +1532,10 @@ fn build_whiteboard(engine: &mut EngineWorld, assets: &SharedAssets) -> Whiteboa
         [0.94, 0.92, 0.88, 1.0],
         0.10,
     );
+    let _ = engine.set_parent(board, root);
 
     // Marker tray + markers.
-    spawn_box_raw(
+    let tray = spawn_box_raw(
         engine,
         assets,
         assets.metal_dark,
@@ -1452,6 +1545,7 @@ fn build_whiteboard(engine: &mut EngineWorld, assets: &SharedAssets) -> Whiteboa
         [0.54, 0.58, 0.60, 1.0],
         0.0,
     );
+    let _ = engine.set_parent(tray, root);
     for (idx, color) in [
         [0.20, 0.56, 0.82, 1.0],
         [0.86, 0.32, 0.30, 1.0],
@@ -1518,6 +1612,7 @@ fn build_whiteboard(engine: &mut EngineWorld, assets: &SharedAssets) -> Whiteboa
     );
 
     WhiteboardRig {
+        root,
         stickies,
         active_bar,
         wait_bar,
@@ -1722,12 +1817,14 @@ fn build_left_wall_decor(engine: &mut EngineWorld, assets: &SharedAssets) -> Ent
 }
 
 fn build_pendant_lights(engine: &mut EngineWorld, assets: &SharedAssets) -> PendantRig {
+    let mut roots = Vec::with_capacity(2);
     let mut shades = Vec::with_capacity(2);
     let mut bulbs = Vec::with_capacity(2);
     let mut lights = Vec::with_capacity(2);
 
     for px in [-2.2_f32, 2.8] {
-        spawn_cyl_raw(
+        let p_root = engine.spawn_empty(LocalTransform::default());
+        let cord = spawn_cyl_raw(
             engine,
             assets,
             assets.metal_dark,
@@ -1757,9 +1854,12 @@ fn build_pendant_lights(engine: &mut EngineWorld, assets: &SharedAssets) -> Pend
             [1.0, 0.92, 0.72, 1.0],
             0.95,
         );
+        let _ = engine.set_parent(cord, p_root);
+        let _ = engine.set_parent(shade, p_root);
+        let _ = engine.set_parent(bulb, p_root);
         spawn_prop_collider(
             engine,
-            None,
+            Some(p_root),
             Vec3::new(px, 3.55, -3.65),
             Vec3::new(0.36, 0.32, 0.36),
             LAMP_HIT_ID,
@@ -1775,12 +1875,14 @@ fn build_pendant_lights(engine: &mut EngineWorld, assets: &SharedAssets) -> Pend
                 enabled: true,
             },
         );
+        roots.push(p_root);
         shades.push(shade);
         bulbs.push(bulb);
         lights.push(light);
     }
 
     PendantRig {
+        roots: [roots[0], roots[1]],
         shades: [shades[0], shades[1]],
         bulbs: [bulbs[0], bulbs[1]],
         lights: [lights[0], lights[1]],
@@ -1789,16 +1891,17 @@ fn build_pendant_lights(engine: &mut EngineWorld, assets: &SharedAssets) -> Pend
 
 fn build_cafe_and_cooler(engine: &mut EngineWorld, assets: &SharedAssets) -> CafeRig {
     let cafe_pos = Vec3::new(5.5, 0.0, -3.5);
+    let root = engine.spawn_empty(LocalTransform::default());
     spawn_prop_collider(
         engine,
-        None,
+        Some(root),
         cafe_pos + Vec3::new(0.0, 0.78, 0.0),
         Vec3::new(1.30, 0.85, 0.72),
         CAFE_HIT_ID,
         PRIORITY_PROP,
     );
 
-    spawn_box_raw(
+    let cab = spawn_box_raw(
         engine,
         assets,
         assets.satin_wood,
@@ -1808,7 +1911,7 @@ fn build_cafe_and_cooler(engine: &mut EngineWorld, assets: &SharedAssets) -> Caf
         [0.44, 0.30, 0.21, 1.0],
         0.0,
     );
-    spawn_box_raw(
+    let counter = spawn_box_raw(
         engine,
         assets,
         assets.satin_wood,
@@ -1818,7 +1921,7 @@ fn build_cafe_and_cooler(engine: &mut EngineWorld, assets: &SharedAssets) -> Caf
         [0.72, 0.54, 0.36, 1.0],
         0.0,
     );
-    spawn_box_raw(
+    let espresso = spawn_box_raw(
         engine,
         assets,
         assets.metal_dark,
@@ -1838,8 +1941,7 @@ fn build_cafe_and_cooler(engine: &mut EngineWorld, assets: &SharedAssets) -> Caf
         [0.37, 0.83, 0.55, 1.0],
         0.8,
     );
-
-    spawn_cyl_raw(
+    let mug = spawn_cyl_raw(
         engine,
         assets,
         assets.satin_plastic,
@@ -1849,6 +1951,30 @@ fn build_cafe_and_cooler(engine: &mut EngineWorld, assets: &SharedAssets) -> Caf
         [0.95, 0.93, 0.88, 1.0],
         0.0,
     );
+    let plate = spawn_cyl_raw(
+        engine,
+        assets,
+        assets.satin_plastic,
+        cafe_pos + Vec3::new(0.68, 0.95, 0.05),
+        0.16,
+        0.04,
+        [0.88, 0.84, 0.78, 1.0],
+        0.0,
+    );
+    let pastry = spawn_box_raw(
+        engine,
+        assets,
+        assets.matte,
+        cafe_pos + Vec3::new(0.68, 1.01, 0.05),
+        Vec3::new(0.09, 0.045, 0.06),
+        0.0,
+        [0.86, 0.58, 0.24, 1.0],
+        0.0,
+    );
+    for e in [cab, counter, espresso, status_led, mug, plate, pastry] {
+        let _ = engine.set_parent(e, root);
+    }
+
     let steam_puffs = (0..6)
         .map(|_| {
             spawn_box_raw(
@@ -1863,27 +1989,6 @@ fn build_cafe_and_cooler(engine: &mut EngineWorld, assets: &SharedAssets) -> Caf
             )
         })
         .collect();
-
-    spawn_cyl_raw(
-        engine,
-        assets,
-        assets.satin_plastic,
-        cafe_pos + Vec3::new(0.68, 0.95, 0.05),
-        0.16,
-        0.04,
-        [0.88, 0.84, 0.78, 1.0],
-        0.0,
-    );
-    spawn_box_raw(
-        engine,
-        assets,
-        assets.matte,
-        cafe_pos + Vec3::new(0.68, 1.01, 0.05),
-        Vec3::new(0.09, 0.045, 0.06),
-        0.0,
-        [0.86, 0.58, 0.24, 1.0],
-        0.0,
-    );
 
     // Water cooler.
     let cooler = Vec3::new(6.88, 0.0, -4.35);
@@ -1920,6 +2025,7 @@ fn build_cafe_and_cooler(engine: &mut EngineWorld, assets: &SharedAssets) -> Caf
     );
 
     CafeRig {
+        root,
         status_led,
         steam_puffs,
         cafe_light,
@@ -1949,7 +2055,8 @@ fn build_lounge_area(engine: &mut EngineWorld, assets: &SharedAssets) -> LoungeR
     );
 
     let lamp = Vec3::new(-6.05, 0.0, 0.35);
-    spawn_cyl_raw(
+    let floor_lamp_root = engine.spawn_empty(LocalTransform::default());
+    let lamp_base = spawn_cyl_raw(
         engine,
         assets,
         assets.metal_dark,
@@ -1959,7 +2066,7 @@ fn build_lounge_area(engine: &mut EngineWorld, assets: &SharedAssets) -> LoungeR
         [0.34, 0.26, 0.20, 1.0],
         0.0,
     );
-    spawn_cyl_raw(
+    let lamp_pole = spawn_cyl_raw(
         engine,
         assets,
         assets.metal_brass,
@@ -1979,9 +2086,12 @@ fn build_lounge_area(engine: &mut EngineWorld, assets: &SharedAssets) -> LoungeR
         [1.0, 0.88, 0.60, 1.0],
         0.72,
     );
+    let _ = engine.set_parent(lamp_base, floor_lamp_root);
+    let _ = engine.set_parent(lamp_pole, floor_lamp_root);
+    let _ = engine.set_parent(floor_lamp_shade, floor_lamp_root);
     spawn_prop_collider(
         engine,
-        None,
+        Some(floor_lamp_root),
         Vec3::new(-5.95, 1.45, 0.45),
         Vec3::new(0.42, 1.25, 0.42),
         LAMP_HIT_ID,
@@ -2109,6 +2219,7 @@ fn build_lounge_area(engine: &mut EngineWorld, assets: &SharedAssets) -> LoungeR
 
     LoungeRig {
         outer_rug,
+        floor_lamp_root,
         floor_lamp_shade,
         floor_lamp_light,
     }
@@ -3583,5 +3694,119 @@ mod tests {
                 .as_deref(),
             Some(PET_CAT_HIT_ID)
         );
+    }
+
+    #[test]
+    fn hover_id_highlights_subtrees_and_clears() {
+        use triage_engine3d::picking::HoverHighlight;
+
+        let mut world = OfficeWorld::default();
+        world.apply_input(OfficeSceneInput {
+            desks: vec![DeskInput {
+                session_id: "s-hover".to_string(),
+                label: "triage / hover".to_string(),
+                agent_kind: Some("claude".to_string()),
+                mood: WorkerMood::Typing,
+                tool_kind: ToolKind::Edit,
+                bubble_text: None,
+                status_line: None,
+                context_fill: 0.4,
+                monitor_count: 1,
+                active_subagents: vec![],
+                desk_x: 0.5,
+                desk_y: 0.5,
+                worker_x: 0.5,
+                worker_y: 0.56,
+                is_selected: false,
+            }],
+            ..Default::default()
+        });
+
+        let mut scene = OfficeSceneGraph::new();
+        scene.sync(&world, 0.016);
+
+        scene.set_hovered_id(Some("s-hover"));
+        assert_eq!(scene.hovered_id(), Some("s-hover"));
+        let desk_rig = scene.desks.get("s-hover").unwrap();
+        assert!(
+            scene
+                .engine
+                .world
+                .get::<&HoverHighlight>(desk_rig.worker.torso)
+                .is_ok()
+        );
+        assert!(
+            scene
+                .engine
+                .world
+                .get::<&HoverHighlight>(desk_rig.monitors[0].screen)
+                .is_ok()
+        );
+
+        scene.set_hovered_id(Some(WHITEBOARD_HIT_ID));
+        assert!(
+            scene
+                .engine
+                .world
+                .get::<&HoverHighlight>(scene.desks.get("s-hover").unwrap().worker.torso)
+                .is_err()
+        );
+        assert!(
+            scene
+                .engine
+                .world
+                .get::<&HoverHighlight>(scene.whiteboard.root)
+                .is_ok()
+        );
+
+        scene.set_hovered_id(None);
+        assert_eq!(scene.hovered_id(), None);
+        assert!(
+            scene
+                .engine
+                .world
+                .get::<&HoverHighlight>(scene.whiteboard.root)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn focus_target_for_id_returns_room_and_session_targets() {
+        let mut world = OfficeWorld::default();
+        world.apply_input(OfficeSceneInput {
+            desks: vec![DeskInput {
+                session_id: "s-focus".to_string(),
+                label: "triage / focus".to_string(),
+                agent_kind: Some("claude".to_string()),
+                mood: WorkerMood::WaitingApproval,
+                tool_kind: ToolKind::Execute,
+                bubble_text: None,
+                status_line: None,
+                context_fill: 0.4,
+                monitor_count: 1,
+                active_subagents: vec![],
+                desk_x: 0.65,
+                desk_y: 0.50,
+                worker_x: 0.25,
+                worker_y: 0.65,
+                is_selected: false,
+            }],
+            ..Default::default()
+        });
+        let mut scene = OfficeSceneGraph::new();
+        scene.sync(&world, 0.016);
+
+        let (wb_target, wb_dist) = scene
+            .focus_target_for_id(&world, WHITEBOARD_HIT_ID)
+            .expect("whiteboard focus");
+        assert!(wb_target.z < -4.0 && wb_dist > 7.5);
+
+        let (w_target, w_dist) = scene
+            .focus_target_for_id(&world, "s-focus")
+            .expect("waiting worker focus");
+        assert!((w_target.x - world.desks[0].current_worker_world.x).abs() < 1e-4);
+        assert!(w_dist > 7.5);
+
+        assert!(scene.focus_target_for_id(&world, "unknown-id").is_none());
     }
 }

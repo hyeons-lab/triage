@@ -53,6 +53,8 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
   String? _interactionToast;
   Timer? _toastTimer;
   int _cameraResetToken = 0;
+  String? _focusTargetId;
+  int _focusToken = 0;
 
   bool _canAttempt3d() {
     if (widget.enable3d == false || _native3dUnavailable) {
@@ -167,6 +169,14 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
     });
   }
 
+  void _focusCameraOn(String id) {
+    if (!mounted) return;
+    setState(() {
+      _focusTargetId = id;
+      _focusToken++;
+    });
+  }
+
   void _handle3dSelect(String? id) {
     if (id == kOfficeWhiteboardHitId) {
       widget.store.dispatch(const AgentOfficeSessionSelected(null));
@@ -174,6 +184,8 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
         setState(() {
           _showWhiteboardCard = true;
           _showSettingsPopover = false;
+          _focusTargetId = kOfficeWhiteboardHitId;
+          _focusToken++;
         });
       }
       return;
@@ -184,6 +196,8 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
         setState(() {
           _showSettingsPopover = !_showSettingsPopover;
           _showWhiteboardCard = false;
+          _focusTargetId = kOfficeWindowHitId;
+          _focusToken++;
         });
       }
       return;
@@ -213,10 +227,14 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
       _showToast(_lightsOn ? 'Studio lights on' : 'Studio lights dimmed');
       return;
     }
-    if ((_showWhiteboardCard || _showSettingsPopover) && mounted) {
+    if (mounted && (_showWhiteboardCard || _showSettingsPopover || id != null)) {
       setState(() {
         _showWhiteboardCard = false;
         _showSettingsPopover = false;
+        if (id != null) {
+          _focusTargetId = id;
+          _focusToken++;
+        }
       });
     }
     widget.store.dispatch(AgentOfficeSessionSelected(id));
@@ -225,6 +243,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
   void _resetZoom() {
     setState(() {
       _cameraResetToken++;
+      _focusTargetId = null;
     });
     _transformController.value = Matrix4.identity();
   }
@@ -270,6 +289,8 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                             dogPetSeq: _dogPetSeq,
                             cafeBrewSeq: _cafeBrewSeq,
                             resetToken: _cameraResetToken,
+                            focusTargetId: _focusTargetId,
+                            focusToken: _focusToken,
                             controller: widget.controller3d,
                             onSelectSession: _handle3dSelect,
                             onJumpToSession: (id) => widget.store.dispatch(
@@ -544,6 +565,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                           ),
                           onSelectSession: (sessionId) {
                             setState(() => _showWhiteboardCard = false);
+                            _focusCameraOn(sessionId);
                             widget.store.dispatch(
                               AgentOfficeSessionSelected(sessionId),
                             );
@@ -583,9 +605,12 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                       child: _WaitingApprovalBanner(
                         waitingCount: scene.whiteboard.waitingApprovals,
                         firstSessionLabel: waitingDesk.label,
-                        onSelectWaiting: () => widget.store.dispatch(
-                          AgentOfficeSessionSelected(waitingDesk.sessionId),
-                        ),
+                        onSelectWaiting: () {
+                          _focusCameraOn(waitingDesk.sessionId);
+                          widget.store.dispatch(
+                            AgentOfficeSessionSelected(waitingDesk.sessionId),
+                          );
+                        },
                         onReviewNow: () => widget.store.dispatch(
                           AgentActivityJumpToSessionRequested(
                             waitingDesk.sessionId,
@@ -649,6 +674,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                                 setState(() => _showWhiteboardCard = false),
                             onSelectDesk: (sessionId) {
                               setState(() => _showWhiteboardCard = false);
+                              _focusCameraOn(sessionId);
                               widget.store.dispatch(
                                 AgentOfficeSessionSelected(sessionId),
                               );
