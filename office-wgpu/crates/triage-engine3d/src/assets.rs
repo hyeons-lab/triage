@@ -360,6 +360,8 @@ pub struct MeshRenderer {
     pub visible: bool,
     /// Linear RGBA per-entity tint multiplier applied on top of `PbrMaterial::base_color`.
     pub color_tint: [f32; 4],
+    /// Linear RGB per-entity emissive offset added on top of material emissive output.
+    pub emissive_add: [f32; 3],
 }
 
 impl MeshRenderer {
@@ -369,6 +371,17 @@ impl MeshRenderer {
             material,
             visible: true,
             color_tint: [1.0; 4],
+            emissive_add: [0.0; 3],
         }
+    }
+
+    pub fn with_tint(mut self, rgba: [f32; 4]) -> Self {
+        self.color_tint = rgba;
+        self
+    }
+
+    pub fn with_emissive(mut self, rgb: [f32; 3]) -> Self {
+        self.emissive_add = rgb;
+        self
     }
 }

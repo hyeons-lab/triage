@@ -1,4 +1,4 @@
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 
 use crate::transform::GlobalTransform;
 
@@ -86,11 +86,32 @@ impl Aabb {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PickCollider {
     pub local_aabb: Aabb,
     /// Higher priority beats lower priority when both overlap along the pick ray.
     pub priority: i32,
+    pub enabled: bool,
+}
+
+impl Default for PickCollider {
+    fn default() -> Self {
+        Self {
+            local_aabb: Aabb::default(),
+            priority: 0,
+            enabled: true,
+        }
+    }
+}
+
+impl PickCollider {
+    pub fn new(local_aabb: Aabb, priority: i32) -> Self {
+        Self {
+            local_aabb,
+            priority,
+            enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +144,35 @@ pub struct PickHit {
     pub priority: i32,
 }
 
+/// Thread-safe snapshot of a pickable entity's inverse world transform and collider.
+#[derive(Debug, Clone)]
+pub struct PickSnapshot {
+    pub entity: hecs::Entity,
+    pub inv_model: Mat4,
+    pub collider: PickCollider,
+    pub id: String,
+}
+
+/// Captures active pickable colliders and their inverse transforms for off-thread raycasting.
+pub fn snapshot_pickables(world: &hecs::World) -> Vec<PickSnapshot> {
+    let mut snapshots = Vec::new();
+    for (entity, (global, collider, pickable)) in world
+        .query::<(&GlobalTransform, &PickCollider, &Pickable)>()
+        .iter()
+    {
+        if !collider.enabled || global.0.determinant().abs() < 1e-8 {
+            continue;
+        }
+        snapshots.push(PickSnapshot {
+            entity,
+            inv_model: global.inverse_matrix(),
+            collider: *collider,
+            id: pickable.id.clone(),
+        });
+    }
+    snapshots
+}
+
 /// Raycasts all entities with `GlobalTransform`, `PickCollider`, and `Pickable` using exact local-space OBB testing.
 pub fn raycast_pick(world: &hecs::World, ray: &Ray) -> Option<PickHit> {
     let mut best: Option<PickHit> = None;
@@ -130,32 +180,62 @@ pub fn raycast_pick(world: &hecs::World, ray: &Ray) -> Option<PickHit> {
         .query::<(&GlobalTransform, &PickCollider, &Pickable)>()
         .iter()
     {
-        if global.0.determinant().abs() < 1e-8 {
+        if !collider.enabled || global.0.determinant().abs() < 1e-8 {
             continue;
         }
         let inv = global.inverse_matrix();
-        let local_ray = Ray {
-            origin: inv.transform_point3(ray.origin),
-            // Unnormalized so slab `t` equals world-space distance along normalized `ray.dir`.
-            dir: inv.transform_vector3(ray.dir),
-        };
-        if let Some(dist) = collider.local_aabb.intersect_ray(&local_ray) {
-            let replace = match &best {
-                None => true,
-                Some(cur) => {
-                    collider.priority > cur.priority
-                        || (collider.priority == cur.priority && dist < cur.distance)
-                }
-            };
-            if replace {
-                best = Some(PickHit {
-                    entity,
-                    id: pickable.id.clone(),
-                    distance: dist,
-                    priority: collider.priority,
-                });
-            }
-        }
+        test_collider(entity, &inv, collider, &pickable.id, ray, &mut best);
     }
     best
+}
+
+/// Raycasts a previously captured `PickSnapshot` slice using local-space OBB testing.
+pub fn raycast_pick_snapshots(snapshots: &[PickSnapshot], ray: &Ray) -> Option<PickHit> {
+    let mut best: Option<PickHit> = None;
+    for snap in snapshots {
+        if !snap.collider.enabled {
+            continue;
+        }
+        test_collider(
+            snap.entity,
+            &snap.inv_model,
+            &snap.collider,
+            &snap.id,
+            ray,
+            &mut best,
+        );
+    }
+    best
+}
+
+fn test_collider(
+    entity: hecs::Entity,
+    inv_model: &Mat4,
+    collider: &PickCollider,
+    id: &str,
+    ray: &Ray,
+    best: &mut Option<PickHit>,
+) {
+    let local_ray = Ray {
+        origin: inv_model.transform_point3(ray.origin),
+        // Unnormalized so slab `t` equals world-space distance along normalized `ray.dir`.
+        dir: inv_model.transform_vector3(ray.dir),
+    };
+    if let Some(dist) = collider.local_aabb.intersect_ray(&local_ray) {
+        let replace = match best {
+            None => true,
+            Some(cur) => {
+                collider.priority > cur.priority
+                    || (collider.priority == cur.priority && dist < cur.distance)
+            }
+        };
+        if replace {
+            *best = Some(PickHit {
+                entity,
+                id: id.to_string(),
+                distance: dist,
+                priority: collider.priority,
+            });
+        }
+    }
 }

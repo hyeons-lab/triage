@@ -5,7 +5,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use triage_engine3d::picking::PickSnapshot;
+
 use crate::camera::OrbitCamera;
+use crate::office_scene::OfficeSceneGraph;
 use crate::renderer::OffscreenWgpuRenderer;
 use crate::scene::{OfficeSceneInput, OfficeWorld};
 
@@ -37,7 +40,7 @@ struct SharedState {
     wake: Condvar,
     latest_frame: Mutex<CompletedFrame>,
     snapshot_camera: Mutex<OrbitCamera>,
-    snapshot_world: Mutex<OfficeWorld>,
+    snapshot_pickables: Mutex<Vec<PickSnapshot>>,
     available: AtomicBool,
 }
 
@@ -63,7 +66,7 @@ impl OfficeRuntime {
             wake: Condvar::new(),
             latest_frame: Mutex::new(CompletedFrame::default()),
             snapshot_camera: Mutex::new(OrbitCamera::default()),
-            snapshot_world: Mutex::new(OfficeWorld::default()),
+            snapshot_pickables: Mutex::new(Vec::new()),
             available: AtomicBool::new(false),
         });
 
@@ -85,7 +88,15 @@ impl OfficeRuntime {
                 };
 
                 let mut world = OfficeWorld::default();
+                let mut scene = OfficeSceneGraph::new();
                 let mut camera = OrbitCamera::default();
+                {
+                    let mut snap_picks = thread_shared
+                        .snapshot_pickables
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    *snap_picks = scene.engine.snapshot_pickables();
+                }
                 let mut frame_seq: u64 = 0;
                 let mut scratch_bgra = Vec::new();
                 let mut last_tick = Instant::now();
@@ -158,16 +169,19 @@ impl OfficeRuntime {
                     let now = Instant::now();
                     let dt = now.saturating_duration_since(last_tick).as_secs_f32();
                     last_tick = now;
+                    camera.step(dt);
                     world.step(dt);
+                    scene.sync(&world, dt);
 
                     if renderer
-                        .render_frame(&world, &camera, &mut scratch_bgra)
+                        .render_frame(&scene, &camera, &mut scratch_bgra)
                         .is_ok()
                     {
                         let (fw, fh) = renderer.dimensions();
                         let labels = camera.project_labels(&world, fw as f32, fh as f32);
                         let labels_json =
                             serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string());
+                        let picks = scene.engine.snapshot_pickables();
                         frame_seq = frame_seq.saturating_add(1);
 
                         {
@@ -190,26 +204,11 @@ impl OfficeRuntime {
                             *snap_cam = camera.clone();
                         }
                         {
-                            let mut snap_world = thread_shared
-                                .snapshot_world
+                            let mut snap_picks = thread_shared
+                                .snapshot_pickables
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner());
-                            snap_world.desks = world.desks.clone();
-                            snap_world.residents = world.residents.clone();
-                            snap_world.sky_phase = world.sky_phase;
-                            snap_world.weather = world.weather;
-                            snap_world.show_ambient_life = world.show_ambient_life;
-                            snap_world.waiting_approvals = world.waiting_approvals;
-                            snap_world.active_agents = world.active_agents;
-                            snap_world.whiteboard_metrics = world.whiteboard_metrics.clone();
-                            snap_world.clock_label = world.clock_label.clone();
-                            snap_world.lights_on = world.lights_on;
-                            snap_world.door_open = world.door_open;
-                            snap_world.door_open_frac = world.door_open_frac;
-                            snap_world.cat_happy_remaining = world.cat_happy_remaining;
-                            snap_world.dog_happy_remaining = world.dog_happy_remaining;
-                            snap_world.cafe_brew_remaining = world.cafe_brew_remaining;
-                            snap_world.elapsed = world.elapsed;
+                            *snap_picks = picks;
                         }
 
                         on_frame_ready();
@@ -331,12 +330,12 @@ impl OfficeRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let world = self
+        let picks = self
             .shared
-            .snapshot_world
+            .snapshot_pickables
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        cam.hit_test(tap_x, tap_y, viewport_w, viewport_h, &world)
+        cam.hit_test_pickables(tap_x, tap_y, viewport_w, viewport_h, &picks)
     }
 
     pub fn latest_frame_dimensions(&self) -> (u32, u32) {

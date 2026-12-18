@@ -7,6 +7,8 @@ pub struct OrbitCameraController {
     pub yaw: f32,
     pub pitch: f32,
     pub distance: f32,
+    pub min_distance: f32,
+    pub max_distance: f32,
     pub target: Vec3,
     pub fov_y_deg: f32,
     pub z_near: f32,
@@ -20,6 +22,8 @@ impl Default for OrbitCameraController {
             yaw: 0.78,
             pitch: 0.56,
             distance: 16.0,
+            min_distance: 5.0,
+            max_distance: 32.0,
             target: Vec3::new(0.0, 0.75, 0.15),
             fov_y_deg: 42.0,
             z_near: 1.0,
@@ -38,15 +42,21 @@ impl OrbitCameraController {
 
     pub fn zoom(&mut self, delta: f32) {
         self.focus_goal = None;
-        self.distance = (self.distance + delta).clamp(5.0, 32.0);
+        self.distance = (self.distance + delta).clamp(self.min_distance, self.max_distance);
     }
 
     pub fn reset(&mut self) {
-        *self = Self::default();
+        let min_d = self.min_distance;
+        let max_d = self.max_distance;
+        *self = Self {
+            min_distance: min_d,
+            max_distance: max_d,
+            ..Self::default()
+        };
     }
 
     pub fn set_focus(&mut self, target: Vec3, distance: f32) {
-        self.focus_goal = Some((target, distance.clamp(5.0, 32.0)));
+        self.focus_goal = Some((target, distance.clamp(self.min_distance, self.max_distance)));
     }
 
     pub fn clear_focus(&mut self) {

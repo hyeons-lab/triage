@@ -1147,6 +1147,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "jni",
+ "png",
  "pollster",
  "raw-window-handle",
  "serde",

@@ -276,10 +276,7 @@ fn spawn_gltf_node(
                     entity,
                     (
                         crate::assets::MeshRenderer::new(mh, math),
-                        PickCollider {
-                            local_aabb: aabb,
-                            priority: 0,
-                        },
+                        PickCollider::new(aabb, 0),
                     ),
                 );
             }
@@ -294,10 +291,7 @@ fn spawn_gltf_node(
                     LocalTransform::default(),
                     GlobalTransform::default(),
                     crate::assets::MeshRenderer::new(mh, math),
-                    PickCollider {
-                        local_aabb: aabb,
-                        priority: 0,
-                    },
+                    PickCollider::new(aabb, 0),
                 ));
                 let _ = engine.set_parent(child, entity);
                 all_entities.push(child);

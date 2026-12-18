@@ -244,9 +244,9 @@ pub fn extract_render_frame(world: &hecs::World, assets: &AssetServer) -> Extrac
             base_color,
             pbr_params: [mat.metallic, mat.roughness, hover, 0.0],
             emissive_flags: [
-                mat.emissive[0] * es,
-                mat.emissive[1] * es,
-                mat.emissive[2] * es,
+                mat.emissive[0] * es + renderer.emissive_add[0],
+                mat.emissive[1] * es + renderer.emissive_add[1],
+                mat.emissive[2] * es + renderer.emissive_add[2],
                 if mat.receive_shadows { 1.0 } else { 0.0 },
             ],
         });

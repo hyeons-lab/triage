@@ -6,8 +6,11 @@ use jni::JNIEnv;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong, jobject, jstring};
 
+use triage_engine3d::picking::PickSnapshot;
+
 use crate::android_surface::{AndroidSurfaceRenderer, NativeWindowHandle};
 use crate::camera::OrbitCamera;
+use crate::office_scene::OfficeSceneGraph;
 use crate::scene::{OfficeSceneInput, OfficeWorld};
 
 struct ControlState {
@@ -51,7 +54,7 @@ struct SharedState {
     wake: Condvar,
     detach_done: Condvar,
     snapshot_camera: Mutex<OrbitCamera>,
-    snapshot_world: Mutex<OfficeWorld>,
+    snapshot_pickables: Mutex<Vec<PickSnapshot>>,
     latest_labels: Mutex<(u32, u32, String)>,
 }
 
@@ -77,7 +80,7 @@ impl AndroidOfficeRuntime {
             wake: Condvar::new(),
             detach_done: Condvar::new(),
             snapshot_camera: Mutex::new(OrbitCamera::default()),
-            snapshot_world: Mutex::new(OfficeWorld::default()),
+            snapshot_pickables: Mutex::new(Vec::new()),
             latest_labels: Mutex::new((width.max(64), height.max(64), "[]".to_string())),
         });
 
@@ -92,7 +95,15 @@ impl AndroidOfficeRuntime {
 
                 let mut renderer: Option<AndroidSurfaceRenderer> = None;
                 let mut world = OfficeWorld::default();
+                let mut scene = OfficeSceneGraph::new();
                 let mut camera = OrbitCamera::default();
+                {
+                    let mut snap_picks = thread_shared
+                        .snapshot_pickables
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    *snap_picks = scene.engine.snapshot_pickables();
+                }
                 let mut last_tick = Instant::now();
                 let mut last_pushed_labels = String::new();
 
@@ -197,13 +208,16 @@ impl AndroidOfficeRuntime {
                             let now = Instant::now();
                             let dt = now.saturating_duration_since(last_tick).as_secs_f32();
                             last_tick = now;
+                            camera.step(dt);
                             world.step(dt);
+                            scene.sync(&world, dt);
 
-                            if let Ok(true) = active.render_frame(&world, &camera) {
+                            if let Ok(true) = active.render_frame(&scene, &camera) {
                                 let (fw, fh) = active.dimensions();
                                 let labels = camera.project_labels(&world, fw as f32, fh as f32);
                                 let labels_json = serde_json::to_string(&labels)
                                     .unwrap_or_else(|_| "[]".to_string());
+                                let picks = scene.engine.snapshot_pickables();
 
                                 {
                                     let mut latest = thread_shared
@@ -220,20 +234,11 @@ impl AndroidOfficeRuntime {
                                     *snap_cam = camera.clone();
                                 }
                                 {
-                                    let mut snap_world = thread_shared
-                                        .snapshot_world
+                                    let mut snap_picks = thread_shared
+                                        .snapshot_pickables
                                         .lock()
                                         .unwrap_or_else(|p| p.into_inner());
-                                    snap_world.desks = world.desks.clone();
-                                    snap_world.residents = world.residents.clone();
-                                    snap_world.sky_phase = world.sky_phase;
-                                    snap_world.weather = world.weather;
-                                    snap_world.show_ambient_life = world.show_ambient_life;
-                                    snap_world.waiting_approvals = world.waiting_approvals;
-                                    snap_world.active_agents = world.active_agents;
-                                    snap_world.whiteboard_metrics =
-                                        world.whiteboard_metrics.clone();
-                                    snap_world.elapsed = world.elapsed;
+                                    *snap_picks = picks;
                                 }
 
                                 let labels_arg = if labels_json != last_pushed_labels {
@@ -396,12 +401,12 @@ impl AndroidOfficeRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let world = self
+        let picks = self
             .shared
-            .snapshot_world
+            .snapshot_pickables
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        cam.hit_test(x, y, vw, vh, &world)
+        cam.hit_test_pickables(x, y, vw, vh, &picks)
     }
 
     fn latest_labels(&self) -> (u32, u32, String) {

@@ -26,7 +26,7 @@ mod tests {
     use crate::gltf_loader::load_glb_bytes;
     use crate::light::PointLight;
     use crate::material::PbrMaterial;
-    use crate::picking::{Aabb, PickCollider, Pickable, Ray, raycast_pick};
+    use crate::picking::{Aabb, PickCollider, Pickable, Ray, raycast_pick, raycast_pick_snapshots};
     use crate::renderer::OffscreenEngineRenderer;
     use crate::transform::{Children, GlobalTransform, LocalTransform, Parent};
 
@@ -90,10 +90,7 @@ mod tests {
             wall,
             (
                 Pickable::new("wall"),
-                PickCollider {
-                    local_aabb: Aabb::from_half_extents(Vec3::splat(0.5)),
-                    priority: 0,
-                },
+                PickCollider::new(Aabb::from_half_extents(Vec3::splat(0.5)), 0),
             ),
         );
 
@@ -110,10 +107,10 @@ mod tests {
             pet,
             (
                 Pickable::new("cat"),
-                PickCollider {
-                    local_aabb: Aabb::from_half_extents(Vec3::splat(0.5)).expand(Vec3::splat(0.35)),
-                    priority: 10,
-                },
+                PickCollider::new(
+                    Aabb::from_half_extents(Vec3::splat(0.5)).expand(Vec3::splat(0.35)),
+                    10,
+                ),
             ),
         );
 
@@ -127,6 +124,15 @@ mod tests {
         assert_eq!(hit.id, "cat");
         assert_eq!(hit.entity, pet);
         assert!(hit.distance < 5.5);
+
+        let snapshots = engine.snapshot_pickables();
+        let snap_hit = raycast_pick_snapshots(&snapshots, &ray).expect("snapshot hit should work");
+        assert_eq!(snap_hit.id, "cat");
+        assert_eq!(snap_hit.entity, pet);
+
+        engine.world.get::<&mut PickCollider>(pet).unwrap().enabled = false;
+        let disabled_hit = raycast_pick(&engine.world, &ray).expect("ray should fall back to wall");
+        assert_eq!(disabled_hit.id, "wall");
     }
 
     #[test]

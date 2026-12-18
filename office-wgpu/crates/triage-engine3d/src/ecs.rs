@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::animation::step_animations;
 use crate::assets::{AssetServer, MaterialHandle, MeshHandle, MeshRenderer};
 use crate::light::LightingRig;
-use crate::picking::HoverHighlight;
+use crate::picking::{HoverHighlight, PickSnapshot, snapshot_pickables};
 use crate::transform::{Children, GlobalTransform, LocalTransform, Parent, propagate_transforms};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,11 +36,20 @@ impl EngineWorld {
         mesh: MeshHandle,
         material: MaterialHandle,
     ) -> hecs::Entity {
-        self.world.spawn((
-            local,
-            GlobalTransform(local.matrix()),
-            MeshRenderer::new(mesh, material),
-        ))
+        self.spawn_mesh_with(local, MeshRenderer::new(mesh, material))
+    }
+
+    pub fn spawn_mesh_with(
+        &mut self,
+        local: LocalTransform,
+        renderer: MeshRenderer,
+    ) -> hecs::Entity {
+        self.world
+            .spawn((local, GlobalTransform(local.matrix()), renderer))
+    }
+
+    pub fn snapshot_pickables(&self) -> Vec<PickSnapshot> {
+        snapshot_pickables(&self.world)
     }
 
     pub fn set_parent(
