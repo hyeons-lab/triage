@@ -6,11 +6,14 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use glam::{Quat, Vec3};
 use triage_engine3d::assets::{MaterialHandle, MeshData, MeshHandle, MeshRenderer};
 use triage_engine3d::ecs::EngineWorld;
+use triage_engine3d::gltf_loader::load_glb_bytes;
 use triage_engine3d::hecs::Entity;
 use triage_engine3d::light::PointLight;
 use triage_engine3d::material::{PbrMaterial, rgb_srgb_to_linear, rgba_srgb_to_linear};
 use triage_engine3d::picking::{Aabb, PickCollider, Pickable};
 use triage_engine3d::transform::LocalTransform;
+
+const STUDIO_TOTEM_GLB: &[u8] = include_bytes!("../assets/studio_totem.glb");
 
 use crate::scene::{
     CAFE_HIT_ID, DOOR_HIT_ID, DeskEntity, LAMP_HIT_ID, OFFICE_DOOR_POS, OfficeWorld,
@@ -223,6 +226,8 @@ pub struct OfficeSceneGraph {
     residents: HashMap<String, CharacterRig>,
     desks: HashMap<String, DeskRig>,
     desk_lights: [Entity; DESK_POOL_LIGHTS],
+    #[allow(dead_code)]
+    totem_root: Option<Entity>,
     hovered_id: Option<String>,
 }
 
@@ -277,6 +282,15 @@ impl OfficeSceneGraph {
             e
         });
 
+        let totem_root = load_glb_bytes(&mut engine, STUDIO_TOTEM_GLB)
+            .ok()
+            .map(|inst| {
+                if let Ok(mut lt) = engine.world.get::<&mut LocalTransform>(inst.root) {
+                    lt.translation = Vec3::new(6.15, 0.0, 1.35);
+                }
+                inst.root
+            });
+
         let mut scene = Self {
             engine,
             assets,
@@ -292,6 +306,7 @@ impl OfficeSceneGraph {
             residents: HashMap::new(),
             desks: HashMap::new(),
             desk_lights,
+            totem_root,
             hovered_id: None,
         };
         scene.sync(&OfficeWorld::default(), 0.0);
@@ -3808,5 +3823,55 @@ mod tests {
         assert!(w_dist > 7.5);
 
         assert!(scene.focus_target_for_id(&world, "unknown-id").is_none());
+    }
+
+    #[test]
+    fn gltf_studio_totem_loads_with_texture_and_animates() {
+        use triage_engine3d::animation::AnimationPlayer;
+
+        let world = OfficeWorld::default();
+        let mut scene = OfficeSceneGraph::new();
+        let root = scene
+            .totem_root
+            .expect("embedded studio_totem.glb should load cleanly");
+        assert!(
+            scene.engine.assets.texture_count() >= 1,
+            "expected decoded embedded PNG texture in AssetServer"
+        );
+        assert!(scene.engine.world.get::<&AnimationPlayer>(root).is_ok());
+
+        for idx in 0..scene.engine.assets.mesh_count() {
+            let mesh = scene
+                .engine
+                .assets
+                .mesh(MeshHandle(idx))
+                .expect("mesh exists");
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let v0 = mesh.vertices[tri[0] as usize];
+                let v1 = mesh.vertices[tri[1] as usize];
+                let v2 = mesh.vertices[tri[2] as usize];
+                let p0 = Vec3::from_array(v0.position);
+                let p1 = Vec3::from_array(v1.position);
+                let p2 = Vec3::from_array(v2.position);
+                let cross = (p1 - p0).cross(p2 - p0);
+                if cross.length_squared() < 1e-8 {
+                    continue;
+                }
+                let avg_n = (Vec3::from_array(v0.normal)
+                    + Vec3::from_array(v1.normal)
+                    + Vec3::from_array(v2.normal))
+                .normalize_or_zero();
+                assert!(
+                    cross.dot(avg_n) > 0.0,
+                    "mesh {idx} has inward triangle winding"
+                );
+            }
+        }
+
+        for _ in 0..5 {
+            scene.sync(&world, 0.1);
+        }
+        let player = scene.engine.world.get::<&AnimationPlayer>(root).unwrap();
+        assert!(player.elapsed > 0.4);
     }
 }
