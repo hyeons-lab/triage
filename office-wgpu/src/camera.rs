@@ -56,6 +56,7 @@ impl OrbitCamera {
         height: f32,
     ) -> Vec<ProjectedLabel> {
         let mut out = Vec::with_capacity(world.desks.len() * 2 + world.residents.len() + 4);
+        let cam_dist = Some(self.distance);
 
         // SF Skyline window live time & weather badge.
         let window_anchor = Vec3::new(-2.8, 3.52, -5.12);
@@ -79,6 +80,7 @@ impl OrbitCamera {
                 waiting: false,
                 selected: false,
                 error: false,
+                cam_dist,
             });
         }
 
@@ -100,6 +102,7 @@ impl OrbitCamera {
                 waiting: world.waiting_approvals > 0,
                 selected: false,
                 error: false,
+                cam_dist,
             });
         }
 
@@ -119,6 +122,7 @@ impl OrbitCamera {
                 waiting: false,
                 selected: false,
                 error: false,
+                cam_dist,
             });
         }
 
@@ -142,6 +146,7 @@ impl OrbitCamera {
                 waiting: world.waiting_approvals > 0,
                 selected: false,
                 error: false,
+                cam_dist,
             });
         }
 
@@ -163,6 +168,7 @@ impl OrbitCamera {
                         waiting: false,
                         selected: false,
                         error: false,
+                        cam_dist,
                     });
                 }
             }
@@ -181,6 +187,7 @@ impl OrbitCamera {
                         waiting: false,
                         selected: false,
                         error: false,
+                        cam_dist,
                     });
                 }
             }
@@ -199,6 +206,7 @@ impl OrbitCamera {
                         waiting: false,
                         selected: false,
                         error: false,
+                        cam_dist,
                     });
                 }
             }
@@ -219,6 +227,7 @@ impl OrbitCamera {
                     waiting: desk.data.mood == WorkerMood::WaitingApproval,
                     selected: desk.data.is_selected,
                     error: desk.data.mood == WorkerMood::ErrorSpark,
+                    cam_dist,
                 });
             }
 
@@ -241,6 +250,7 @@ impl OrbitCamera {
                         waiting: false,
                         selected: desk.data.is_selected,
                         error: false,
+                        cam_dist,
                     });
                 }
             }
@@ -590,5 +600,48 @@ mod tests {
                 Some(expected_id)
             );
         }
+    }
+
+    #[test]
+    fn project_labels_emits_camera_distance() {
+        let mut cam = OrbitCamera::default();
+        let mut world = OfficeWorld::default();
+        world.apply_input(OfficeSceneInput {
+            desks: vec![DeskInput {
+                session_id: "s1".to_string(),
+                label: "desk-1".to_string(),
+                status_line: Some("Claude · 20% ctx".to_string()),
+                bubble_text: Some("Running...".to_string()),
+                agent_kind: Some("claude".to_string()),
+                tool_kind: ToolKind::Edit,
+                mood: WorkerMood::Typing,
+                monitor_count: 1,
+                context_fill: 0.2,
+                active_subagents: vec![],
+                desk_x: 0.55,
+                desk_y: 0.55,
+                worker_x: 0.55,
+                worker_y: 0.62,
+                is_selected: false,
+            }],
+            ..Default::default()
+        });
+
+        let labels_default = cam.project_labels(&world, 1000.0, 700.0);
+        assert!(!labels_default.is_empty());
+        assert!(
+            labels_default
+                .iter()
+                .all(|l| l.cam_dist == Some(cam.distance))
+        );
+
+        cam.zoom(-6.0);
+        let zoomed_dist = cam.distance;
+        let labels_zoomed = cam.project_labels(&world, 1000.0, 700.0);
+        assert!(
+            labels_zoomed
+                .iter()
+                .all(|l| l.cam_dist == Some(zoomed_dist))
+        );
     }
 }

@@ -33,6 +33,21 @@ enum OfficeWeather {
   };
 }
 
+enum OfficeLabelDensity {
+  smart('Smart'),
+  minimal('Minimal'),
+  all('All');
+
+  const OfficeLabelDensity(this.label);
+  final String label;
+
+  OfficeLabelDensity get next => switch (this) {
+    OfficeLabelDensity.smart => OfficeLabelDensity.minimal,
+    OfficeLabelDensity.minimal => OfficeLabelDensity.all,
+    OfficeLabelDensity.all => OfficeLabelDensity.smart,
+  };
+}
+
 bool isPlatformOffice3dSupported() {
   return !kIsWeb &&
       (defaultTargetPlatform == TargetPlatform.macOS ||
@@ -65,6 +80,7 @@ class Office3DProjectedLabel {
     required this.waiting,
     required this.selected,
     required this.error,
+    this.camDist,
   });
 
   final String kind;
@@ -78,6 +94,7 @@ class Office3DProjectedLabel {
   final bool waiting;
   final bool selected;
   final bool error;
+  final double? camDist;
 
   factory Office3DProjectedLabel.fromJson(Map<String, dynamic> map) {
     return Office3DProjectedLabel(
@@ -92,8 +109,506 @@ class Office3DProjectedLabel {
       waiting: map['waiting'] == true,
       selected: map['selected'] == true,
       error: map['error'] == true,
+      camDist: (map['cam_dist'] as num?)?.toDouble(),
     );
   }
+}
+
+enum Office3DLabelRenderMode { full, compact, dot }
+
+class PlannedOffice3DLabel {
+  const PlannedOffice3DLabel({
+    required this.label,
+    required this.mode,
+    required this.center,
+    required this.hitRect,
+    required this.displayTitle,
+    this.displaySubtext,
+    this.displayBubble,
+    required this.isHovered,
+    required this.pillWidth,
+    required this.pillHeight,
+    this.dotColor,
+  });
+
+  final Office3DProjectedLabel label;
+  final Office3DLabelRenderMode mode;
+  final Offset center;
+  final Rect hitRect;
+  final String displayTitle;
+  final String? displaySubtext;
+  final String? displayBubble;
+  final bool isHovered;
+  final double pillWidth;
+  final double pillHeight;
+  final Color? dotColor;
+}
+
+bool isOffice3dLabelHovered(Office3DProjectedLabel label, String? hoveredId) {
+  final hid = hoveredId;
+  if (hid == null) return false;
+  if ((label.kind == 'session' || label.kind == 'subagent') &&
+      label.sessionId == hid) {
+    return true;
+  }
+  return switch (label.kind) {
+    'whiteboard' => hid == kOfficeWhiteboardHitId,
+    'window' => hid == kOfficeWindowHitId,
+    'cafe' => hid == kOfficeCafeHitId,
+    'pet' =>
+      (label.text == 'Mochi' && hid == kOfficePetCatHitId) ||
+          (label.text == 'Biscuit' && hid == kOfficePetDogHitId),
+    _ => false,
+  };
+}
+
+String? office3dLabelTargetHitId(Office3DProjectedLabel label) {
+  if ((label.kind == 'session' || label.kind == 'subagent') &&
+      label.sessionId != null) {
+    return label.sessionId;
+  }
+  return switch (label.kind) {
+    'whiteboard' => kOfficeWhiteboardHitId,
+    'window' => kOfficeWindowHitId,
+    'cafe' => kOfficeCafeHitId,
+    'pet' => label.text == 'Mochi' ? kOfficePetCatHitId : kOfficePetDogHitId,
+    _ => null,
+  };
+}
+
+Color? office3dStatusDotColor(Office3DProjectedLabel label) {
+  if (label.error) return const Color(0xffff7b72);
+  if (label.waiting) return const Color(0xffffc857);
+  return switch (label.kind) {
+    'session' => switch (label.mood) {
+      'typing' => const Color(0xff5fd38d),
+      'thinking' => const Color(0xffcfa8ff),
+      'completed' => const Color(0xff7fd1c7),
+      'napping' => const Color(0xff6d7c7f),
+      _ => const Color(0xff7fd1c7),
+    },
+    'subagent' => const Color(0xff5fd38d),
+    'pet' => const Color(0xffff8fa3),
+    'resident' => const Color(0xffe4b363),
+    'host' => const Color(0xff7fd1c7),
+    _ => null,
+  };
+}
+
+String _clipLabelText(String text, int maxLen) {
+  if (text.length <= maxLen) return text;
+  if (maxLen <= 3) return text.substring(0, maxLen);
+  return '${text.substring(0, maxLen - 3)}...';
+}
+
+int _labelPriorityScore(Office3DProjectedLabel l, bool isHovered) {
+  final hasBubble = l.bubble != null && l.bubble!.trim().isNotEmpty;
+  if (l.waiting) return 0;
+  if (l.error) return 1;
+  if (l.kind == 'session' && l.selected) return 2;
+  if (isHovered) return 3;
+  if ((l.kind == 'pet' || l.kind == 'cafe') && hasBubble) return 4;
+  return switch (l.kind) {
+    'session' => 5,
+    'subagent' => 6,
+    'whiteboard' => 7,
+    'host' => 8,
+    'resident' => 9,
+    'window' || 'cafe' => 10,
+    _ => 11,
+  };
+}
+
+List<PlannedOffice3DLabel> planOffice3dLabelLayout({
+  required List<Office3DProjectedLabel> labels,
+  required double frameWidth,
+  required double frameHeight,
+  required Size viewportSize,
+  required OfficeLabelDensity density,
+  String? hoveredId,
+}) {
+  if (frameWidth <= 0 || frameHeight <= 0 || labels.isEmpty) {
+    return const [];
+  }
+  final scaleX = viewportSize.width / frameWidth;
+  final scaleY = viewportSize.height / frameHeight;
+
+  double camDist = 16.0;
+  for (final l in labels) {
+    if (l.camDist != null && l.camDist!.isFinite) {
+      camDist = l.camDist!;
+      break;
+    }
+  }
+
+  final isNarrow = viewportSize.width < 520.0;
+  final isClose = camDist < 11.2 && !isNarrow;
+  final isMid = camDist < 14.0 && !isNarrow;
+
+  final focusedSessionIds = <String>{};
+  for (final l in labels) {
+    if (l.kind == 'session' &&
+        l.sessionId != null &&
+        (l.selected || isOffice3dLabelHovered(l, hoveredId))) {
+      focusedSessionIds.add(l.sessionId!);
+    }
+  }
+
+  final indexed = [for (var i = 0; i < labels.length; i++) (i, labels[i])];
+  indexed.sort((a, b) {
+    final pa = _labelPriorityScore(
+      a.$2,
+      isOffice3dLabelHovered(a.$2, hoveredId),
+    );
+    final pb = _labelPriorityScore(
+      b.$2,
+      isOffice3dLabelHovered(b.$2, hoveredId),
+    );
+    final cmp = pa.compareTo(pb);
+    return cmp != 0 ? cmp : a.$1.compareTo(b.$1);
+  });
+
+  final planned = <PlannedOffice3DLabel>[];
+  final occupied = <Rect>[];
+  final dotCenters = <Offset>[];
+
+  for (final entry in indexed) {
+    final label = entry.$2;
+    final sx = label.x * scaleX;
+    final syBase = label.y * scaleY;
+    if (sx < -40 ||
+        sx > viewportSize.width + 40 ||
+        syBase < -40 ||
+        syBase > viewportSize.height + 40) {
+      continue;
+    }
+
+    final hovered = isOffice3dLabelHovered(label, hoveredId);
+    final rawSubtext = label.subtext?.trim();
+    final subtext = (rawSubtext != null && rawSubtext.isNotEmpty)
+        ? rawSubtext
+        : null;
+    final rawBubble = label.bubble?.trim();
+    final bubble = (rawBubble != null && rawBubble.isNotEmpty)
+        ? rawBubble
+        : null;
+    final hasReactionBubble =
+        (label.kind == 'pet' || label.kind == 'cafe') && bubble != null;
+    final dotColor = office3dStatusDotColor(label);
+
+    Office3DLabelRenderMode? requestedMode;
+    String displayTitle = label.text;
+    String? displaySubtext;
+    String? displayBubble;
+
+    switch (density) {
+      case OfficeLabelDensity.all:
+        requestedMode = Office3DLabelRenderMode.full;
+        final maxLen = (label.kind == 'whiteboard' || label.kind == 'window')
+            ? 44
+            : 24;
+        displayTitle = _clipLabelText(label.text, maxLen);
+        displaySubtext = subtext;
+        displayBubble = bubble;
+      case OfficeLabelDensity.minimal:
+        final isUrgentOrFocused =
+            label.waiting ||
+            label.error ||
+            hovered ||
+            (label.kind == 'session' && label.selected) ||
+            hasReactionBubble ||
+            (label.kind == 'host' && label.waiting);
+        if (isUrgentOrFocused) {
+          requestedMode = Office3DLabelRenderMode.full;
+          displayTitle = _clipLabelText(label.text, 22);
+          displaySubtext =
+              (label.kind == 'session' &&
+                  (label.selected || hovered || isClose))
+              ? subtext
+              : null;
+          displayBubble = bubble;
+        } else if (label.kind == 'session') {
+          requestedMode = Office3DLabelRenderMode.dot;
+        }
+      case OfficeLabelDensity.smart:
+        switch (label.kind) {
+          case 'window':
+            if (hovered) {
+              requestedMode = Office3DLabelRenderMode.full;
+              displayTitle = _clipLabelText(label.text, 32);
+              displaySubtext = subtext;
+            }
+          case 'cafe':
+            if (hovered || bubble != null) {
+              requestedMode = Office3DLabelRenderMode.full;
+              displayTitle = _clipLabelText(label.text, 22);
+              displayBubble = bubble;
+            }
+          case 'host':
+            if (hovered || label.waiting) {
+              requestedMode = Office3DLabelRenderMode.full;
+              displayTitle = _clipLabelText(label.text, 22);
+              displayBubble = bubble;
+            }
+          case 'resident':
+            if (hovered) {
+              requestedMode = Office3DLabelRenderMode.full;
+              displayTitle = _clipLabelText(label.text, 22);
+              displayBubble = bubble;
+            }
+          case 'pet':
+            if (hovered || bubble != null) {
+              requestedMode = Office3DLabelRenderMode.full;
+              displayTitle = _clipLabelText(label.text, 20);
+              displayBubble = bubble;
+            }
+          case 'whiteboard':
+            if (hovered) {
+              requestedMode = Office3DLabelRenderMode.full;
+              displayTitle = _clipLabelText(label.text, 36);
+              displaySubtext = subtext;
+            } else if (label.waiting || isMid) {
+              requestedMode = Office3DLabelRenderMode.compact;
+              displayTitle = _clipLabelText(label.text, 24);
+            }
+          case 'subagent':
+            final parentFocused =
+                label.sessionId != null &&
+                focusedSessionIds.contains(label.sessionId);
+            if (hovered || parentFocused || isClose) {
+              requestedMode = Office3DLabelRenderMode.compact;
+              displayTitle = _clipLabelText(label.text, 14);
+              if (hovered || isClose) {
+                displayBubble = bubble;
+              }
+            } else {
+              requestedMode = Office3DLabelRenderMode.dot;
+            }
+          case 'session':
+            if (label.waiting || label.error || label.selected || hovered) {
+              requestedMode = Office3DLabelRenderMode.full;
+              displayTitle = _clipLabelText(label.text, 22);
+              if (label.selected || hovered || isClose) {
+                displaySubtext = subtext;
+              }
+              displayBubble = bubble;
+            } else if (isClose) {
+              requestedMode = Office3DLabelRenderMode.full;
+              displayTitle = _clipLabelText(label.text, 20);
+              displaySubtext = subtext;
+              displayBubble = bubble;
+            } else if (isMid) {
+              requestedMode = Office3DLabelRenderMode.compact;
+              displayTitle = _clipLabelText(label.text, 16);
+              if (label.mood == 'typing' || label.mood == 'thinking') {
+                displayBubble = bubble;
+              }
+            } else {
+              requestedMode = Office3DLabelRenderMode.compact;
+              displayTitle = _clipLabelText(label.text, 14);
+            }
+          default:
+            if (hovered || label.waiting || label.error) {
+              requestedMode = Office3DLabelRenderMode.compact;
+              displayTitle = _clipLabelText(label.text, 22);
+              displayBubble = bubble;
+            }
+        }
+    }
+
+    if (requestedMode == null) continue;
+
+    if (requestedMode == Office3DLabelRenderMode.dot) {
+      final center = Offset(sx, syBase);
+      final dotRect = Rect.fromCenter(
+        center: center,
+        width: 12.0,
+        height: 12.0,
+      );
+      final coveredByPill =
+          label.kind == 'subagent' && occupied.any((r) => r.overlaps(dotRect));
+      final overlapsDot = dotCenters.any(
+        (c) => (c.dx - sx).abs() < 9.0 && (c.dy - syBase).abs() < 9.0,
+      );
+      if (coveredByPill || (label.kind != 'session' && overlapsDot)) {
+        continue;
+      }
+      dotCenters.add(center);
+      occupied.add(dotRect.inflate(2.0));
+      planned.add(
+        PlannedOffice3DLabel(
+          label: label,
+          mode: Office3DLabelRenderMode.dot,
+          center: center,
+          hitRect: Rect.fromCenter(center: center, width: 22.0, height: 22.0),
+          displayTitle: '',
+          isHovered: hovered,
+          pillWidth: 10.0,
+          pillHeight: 10.0,
+          dotColor: dotColor ?? const Color(0xff7fd1c7),
+        ),
+      );
+      continue;
+    }
+
+    final hasDot = dotColor != null;
+    final titleW = displayTitle.length * 6.8 + (hasDot ? 11.0 : 0.0);
+    final subW = displaySubtext != null ? displaySubtext.length * 5.8 : 0.0;
+    final pillW = math.max(36.0, math.max(titleW, subW) + 14.0);
+    final pillH = displaySubtext != null ? 31.0 : 20.0;
+    final bubbleW = displayBubble != null
+        ? math.max(40.0, displayBubble.length * 6.4 + 14.0)
+        : 0.0;
+    final footW = math.max(pillW, bubbleW);
+    final topExtra = displayBubble != null ? 26.0 : 0.0;
+
+    if (density == OfficeLabelDensity.all) {
+      var sy = syBase;
+      for (var step = 0; step < 3; step++) {
+        final candidate = Rect.fromLTRB(
+          sx - footW * 0.5,
+          sy - pillH * 0.5 - topExtra,
+          sx + footW * 0.5,
+          sy + pillH * 0.5,
+        );
+        if (!occupied.any((r) => r.overlaps(candidate))) {
+          occupied.add(candidate);
+          break;
+        }
+        sy -= 22.0;
+      }
+      final center = Offset(sx, sy);
+      planned.add(
+        PlannedOffice3DLabel(
+          label: label,
+          mode: requestedMode,
+          center: center,
+          hitRect: Rect.fromCenter(
+            center: center,
+            width: pillW + 8.0,
+            height: pillH + 8.0,
+          ),
+          displayTitle: displayTitle,
+          displaySubtext: displaySubtext,
+          displayBubble: displayBubble,
+          isHovered: hovered,
+          pillWidth: pillW,
+          pillHeight: pillH,
+          dotColor: dotColor,
+        ),
+      );
+      continue;
+    }
+
+    final isPriority =
+        label.waiting ||
+        label.error ||
+        hovered ||
+        (label.kind == 'session' && label.selected) ||
+        hasReactionBubble ||
+        (label.kind == 'host' && label.waiting);
+
+    final offsets = isPriority
+        ? const [0.0, -20.0]
+        : (label.kind == 'session' || label.kind == 'subagent')
+        ? const [0.0, -18.0]
+        : const [0.0];
+
+    var chosenSy = syBase;
+    var placedPill = false;
+    Rect? placedRect;
+    for (final dy in offsets) {
+      final trySy = syBase + dy;
+      final candidate = Rect.fromLTRB(
+        sx - footW * 0.5,
+        trySy - pillH * 0.5 - topExtra,
+        sx + footW * 0.5,
+        trySy + pillH * 0.5,
+      );
+      if (!occupied.any((r) => r.overlaps(candidate))) {
+        chosenSy = trySy;
+        placedPill = true;
+        placedRect = candidate;
+        break;
+      }
+    }
+
+    if (placedPill) {
+      occupied.add(placedRect!.inflate(3.0));
+      final center = Offset(sx, chosenSy);
+      planned.add(
+        PlannedOffice3DLabel(
+          label: label,
+          mode: requestedMode,
+          center: center,
+          hitRect: Rect.fromCenter(
+            center: center,
+            width: pillW + 8.0,
+            height: pillH + 8.0,
+          ),
+          displayTitle: displayTitle,
+          displaySubtext: displaySubtext,
+          displayBubble: displayBubble,
+          isHovered: hovered,
+          pillWidth: pillW,
+          pillHeight: pillH,
+          dotColor: dotColor,
+        ),
+      );
+    } else if (isPriority) {
+      final candidate = Rect.fromLTRB(
+        sx - footW * 0.5,
+        syBase - pillH * 0.5 - topExtra,
+        sx + footW * 0.5,
+        syBase + pillH * 0.5,
+      );
+      occupied.add(candidate.inflate(3.0));
+      final center = Offset(sx, syBase);
+      planned.add(
+        PlannedOffice3DLabel(
+          label: label,
+          mode: requestedMode,
+          center: center,
+          hitRect: Rect.fromCenter(
+            center: center,
+            width: pillW + 8.0,
+            height: pillH + 8.0,
+          ),
+          displayTitle: displayTitle,
+          displaySubtext: displaySubtext,
+          displayBubble: displayBubble,
+          isHovered: hovered,
+          pillWidth: pillW,
+          pillHeight: pillH,
+          dotColor: dotColor,
+        ),
+      );
+    } else if (label.kind == 'session' || label.kind == 'subagent') {
+      final center = Offset(sx, syBase);
+      final dotRect = Rect.fromCenter(
+        center: center,
+        width: 12.0,
+        height: 12.0,
+      );
+      dotCenters.add(center);
+      occupied.add(dotRect.inflate(2.0));
+      planned.add(
+        PlannedOffice3DLabel(
+          label: label,
+          mode: Office3DLabelRenderMode.dot,
+          center: center,
+          hitRect: Rect.fromCenter(center: center, width: 22.0, height: 22.0),
+          displayTitle: '',
+          isHovered: hovered,
+          pillWidth: 10.0,
+          pillHeight: 10.0,
+          dotColor: dotColor ?? const Color(0xff7fd1c7),
+        ),
+      );
+    }
+  }
+
+  return planned;
 }
 
 class Office3DTextureController {
@@ -232,6 +747,7 @@ class Office3DTextureView extends StatefulWidget {
     super.key,
     required this.scene,
     required this.showAmbientLife,
+    this.labelDensity = OfficeLabelDensity.smart,
     this.weather = OfficeWeather.clear,
     this.lightsOn = true,
     this.doorOpen = false,
@@ -249,6 +765,7 @@ class Office3DTextureView extends StatefulWidget {
 
   final VirtualOfficeScene scene;
   final bool showAmbientLife;
+  final OfficeLabelDensity labelDensity;
   final OfficeWeather weather;
   final bool lightsOn;
   final bool doorOpen;
@@ -393,27 +910,18 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
   }
 
   String? _hitTestProjectedLabel(Offset localPos, double vw, double vh) {
-    if (_frameW <= 0 || _frameH <= 0 || _labels.isEmpty) return null;
-    final scaleX = vw / _frameW;
-    final scaleY = vh / _frameH;
-    for (final label in _labels) {
-      final sx = label.x * scaleX;
-      final sy = label.y * scaleY;
-      final dx = (localPos.dx - sx).abs();
-      final dy = (localPos.dy - sy).abs();
-      if (dx <= 60.0 && dy <= 22.0) {
-        if ((label.kind == 'session' || label.kind == 'subagent') &&
-            label.sessionId != null) {
-          return label.sessionId;
-        }
-        if (label.kind == 'whiteboard') return kOfficeWhiteboardHitId;
-        if (label.kind == 'window') return kOfficeWindowHitId;
-        if (label.kind == 'cafe') return kOfficeCafeHitId;
-        if (label.kind == 'pet') {
-          return label.text == 'Mochi'
-              ? kOfficePetCatHitId
-              : kOfficePetDogHitId;
-        }
+    final planned = planOffice3dLabelLayout(
+      labels: _labels,
+      frameWidth: _frameW.toDouble(),
+      frameHeight: _frameH.toDouble(),
+      viewportSize: Size(vw, vh),
+      density: widget.labelDensity,
+      hoveredId: _hoveredHitId,
+    );
+    for (final item in planned) {
+      if (item.hitRect.contains(localPos)) {
+        final targetId = office3dLabelTargetHitId(item.label);
+        if (targetId != null) return targetId;
       }
     }
     return null;
@@ -572,6 +1080,7 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
                           labels: _labels,
                           frameWidth: _frameW.toDouble(),
                           frameHeight: _frameH.toDouble(),
+                          labelDensity: widget.labelDensity,
                           hoveredId: _hoveredHitId,
                         ),
                       ),
@@ -592,66 +1101,15 @@ class _ProjectedLabelsPainter extends CustomPainter {
     required this.labels,
     required this.frameWidth,
     required this.frameHeight,
+    required this.labelDensity,
     this.hoveredId,
   });
 
   final List<Office3DProjectedLabel> labels;
   final double frameWidth;
   final double frameHeight;
+  final OfficeLabelDensity labelDensity;
   final String? hoveredId;
-
-  bool _isHovered(Office3DProjectedLabel label) {
-    final hid = hoveredId;
-    if (hid == null) return false;
-    if ((label.kind == 'session' || label.kind == 'subagent') &&
-        label.sessionId == hid) {
-      return true;
-    }
-    return switch (label.kind) {
-      'whiteboard' => hid == kOfficeWhiteboardHitId,
-      'window' => hid == kOfficeWindowHitId,
-      'cafe' => hid == kOfficeCafeHitId,
-      'pet' =>
-        (label.text == 'Mochi' && hid == kOfficePetCatHitId) ||
-            (label.text == 'Biscuit' && hid == kOfficePetDogHitId),
-      _ => false,
-    };
-  }
-
-  int _priorityScore(Office3DProjectedLabel l) {
-    if (l.waiting) return 0;
-    if (l.selected) return 1;
-    return switch (l.kind) {
-      'session' => 2,
-      'subagent' => 3,
-      'pet' => 4,
-      'whiteboard' => 5,
-      'host' => 6,
-      'resident' => 7,
-      'window' => 8,
-      'cafe' => 9,
-      _ => 10,
-    };
-  }
-
-  Color? _statusDotColor(Office3DProjectedLabel label) {
-    if (label.error) return const Color(0xffff7b72);
-    if (label.waiting) return const Color(0xffffc857);
-    return switch (label.kind) {
-      'session' => switch (label.mood) {
-        'typing' => const Color(0xff5fd38d),
-        'thinking' => const Color(0xffcfa8ff),
-        'completed' => const Color(0xff7fd1c7),
-        'napping' => const Color(0xff6d7c7f),
-        _ => const Color(0xff7fd1c7),
-      },
-      'subagent' => const Color(0xff5fd38d),
-      'pet' => const Color(0xffff8fa3),
-      'resident' => const Color(0xffe4b363),
-      'host' => const Color(0xff7fd1c7),
-      _ => null,
-    };
-  }
 
   (Color bg, Color border, Color fg) _bubblePalette(
     Office3DProjectedLabel label,
@@ -701,46 +1159,63 @@ class _ProjectedLabelsPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (frameWidth <= 0 || frameHeight <= 0 || labels.isEmpty) return;
-    final scaleX = size.width / frameWidth;
-    final scaleY = size.height / frameHeight;
+    final planned = planOffice3dLabelLayout(
+      labels: labels,
+      frameWidth: frameWidth,
+      frameHeight: frameHeight,
+      viewportSize: size,
+      density: labelDensity,
+      hoveredId: hoveredId,
+    );
+    if (planned.isEmpty) return;
 
-    final sorted = [...labels]
-      ..sort((a, b) => _priorityScore(a).compareTo(_priorityScore(b)));
-
-    final placed =
-        <
-          (
-            Office3DProjectedLabel,
-            Offset,
-            TextPainter,
-            TextPainter?,
-            bool,
-            double,
-            double,
-          )
-        >[];
-    final occupied = <Rect>[];
-
-    for (final label in sorted) {
-      final sx = label.x * scaleX;
-      final syBase = label.y * scaleY;
-      if (sx < -40 ||
-          sx > size.width + 40 ||
-          syBase < -40 ||
-          syBase > size.height + 40) {
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    // Paint lower-priority labels first so waiting/selected session cards layer cleanly on top.
+    for (final item in planned.reversed) {
+      final label = item.label;
+      final center = item.center;
+      if (item.mode == Office3DLabelRenderMode.dot) {
+        final dotColor = item.dotColor ?? const Color(0xff7fd1c7);
+        canvas.drawCircle(
+          center.translate(0, 1.0),
+          4.8,
+          Paint()..color = const Color(0x66000000),
+        );
+        canvas.drawCircle(
+          center,
+          4.8,
+          Paint()..color = const Color(0xe011191b),
+        );
+        canvas.drawCircle(
+          center,
+          4.8,
+          Paint()
+            ..color = item.isHovered
+                ? const Color(0xff9cf0e4)
+                : const Color(0xff2c3b3f)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = item.isHovered ? 1.4 : 1.0,
+        );
+        canvas.drawCircle(center, 3.2, Paint()..color = dotColor);
+        if (item.isHovered) {
+          canvas.drawCircle(
+            center,
+            6.5,
+            Paint()
+              ..color = const Color(0x889cf0e4)
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.2,
+          );
+        }
         continue;
       }
 
       final isWhiteboard = label.kind == 'whiteboard';
       final isCafe = label.kind == 'cafe';
       final isWindow = label.kind == 'window';
-      final maxLen = (isWhiteboard || isWindow) ? 44 : 24;
-      final display = label.text.length > maxLen
-          ? '${label.text.substring(0, maxLen - 3)}...'
-          : label.text;
-
-      final dotColor = _statusDotColor(label);
+      final dotColor = item.dotColor;
+      final hasDot = dotColor != null;
       final titleFg = label.selected || label.waiting || isWhiteboard
           ? const Color(0xffe6eded)
           : isCafe
@@ -751,7 +1226,7 @@ class _ProjectedLabelsPainter extends CustomPainter {
 
       final titleTp = TextPainter(
         text: TextSpan(
-          text: display,
+          text: item.displayTitle,
           style: TextStyle(
             fontSize: 11,
             fontWeight: FontWeight.w600,
@@ -763,7 +1238,7 @@ class _ProjectedLabelsPainter extends CustomPainter {
       )..layout();
 
       TextPainter? subTp;
-      final subtext = label.subtext?.trim() ?? '';
+      final subtext = item.displaySubtext ?? '';
       if (subtext.isNotEmpty) {
         subTp = TextPainter(
           text: TextSpan(
@@ -781,49 +1256,19 @@ class _ProjectedLabelsPainter extends CustomPainter {
         )..layout();
       }
 
-      final hasDot = dotColor != null;
-      final contentW = math.max(
+      final measuredContentW = math.max(
         titleTp.width + (hasDot ? 11.0 : 0.0),
         subTp?.width ?? 0.0,
       );
-      final pillW = contentW + 14.0;
-      final pillH = subTp != null ? 31.0 : 20.0;
-      final hasBubble = label.bubble != null && label.bubble!.isNotEmpty;
-      final totalTopExtra = hasBubble ? 26.0 : 0.0;
-
-      var sy = syBase;
-      for (var step = 0; step < 3; step++) {
-        final candidate = Rect.fromLTRB(
-          sx - pillW * 0.5,
-          sy - pillH * 0.5 - totalTopExtra,
-          sx + pillW * 0.5,
-          sy + pillH * 0.5,
-        );
-        if (!occupied.any((r) => r.overlaps(candidate))) {
-          occupied.add(candidate);
-          break;
-        }
-        sy -= 22.0;
-      }
-
-      placed.add((label, Offset(sx, sy), titleTp, subTp, hasDot, pillW, pillH));
-    }
-
-    canvas.save();
-    canvas.clipRect(Offset.zero & size);
-    // Paint lower-priority labels first so waiting/selected session cards layer cleanly on top.
-    for (final entry in placed.reversed) {
-      final (label, center, titleTp, subTp, hasDot, pillW, pillH) = entry;
-      final isWhiteboard = label.kind == 'whiteboard';
-      final isCafe = label.kind == 'cafe';
-      final isWindow = label.kind == 'window';
+      final pillW = math.max(item.pillWidth, measuredContentW + 14.0);
+      final pillH = item.pillHeight;
       final bubbleOffsetY = (pillH * 0.5) + 15.0;
 
-      if (label.bubble != null && label.bubble!.isNotEmpty) {
+      if (item.displayBubble != null && item.displayBubble!.isNotEmpty) {
         final (bBg, bBorder, bFg) = _bubblePalette(label);
         _paintSpeechBubble(
           canvas,
-          label.bubble!,
+          item.displayBubble!,
           Offset(center.dx, center.dy - bubbleOffsetY),
           bg: bBg,
           border: bBorder,
@@ -851,7 +1296,7 @@ class _ProjectedLabelsPainter extends CustomPainter {
       canvas.drawRRect(
         rrect,
         Paint()
-          ..color = _isHovered(label)
+          ..color = item.isHovered
               ? const Color(0xff9cf0e4)
               : label.waiting
               ? const Color(0xffffc857)
@@ -865,7 +1310,7 @@ class _ProjectedLabelsPainter extends CustomPainter {
               ? const Color(0xff4a7b94)
               : const Color(0xff2c3b3f)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = _isHovered(label) ? 1.6 : 1.0,
+          ..strokeWidth = item.isHovered ? 1.6 : 1.0,
       );
 
       final titleRowW = titleTp.width + (hasDot ? 11.0 : 0.0);
@@ -874,7 +1319,6 @@ class _ProjectedLabelsPainter extends CustomPainter {
           ? center.dy - pillH * 0.5 + 3.5
           : center.dy - titleTp.height * 0.5;
       if (hasDot) {
-        final dotColor = _statusDotColor(label)!;
         canvas.drawCircle(
           Offset(titleLeft + 3.0, titleTop + titleTp.height * 0.5),
           3.0,
@@ -964,6 +1408,7 @@ class _ProjectedLabelsPainter extends CustomPainter {
     return oldDelegate.labels != labels ||
         oldDelegate.frameWidth != frameWidth ||
         oldDelegate.frameHeight != frameHeight ||
+        oldDelegate.labelDensity != labelDensity ||
         oldDelegate.hoveredId != hoveredId;
   }
 }

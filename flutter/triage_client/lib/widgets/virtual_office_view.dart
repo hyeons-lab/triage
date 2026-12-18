@@ -44,6 +44,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
   bool _showWhiteboardCard = false;
   bool _showSettingsPopover = false;
   OfficeWeather _weather = OfficeWeather.clear;
+  OfficeLabelDensity _labelDensity = OfficeLabelDensity.smart;
   bool _lightsOn = true;
   bool _doorOpen = false;
   int _catPetSeq = 0;
@@ -227,7 +228,8 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
       _showToast(_lightsOn ? 'Studio lights on' : 'Studio lights dimmed');
       return;
     }
-    if (mounted && (_showWhiteboardCard || _showSettingsPopover || id != null)) {
+    if (mounted &&
+        (_showWhiteboardCard || _showSettingsPopover || id != null)) {
       setState(() {
         _showWhiteboardCard = false;
         _showSettingsPopover = false;
@@ -282,6 +284,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                         ? Office3DTextureView(
                             scene: scene,
                             showAmbientLife: _showAmbientLife,
+                            labelDensity: _labelDensity,
                             weather: _weather,
                             lightsOn: _lightsOn,
                             doorOpen: _doorOpen,
@@ -328,11 +331,17 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                                           onDoubleTap: () =>
                                               _handleCanvasDoubleTap(scene),
                                           child: AnimatedBuilder(
-                                            animation: _controller,
+                                            animation: Listenable.merge([
+                                              _controller,
+                                              _transformController,
+                                            ]),
                                             builder: (context, _) {
                                               final phase = animate
                                                   ? _controller.value
                                                   : 0.25;
+                                              final zoomScale =
+                                                  _transformController.value
+                                                      .getMaxScaleOnAxis();
                                               final workerPositions =
                                                   _resolveWorkerPositions(
                                                     scene,
@@ -347,6 +356,8 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                                                       workerPositions,
                                                   showAmbientLife:
                                                       _showAmbientLife,
+                                                  labelDensity: _labelDensity,
+                                                  zoomScale: zoomScale,
                                                 ),
                                               );
                                             },
@@ -441,6 +452,16 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                               active: _showLiveTicker,
                               onTap: () => setState(
                                 () => _showLiveTicker = !_showLiveTicker,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            _OfficeOverlayChip(
+                              icon: Icons.subtitles_outlined,
+                              label: 'Labels: ${_labelDensity.label}',
+                              active:
+                                  _labelDensity != OfficeLabelDensity.minimal,
+                              onTap: () => setState(
+                                () => _labelDensity = _labelDensity.next,
                               ),
                             ),
                             const SizedBox(width: 6),
@@ -2168,12 +2189,27 @@ class _VirtualOfficePainter extends CustomPainter {
     required this.phase,
     required this.workerPositions,
     required this.showAmbientLife,
+    this.labelDensity = OfficeLabelDensity.smart,
+    this.zoomScale = 1.0,
   });
 
   final VirtualOfficeScene scene;
   final double phase;
   final Map<String, Offset> workerPositions;
   final bool showAmbientLife;
+  final OfficeLabelDensity labelDensity;
+  final double zoomScale;
+
+  int _deskLabelPriority(OfficeDeskNode d) {
+    if (d.mood == OfficeWorkerMood.waitingApproval) return 0;
+    if (d.mood == OfficeWorkerMood.errorSpark) return 1;
+    if (d.isSelected) return 2;
+    if (d.mood == OfficeWorkerMood.typing ||
+        d.mood == OfficeWorkerMood.thinking) {
+      return 3;
+    }
+    return 4;
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -2197,12 +2233,21 @@ class _VirtualOfficePainter extends CustomPainter {
       }
     }
 
-    // Paint desks back-to-front by vertical screen coordinate for clean depth.
+    // Pass 1: paint desks back-to-front by vertical screen coordinate for clean depth.
     final sortedDesks = scene.desks.toList()
       ..sort((a, b) => a.deskPosition.dy.compareTo(b.deskPosition.dy));
     for (final desk in sortedDesks) {
       final wp = workerPositions[desk.sessionId] ?? desk.workerPosition;
       _paintDeskStation(canvas, desk, wp, w, h);
+    }
+
+    // Pass 2: paint desk bubbles and nameplates in priority order with collision collapse.
+    final labelSortedDesks = scene.desks.toList()
+      ..sort((a, b) => _deskLabelPriority(a).compareTo(_deskLabelPriority(b)));
+    final occupied = <Rect>[];
+    for (final desk in labelSortedDesks) {
+      final wp = workerPositions[desk.sessionId] ?? desk.workerPosition;
+      _paintDeskLabels(canvas, desk, wp, w, h, occupied);
     }
   }
 
@@ -2488,14 +2533,17 @@ class _VirtualOfficePainter extends CustomPainter {
       false,
       steamPaint,
     );
-    _drawText(
-      canvas,
-      'CAFE',
-      pos.translate(-14, 2),
-      fontSize: 8,
-      weight: FontWeight.w700,
-      color: const Color(0xffbca997),
-    );
+    if (labelDensity == OfficeLabelDensity.all ||
+        (labelDensity == OfficeLabelDensity.smart && zoomScale >= 1.35)) {
+      _drawText(
+        canvas,
+        'CAFE',
+        pos.translate(-14, 2),
+        fontSize: 8,
+        weight: FontWeight.w700,
+        color: const Color(0xffbca997),
+      );
+    }
   }
 
   void _paintPlant(Canvas canvas, Offset base, double scale) {
@@ -2570,12 +2618,15 @@ class _VirtualOfficePainter extends CustomPainter {
       radius: 13,
       typingBob: 0,
     );
-    _drawNameTag(
-      canvas,
-      'You (Review)',
-      sofaCenter.translate(4, 30),
-      highlight: scene.whiteboard.waitingApprovals > 0,
-    );
+    if (scene.whiteboard.waitingApprovals > 0 ||
+        labelDensity == OfficeLabelDensity.all) {
+      _drawNameTag(
+        canvas,
+        'You (Review)',
+        sofaCenter.translate(4, 30),
+        highlight: scene.whiteboard.waitingApprovals > 0,
+      );
+    }
   }
 
   void _paintOfficeCat(Canvas canvas, double w, double h) {
@@ -2630,7 +2681,10 @@ class _VirtualOfficePainter extends CustomPainter {
       radius: 10.5,
       typingBob: 0,
     );
-    _drawNameTag(canvas, resident.name, pos.translate(0, 19));
+    if (labelDensity == OfficeLabelDensity.all ||
+        (labelDensity == OfficeLabelDensity.smart && zoomScale >= 1.55)) {
+      _drawNameTag(canvas, resident.name, pos.translate(0, 19));
+    }
   }
 
   void _paintDeskStation(
@@ -2848,26 +2902,116 @@ class _VirtualOfficePainter extends CustomPainter {
         Paint()..color = const Color(0xffff7b72),
       );
     }
+  }
 
-    // Speech bubble above worker when active/waiting/error.
-    if (desk.bubbleText != null) {
-      _paintSpeechBubble(
-        canvas,
-        desk.bubbleText!,
-        workerPos.translate(0, -29 + bob * 0.5),
-        isWarning: desk.mood == OfficeWorkerMood.waitingApproval,
-        isError: desk.mood == OfficeWorkerMood.errorSpark,
-      );
+  void _paintDeskLabels(
+    Canvas canvas,
+    OfficeDeskNode desk,
+    Offset normWorkerPos,
+    double w,
+    double h,
+    List<Rect> occupied,
+  ) {
+    final center = Offset(desk.deskPosition.dx * w, desk.deskPosition.dy * h);
+    final workerPos = Offset(normWorkerPos.dx * w, normWorkerPos.dy * h);
+    final accent = _agentAccentColor(desk.agentKind);
+    final isSelected = desk.isSelected;
+    final isWaiting = desk.mood == OfficeWorkerMood.waitingApproval;
+    final isError = desk.mood == OfficeWorkerMood.errorSpark;
+    final isPriority = isWaiting || isError || isSelected;
+    final bob =
+        (desk.mood == OfficeWorkerMood.typing ||
+            desk.mood == OfficeWorkerMood.thinking)
+        ? math.sin(phase * math.pi * 16 + center.dx) * 1.8
+        : desk.mood == OfficeWorkerMood.waitingApproval
+        ? math.sin(phase * math.pi * 6) * 2.0
+        : 0.0;
+
+    final showBubble =
+        desk.bubbleText != null &&
+        (labelDensity == OfficeLabelDensity.all ||
+            isPriority ||
+            (labelDensity == OfficeLabelDensity.smart && zoomScale >= 1.35));
+    if (showBubble) {
+      final bubbleAnchor = workerPos.translate(0, -29 + bob * 0.5);
+      final bw = desk.bubbleText!.length * 5.8 + 12.0;
+      const bh = 18.0;
+      final left = (bubbleAnchor.dx - bw / 2).clamp(6.0, 880.0 - bw - 6.0);
+      final top = (bubbleAnchor.dy - bh).clamp(4.0, 560.0 - bh - 4.0);
+      final bubbleRect = Rect.fromLTWH(left, top, bw, bh);
+      if (labelDensity == OfficeLabelDensity.all ||
+          isPriority ||
+          !occupied.any((r) => r.overlaps(bubbleRect))) {
+        occupied.add(bubbleRect.inflate(2.0));
+        _paintSpeechBubble(
+          canvas,
+          desk.bubbleText!,
+          bubbleAnchor,
+          isWarning: isWaiting,
+          isError: isError,
+        );
+      }
     }
 
-    // Station nameplate beneath the desk.
-    _drawNameTag(
-      canvas,
-      desk.label,
-      center.translate(0, 31),
-      highlight: isSelected || isWaiting,
-      accent: isWaiting ? const Color(0xffffc857) : accent,
-    );
+    final tagCenter = center.translate(0, 31);
+    final dotColor = isWaiting
+        ? const Color(0xffffc857)
+        : isError
+        ? const Color(0xffff7b72)
+        : accent;
+
+    switch (labelDensity) {
+      case OfficeLabelDensity.all:
+        _drawNameTag(
+          canvas,
+          desk.label,
+          tagCenter,
+          highlight: isSelected || isWaiting,
+          accent: dotColor,
+        );
+      case OfficeLabelDensity.minimal:
+        if (isPriority) {
+          _drawNameTag(
+            canvas,
+            desk.label,
+            tagCenter,
+            highlight: true,
+            accent: dotColor,
+          );
+        } else {
+          _drawCollapsedStatusDot(canvas, tagCenter, dotColor);
+        }
+      case OfficeLabelDensity.smart:
+        final clipped = desk.label.length > 18
+            ? '${desk.label.substring(0, 15)}...'
+            : desk.label;
+        final bw = clipped.length * 5.8 + 12.0;
+        final tagRect = Rect.fromCenter(
+          center: tagCenter,
+          width: bw,
+          height: 16.0,
+        );
+        if (isPriority || !occupied.any((r) => r.overlaps(tagRect))) {
+          occupied.add(tagRect.inflate(2.0));
+          _drawNameTag(
+            canvas,
+            desk.label,
+            tagCenter,
+            highlight: isSelected || isWaiting,
+            accent: dotColor,
+          );
+        } else {
+          occupied.add(
+            Rect.fromCenter(center: tagCenter, width: 10.0, height: 10.0),
+          );
+          _drawCollapsedStatusDot(canvas, tagCenter, dotColor);
+        }
+    }
+  }
+
+  void _drawCollapsedStatusDot(Canvas canvas, Offset center, Color dotColor) {
+    canvas.drawCircle(center, 4.0, Paint()..color = const Color(0xe011191b));
+    canvas.drawCircle(center, 2.8, Paint()..color = dotColor);
   }
 
   void _paintCharacterAvatar({
@@ -3073,7 +3217,9 @@ class _VirtualOfficePainter extends CustomPainter {
     return oldDelegate.scene != scene ||
         oldDelegate.phase != phase ||
         oldDelegate.showAmbientLife != showAmbientLife ||
-        oldDelegate.workerPositions != workerPositions;
+        oldDelegate.workerPositions != workerPositions ||
+        oldDelegate.labelDensity != labelDensity ||
+        (oldDelegate.zoomScale - zoomScale).abs() > 0.02;
   }
 }
 

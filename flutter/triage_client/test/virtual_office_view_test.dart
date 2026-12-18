@@ -298,6 +298,15 @@ void main() {
       await tester.pump();
       expect(store.value.telemetryBySession.containsKey('s-run'), isFalse);
       expect(find.text('Clear Desk'), findsNothing);
+
+      // Cycle Labels density chip cleanly in 2D mode.
+      expect(find.text('Labels: Smart'), findsOneWidget);
+      await tester.tap(find.text('Labels: Smart'));
+      await tester.pump();
+      expect(find.text('Labels: Minimal'), findsOneWidget);
+      await tester.tap(find.text('Labels: Minimal'));
+      await tester.pump();
+      expect(find.text('Labels: All'), findsOneWidget);
     },
   );
 }
