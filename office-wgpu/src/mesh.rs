@@ -209,9 +209,9 @@ pub fn build_office_mesh(world: &OfficeWorld, out: &mut OfficeMeshData) {
     add_loft_shell(out);
     add_skyline_window(out, world.sky_phase, world.weather, world.elapsed);
     add_whiteboard(out, world);
-    add_left_wall_decor(out);
-    add_pendant_lights(out);
-    add_cafe_and_cooler(out, world.elapsed);
+    add_left_wall_decor(out, world.door_open_frac);
+    add_pendant_lights(out, world.lights_on);
+    add_cafe_and_cooler(out, world.elapsed, world.cafe_brew_remaining);
     add_lounge_area(out, world);
 
     // Decorative corner floor plants.
@@ -221,9 +221,21 @@ pub fn build_office_mesh(world: &OfficeWorld, out: &mut OfficeMeshData) {
 
     if world.show_ambient_life {
         let (cat_pos, cat_yaw) = world.cat_world_position();
-        add_office_cat(out, cat_pos, cat_yaw, world.elapsed);
+        add_office_cat(
+            out,
+            cat_pos,
+            cat_yaw,
+            world.elapsed,
+            world.cat_happy_remaining,
+        );
         let (dog_pos, dog_yaw) = world.dog_world_position();
-        add_office_dog(out, dog_pos, dog_yaw, world.elapsed);
+        add_office_dog(
+            out,
+            dog_pos,
+            dog_yaw,
+            world.elapsed,
+            world.dog_happy_remaining,
+        );
 
         for (i, res) in world.residents.iter().enumerate() {
             add_character(
@@ -688,8 +700,8 @@ fn add_whiteboard(out: &mut OfficeMeshData, world: &OfficeWorld) {
     );
 }
 
-fn add_left_wall_decor(out: &mut OfficeMeshData) {
-    // Oak entrance door on left wall (perimeter trim bars clear dado/baseboard & door panel).
+fn add_left_wall_decor(out: &mut OfficeMeshData, door_open_frac: f32) {
+    // Oak entrance door on left wall (perimeter trim bars clear dado/baseboard & pivot inward when open).
     let trim_color = [0.36, 0.24, 0.16, 1.0];
     out.add_box(
         Vec3::new(-7.19, 2.24, -2.5),
@@ -705,22 +717,28 @@ fn add_left_wall_decor(out: &mut OfficeMeshData) {
             0.0,
         );
     }
-    out.add_box(
-        Vec3::new(-7.162, 1.09, -2.5),
+    let hinge = Vec3::new(-7.162, 0.0, -3.00);
+    let door_yaw = door_open_frac.clamp(0.0, 1.0) * 1.18;
+    let door_rot = Mat3::from_rotation_y(door_yaw);
+    out.add_box_yaw(
+        hinge + door_rot * Vec3::new(0.0, 1.09, 0.50),
         Vec3::new(0.015, 1.09, 0.50),
+        door_yaw,
         [0.54, 0.36, 0.23, 1.0],
         0.0,
     );
     // Door window + brass handle + welcome mat.
-    out.add_box(
-        Vec3::new(-7.133, 1.56, -2.5),
+    out.add_box_yaw(
+        hinge + door_rot * Vec3::new(0.029, 1.56, 0.50),
         Vec3::new(0.010, 0.30, 0.22),
+        door_yaw,
         [0.64, 0.80, 0.86, 1.0],
         0.28,
     );
-    out.add_box(
-        Vec3::new(-7.105, 1.02, -2.88),
+    out.add_box_yaw(
+        hinge + door_rot * Vec3::new(0.057, 1.02, 0.88),
         Vec3::new(0.015, 0.03, 0.08),
+        door_yaw,
         [0.88, 0.74, 0.38, 1.0],
         0.0,
     );
@@ -809,7 +827,13 @@ fn add_left_wall_decor(out: &mut OfficeMeshData) {
     );
 }
 
-fn add_pendant_lights(out: &mut OfficeMeshData) {
+fn add_pendant_lights(out: &mut OfficeMeshData, lights_on: bool) {
+    let bulb_emissive = if lights_on { 0.95 } else { 0.05 };
+    let bulb_color = if lights_on {
+        [1.0, 0.92, 0.72, 1.0]
+    } else {
+        [0.42, 0.39, 0.34, 1.0]
+    };
     for px in [-2.2_f32, 2.8] {
         out.add_cylinder_y(
             Vec3::new(px, 3.85, -3.65),
@@ -825,21 +849,22 @@ fn add_pendant_lights(out: &mut OfficeMeshData) {
             0.16,
             10,
             [0.84, 0.66, 0.38, 1.0],
-            0.05,
+            if lights_on { 0.05 } else { 0.0 },
         );
         out.add_cylinder_y(
             Vec3::new(px, 3.46, -3.65),
             0.12,
             0.06,
             8,
-            [1.0, 0.92, 0.72, 1.0],
-            0.95,
+            bulb_color,
+            bulb_emissive,
         );
     }
 }
 
-fn add_cafe_and_cooler(out: &mut OfficeMeshData, elapsed: f32) {
+fn add_cafe_and_cooler(out: &mut OfficeMeshData, elapsed: f32, brew_remaining: f32) {
     let cafe_pos = Vec3::new(5.5, 0.0, -3.5);
+    let is_brewing = brew_remaining > 0.0;
     out.add_shadow(cafe_pos, 1.25, 0.65);
 
     // Warm cabinetry + oak butcher-block top.
@@ -865,8 +890,12 @@ fn add_cafe_and_cooler(out: &mut OfficeMeshData, elapsed: f32) {
     out.add_box(
         cafe_pos + Vec3::new(-0.42, 1.28, 0.22),
         Vec3::new(0.04, 0.03, 0.02),
-        [0.37, 0.83, 0.55, 1.0],
-        0.8,
+        if is_brewing {
+            [0.46, 0.96, 0.62, 1.0]
+        } else {
+            [0.37, 0.83, 0.55, 1.0]
+        },
+        if is_brewing { 1.0 } else { 0.8 },
     );
     // Ceramic mug + animated rising steam puffs + golden croissant pastry tray.
     out.add_cylinder_y(
@@ -877,15 +906,18 @@ fn add_cafe_and_cooler(out: &mut OfficeMeshData, elapsed: f32) {
         [0.95, 0.93, 0.88, 1.0],
         0.0,
     );
-    for si in 0..3 {
-        let phase = (elapsed * 0.9 + si as f32 * 0.33).fract();
-        let sy = 1.16 + phase * 0.48;
-        let sx = 0.18 + (elapsed * 2.2 + si as f32).sin() * 0.05;
+    let steam_count = if is_brewing { 6 } else { 3 };
+    let steam_speed = if is_brewing { 1.65 } else { 0.9 };
+    for si in 0..steam_count {
+        let phase = (elapsed * steam_speed + si as f32 * (1.0 / steam_count as f32)).fract();
+        let sy = 1.16 + phase * if is_brewing { 0.72 } else { 0.48 };
+        let sx = 0.18 + (elapsed * 2.8 + si as f32).sin() * if is_brewing { 0.08 } else { 0.05 };
+        let puff_scale = if is_brewing { 0.055 } else { 0.04 };
         out.add_box(
             cafe_pos + Vec3::new(sx, sy, 0.12),
-            Vec3::splat(0.04 * (1.0 - phase * 0.55)),
+            Vec3::splat(puff_scale * (1.0 - phase * 0.55)),
             [0.95, 0.95, 0.96, 1.0],
-            0.35,
+            if is_brewing { 0.65 } else { 0.35 },
         );
     }
     out.add_cylinder_y(
@@ -965,8 +997,12 @@ fn add_lounge_area(out: &mut OfficeMeshData, world: &OfficeWorld) {
         0.24,
         0.24,
         10,
-        [1.0, 0.88, 0.60, 1.0],
-        0.72,
+        if world.lights_on {
+            [1.0, 0.88, 0.60, 1.0]
+        } else {
+            [0.54, 0.46, 0.34, 1.0]
+        },
+        if world.lights_on { 0.72 } else { 0.06 },
     );
 
     // Tufted teal-slate L-sofa + throw pillows.
@@ -1092,9 +1128,20 @@ fn add_plant(out: &mut OfficeMeshData, base: Vec3, scale: f32) {
     }
 }
 
-fn add_office_cat(out: &mut OfficeMeshData, pos: Vec3, yaw: f32, elapsed: f32) {
+fn add_office_cat(
+    out: &mut OfficeMeshData,
+    pos: Vec3,
+    yaw: f32,
+    elapsed: f32,
+    happy_remaining: f32,
+) {
     let rot = Mat3::from_rotation_y(yaw);
-    let bob = (elapsed * 6.0).sin().abs() * 0.03;
+    let is_happy = happy_remaining > 0.0;
+    let bob = if is_happy {
+        (elapsed * 12.0).sin().abs() * 0.09
+    } else {
+        (elapsed * 6.0).sin().abs() * 0.03
+    };
     let ginger = [0.92, 0.58, 0.28, 1.0];
     let cream = [0.98, 0.90, 0.78, 1.0];
 
@@ -1129,7 +1176,7 @@ fn add_office_cat(out: &mut OfficeMeshData, pos: Vec3, yaw: f32, elapsed: f32) {
             0.0,
         );
     }
-    let wag = (elapsed * 5.0).sin() * 0.5;
+    let wag = (elapsed * if is_happy { 11.0 } else { 5.0 }).sin() * 0.65;
     out.add_box_yaw(
         pos + rot * Vec3::new(wag * 0.10, 0.27 + bob, -0.25),
         Vec3::new(0.03, 0.035, 0.14),
@@ -1137,11 +1184,33 @@ fn add_office_cat(out: &mut OfficeMeshData, pos: Vec3, yaw: f32, elapsed: f32) {
         ginger,
         0.0,
     );
+    if is_happy {
+        for hi in 0..2 {
+            let phase = (elapsed * 1.4 + hi as f32 * 0.45).fract();
+            out.add_box(
+                pos + Vec3::new((hi as f32 - 0.5) * 0.18, 0.52 + phase * 0.36, 0.0),
+                Vec3::splat(0.045 * (1.0 - phase * 0.4)),
+                [1.0, 0.48, 0.60, 1.0],
+                0.9,
+            );
+        }
+    }
 }
 
-fn add_office_dog(out: &mut OfficeMeshData, pos: Vec3, yaw: f32, elapsed: f32) {
+fn add_office_dog(
+    out: &mut OfficeMeshData,
+    pos: Vec3,
+    yaw: f32,
+    elapsed: f32,
+    happy_remaining: f32,
+) {
     let rot = Mat3::from_rotation_y(yaw);
-    let bob = (elapsed * 7.5).sin().abs() * 0.04;
+    let is_happy = happy_remaining > 0.0;
+    let bob = if is_happy {
+        (elapsed * 14.0).sin().abs() * 0.11
+    } else {
+        (elapsed * 7.5).sin().abs() * 0.04
+    };
     let golden = [0.90, 0.68, 0.30, 1.0];
     let white = [0.97, 0.94, 0.88, 1.0];
     let dark = [0.22, 0.16, 0.12, 1.0];
@@ -1212,7 +1281,7 @@ fn add_office_dog(out: &mut OfficeMeshData, pos: Vec3, yaw: f32, elapsed: f32) {
             0.0,
         );
     }
-    let wag = (elapsed * 9.0).sin() * 0.55;
+    let wag = (elapsed * if is_happy { 18.0 } else { 9.0 }).sin() * 0.72;
     out.add_box_yaw(
         pos + rot * Vec3::new(wag * 0.08, 0.31 + bob, -0.29),
         Vec3::new(0.04, 0.04, 0.08),
@@ -1220,6 +1289,17 @@ fn add_office_dog(out: &mut OfficeMeshData, pos: Vec3, yaw: f32, elapsed: f32) {
         white,
         0.0,
     );
+    if is_happy {
+        for hi in 0..2 {
+            let phase = (elapsed * 1.5 + hi as f32 * 0.45).fract();
+            out.add_box(
+                pos + Vec3::new((hi as f32 - 0.5) * 0.22, 0.62 + phase * 0.38, 0.0),
+                Vec3::splat(0.05 * (1.0 - phase * 0.4)),
+                [1.0, 0.48, 0.60, 1.0],
+                0.9,
+            );
+        }
+    }
 }
 
 fn add_desk_station(out: &mut OfficeMeshData, desk: &DeskEntity, elapsed: f32) {

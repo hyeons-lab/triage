@@ -263,21 +263,35 @@ impl SceneDrawResources {
                 (0.07, 0.09, 0.12),
             ),
         };
+        let light_scale = if world.lights_on { 1.0 } else { 0.42 };
+        let ambient_scaled = [
+            ambient_rgb[0],
+            ambient_rgb[1],
+            ambient_rgb[2],
+            ambient_rgb[3] * if world.lights_on { 1.0 } else { 0.65 },
+        ];
+        let lounge_intensity = if !world.lights_on {
+            if world.waiting_approvals > 0 {
+                0.55
+            } else {
+                0.12
+            }
+        } else if world.waiting_approvals > 0 {
+            1.95
+        } else {
+            0.85
+        };
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
-            ambient_color: ambient_rgb,
-            key_dir_and_intensity: [key_dir[0], key_dir[1], key_dir[2], key_intensity],
-            lounge_light_pos: [
-                -4.4,
-                2.5,
-                2.0,
-                if world.waiting_approvals > 0 {
-                    1.95
-                } else {
-                    0.85
-                },
+            ambient_color: ambient_scaled,
+            key_dir_and_intensity: [
+                key_dir[0],
+                key_dir[1],
+                key_dir[2],
+                key_intensity * light_scale,
             ],
+            lounge_light_pos: [-4.4, 2.5, 2.0, lounge_intensity],
             time_and_flags: [world.elapsed, sun_tint[0], sun_tint[1], sun_tint[2]],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

@@ -221,4 +221,83 @@ void main() {
       expect(find.text('Ambient On'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'Whiteboard tabs, Context Panel grid, Clear Desk, and Scene settings work interactively',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final store = buildSampleStore();
+      addTearDown(store.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {
+                's-wait': 'triage / wait',
+                's-run': 'triage / run',
+              },
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Open Whiteboard and cycle Sessions -> By Agent -> By Model -> Board.
+      await tester.tap(find.text('Board'));
+      await tester.pump();
+      expect(find.text('Office Whiteboard'), findsOneWidget);
+      expect(find.textContaining('In 11k'), findsOneWidget);
+
+      await tester.tap(find.text('By Agent'));
+      await tester.pump();
+      expect(find.text('claude (1)'), findsOneWidget);
+      expect(find.text('antigravity (1)'), findsOneWidget);
+
+      await tester.tap(find.text('By Model'));
+      await tester.pump();
+      expect(find.text('claude-sonnet-4-6 (1)'), findsOneWidget);
+      expect(find.text('gemini-3-pro (1)'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Board'));
+      await tester.pump();
+      expect(find.text('Active (1)'), findsOneWidget);
+      expect(find.text('Waiting (1)'), findsOneWidget);
+      expect(find.text('Idle (0)'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Close whiteboard'));
+      await tester.pump();
+      expect(find.text('Office Whiteboard'), findsNothing);
+
+      // Open Scene settings popover and test daylight preset.
+      await tester.tap(find.text('Scene'));
+      await tester.pump();
+      expect(find.text('Office Atmosphere'), findsOneWidget);
+      await tester.tap(find.text('Sunset'));
+      await tester.pump();
+      expect(find.text('Daylight: 6:00 PM · Sunset'), findsOneWidget);
+      await tester.tap(find.byTooltip('Close scene settings'));
+      await tester.pump();
+
+      // Select s-run, inspect context breakdown legend, and dismiss desk with Clear Desk.
+      store.dispatch(const AgentOfficeSessionSelected('s-run'));
+      await tester.pump();
+      expect(find.text('Input 3k'), findsOneWidget);
+      expect(find.text('Output 700'), findsOneWidget);
+      expect(find.text('Clear Desk'), findsOneWidget);
+
+      await tester.tap(find.text('Clear Desk'));
+      await tester.pump();
+      expect(store.value.telemetryBySession.containsKey('s-run'), isFalse);
+      expect(find.text('Clear Desk'), findsNothing);
+    },
+  );
 }

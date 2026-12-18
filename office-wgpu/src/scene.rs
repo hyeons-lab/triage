@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 
 pub const OFFICE_DOOR_POS: Vec3 = Vec3::new(-6.6, 0.0, -2.5);
 pub const WHITEBOARD_HIT_ID: &str = "__whiteboard__";
+pub const PET_CAT_HIT_ID: &str = "__pet_cat__";
+pub const PET_DOG_HIT_ID: &str = "__pet_dog__";
+pub const CAFE_HIT_ID: &str = "__cafe__";
+pub const DOOR_HIT_ID: &str = "__door__";
+pub const LAMP_HIT_ID: &str = "__lamp__";
+pub const WINDOW_HIT_ID: &str = "__window__";
 
 const RESIDENT_WAYPOINTS: [Vec3; 5] = [
     Vec3::new(4.8, 0.0, -2.2),
@@ -114,6 +120,16 @@ pub struct OfficeSceneInput {
     pub whiteboard_metrics: Option<String>,
     #[serde(default)]
     pub clock_label: Option<String>,
+    #[serde(default = "default_true")]
+    pub lights_on: bool,
+    #[serde(default)]
+    pub door_open: bool,
+    #[serde(default)]
+    pub cat_pet_seq: u32,
+    #[serde(default)]
+    pub dog_pet_seq: u32,
+    #[serde(default)]
+    pub cafe_brew_seq: u32,
     #[serde(default)]
     pub desks: Vec<DeskInput>,
     #[serde(default)]
@@ -190,6 +206,15 @@ pub struct OfficeWorld {
     pub active_agents: u32,
     pub whiteboard_metrics: Option<String>,
     pub clock_label: Option<String>,
+    pub lights_on: bool,
+    pub door_open: bool,
+    pub door_open_frac: f32,
+    pub cat_pet_seq: u32,
+    pub cat_happy_remaining: f32,
+    pub dog_pet_seq: u32,
+    pub dog_happy_remaining: f32,
+    pub cafe_brew_seq: u32,
+    pub cafe_brew_remaining: f32,
     pub desks: Vec<DeskEntity>,
     pub residents: Vec<ResidentEntity>,
     pub elapsed: f32,
@@ -205,6 +230,15 @@ impl Default for OfficeWorld {
             active_agents: 0,
             whiteboard_metrics: None,
             clock_label: None,
+            lights_on: true,
+            door_open: false,
+            door_open_frac: 0.0,
+            cat_pet_seq: 0,
+            cat_happy_remaining: 0.0,
+            dog_pet_seq: 0,
+            dog_happy_remaining: 0.0,
+            cafe_brew_seq: 0,
+            cafe_brew_remaining: 0.0,
             desks: Vec::new(),
             residents: Vec::new(),
             elapsed: 0.0,
@@ -221,6 +255,20 @@ impl OfficeWorld {
         self.active_agents = input.active_agents;
         self.whiteboard_metrics = input.whiteboard_metrics;
         self.clock_label = input.clock_label;
+        self.lights_on = input.lights_on;
+        self.door_open = input.door_open;
+        if input.cat_pet_seq > self.cat_pet_seq {
+            self.cat_pet_seq = input.cat_pet_seq;
+            self.cat_happy_remaining = 3.2;
+        }
+        if input.dog_pet_seq > self.dog_pet_seq {
+            self.dog_pet_seq = input.dog_pet_seq;
+            self.dog_happy_remaining = 3.2;
+        }
+        if input.cafe_brew_seq > self.cafe_brew_seq {
+            self.cafe_brew_seq = input.cafe_brew_seq;
+            self.cafe_brew_remaining = 3.5;
+        }
 
         let mut next_residents = Vec::with_capacity(input.residents.len());
         for (idx, res) in input.residents.into_iter().enumerate() {
@@ -309,6 +357,44 @@ impl OfficeWorld {
         let sub_step = 2.9 * clamped_dt;
         let resident_step = 1.15 * clamped_dt;
         let mut moved = false;
+
+        if self.cat_happy_remaining > 0.0 {
+            self.cat_happy_remaining = (self.cat_happy_remaining - clamped_dt).max(0.0);
+            moved = true;
+        }
+        if self.dog_happy_remaining > 0.0 {
+            self.dog_happy_remaining = (self.dog_happy_remaining - clamped_dt).max(0.0);
+            moved = true;
+        }
+        if self.cafe_brew_remaining > 0.0 {
+            self.cafe_brew_remaining = (self.cafe_brew_remaining - clamped_dt).max(0.0);
+            moved = true;
+        }
+
+        let mut near_door = false;
+        for desk in &self.desks {
+            if desk
+                .subagents
+                .iter()
+                .any(|sub| sub.current_world.distance(OFFICE_DOOR_POS) < 1.8)
+            {
+                near_door = true;
+                break;
+            }
+        }
+        let target_door = if self.door_open || near_door {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let door_diff = target_door - self.door_open_frac;
+        if door_diff.abs() > 0.002 {
+            let step = (3.0 * clamped_dt).min(door_diff.abs());
+            self.door_open_frac = (self.door_open_frac + door_diff.signum() * step).clamp(0.0, 1.0);
+            moved = true;
+        } else {
+            self.door_open_frac = target_door;
+        }
 
         for desk in &mut self.desks {
             let resting_yaw = if desk.data.mood == WorkerMood::WaitingApproval {
@@ -487,5 +573,26 @@ mod tests {
         world.step(0.08);
         let moved_sub = &world.desks[0].subagents[0];
         assert!(moved_sub.current_world.x > OFFICE_DOOR_POS.x);
+    }
+
+    #[test]
+    fn pet_brew_and_door_timers_animate_and_decay() {
+        let mut world = OfficeWorld::default();
+        world.apply_input(OfficeSceneInput {
+            door_open: true,
+            cat_pet_seq: 1,
+            dog_pet_seq: 2,
+            cafe_brew_seq: 3,
+            ..Default::default()
+        });
+        assert!(world.cat_happy_remaining > 3.0);
+        assert!(world.dog_happy_remaining > 3.0);
+        assert!(world.cafe_brew_remaining > 3.0);
+
+        assert!(world.step(0.1));
+        assert!(world.door_open_frac > 0.0);
+        assert!(world.cat_happy_remaining < 3.2);
+        assert!(world.dog_happy_remaining < 3.2);
+        assert!(world.cafe_brew_remaining < 3.5);
     }
 }

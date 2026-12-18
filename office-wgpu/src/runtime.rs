@@ -203,6 +203,12 @@ impl OfficeRuntime {
                             snap_world.active_agents = world.active_agents;
                             snap_world.whiteboard_metrics = world.whiteboard_metrics.clone();
                             snap_world.clock_label = world.clock_label.clone();
+                            snap_world.lights_on = world.lights_on;
+                            snap_world.door_open = world.door_open;
+                            snap_world.door_open_frac = world.door_open_frac;
+                            snap_world.cat_happy_remaining = world.cat_happy_remaining;
+                            snap_world.dog_happy_remaining = world.dog_happy_remaining;
+                            snap_world.cafe_brew_remaining = world.cafe_brew_remaining;
                             snap_world.elapsed = world.elapsed;
                         }
 

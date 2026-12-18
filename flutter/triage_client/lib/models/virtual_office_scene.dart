@@ -35,6 +35,11 @@ class OfficeDeskNode {
     required this.monitorCount,
     required this.totalTokens,
     required this.estimatedCostUsdMicros,
+    this.inputTokens = 0,
+    this.outputTokens = 0,
+    this.cacheReadTokens = 0,
+    this.cacheCreationTokens = 0,
+    this.lastEventMs = 0,
     required this.contextUsedTokens,
     required this.contextWindowTokens,
     this.activeSubagents = const <String>[],
@@ -58,6 +63,11 @@ class OfficeDeskNode {
   final int monitorCount;
   final int totalTokens;
   final int estimatedCostUsdMicros;
+  final int inputTokens;
+  final int outputTokens;
+  final int cacheReadTokens;
+  final int cacheCreationTokens;
+  final int lastEventMs;
   final int contextUsedTokens;
   final int contextWindowTokens;
   final List<String> activeSubagents;
@@ -115,6 +125,10 @@ class OfficeWhiteboardData {
     required this.totalTokens,
     required this.totalCostUsdMicros,
     required this.stickyNoteCount,
+    this.totalInputTokens = 0,
+    this.totalOutputTokens = 0,
+    this.totalCacheReadTokens = 0,
+    this.totalCacheCreationTokens = 0,
   });
 
   final int activeAgents;
@@ -122,6 +136,25 @@ class OfficeWhiteboardData {
   final int totalTokens;
   final int totalCostUsdMicros;
   final int stickyNoteCount;
+  final int totalInputTokens;
+  final int totalOutputTokens;
+  final int totalCacheReadTokens;
+  final int totalCacheCreationTokens;
+}
+
+String formatRelativeAge(int timestampMs, DateTime now) {
+  if (timestampMs <= 0) return '--';
+  final diffSec = math.max(
+    0,
+    (now.millisecondsSinceEpoch - timestampMs) ~/ 1000,
+  );
+  if (diffSec < 10) return 'just now';
+  if (diffSec < 60) return '${diffSec}s ago';
+  final diffMin = diffSec ~/ 60;
+  if (diffMin < 60) return '${diffMin}m ago';
+  final diffHrs = diffMin ~/ 60;
+  if (diffHrs < 24) return '${diffHrs}h ago';
+  return '${diffHrs ~/ 24}d ago';
 }
 
 @immutable
@@ -378,11 +411,12 @@ VirtualOfficeScene buildVirtualOfficeScene({
   required Map<String, String> sessionLabelsById,
   required DateTime now,
   bool showAmbientLife = true,
+  int? clockOverrideMinutes,
 }) {
   final eventsBySession = <String, List<AgentActivityEventVm>>{};
   for (final event in state.events) {
     final list = eventsBySession.putIfAbsent(event.sessionId, () => []);
-    if (list.length < 3) {
+    if (list.length < 8) {
       list.add(event);
     }
   }
@@ -447,6 +481,11 @@ VirtualOfficeScene buildVirtualOfficeScene({
         monitorCount: monitorCountForContextFill(fill),
         totalTokens: item.totalTokens,
         estimatedCostUsdMicros: item.estimatedCostUsdMicros,
+        inputTokens: item.inputTokens,
+        outputTokens: item.outputTokens,
+        cacheReadTokens: item.cacheReadTokens,
+        cacheCreationTokens: item.cacheCreationTokens,
+        lastEventMs: item.lastEventMs,
         contextUsedTokens: item.contextUsedTokens,
         contextWindowTokens: item.contextWindowTokens,
         activeSubagents: item.activeSubagents,
@@ -483,14 +522,31 @@ VirtualOfficeScene buildVirtualOfficeScene({
   }
 
   final localNow = now.toLocal();
+  final resolvedHour = clockOverrideMinutes != null
+      ? (clockOverrideMinutes ~/ 60) % 24
+      : localNow.hour;
+  final resolvedMinute = clockOverrideMinutes != null
+      ? clockOverrideMinutes % 60
+      : localNow.minute;
   final stickyCount = state.events.isEmpty
       ? 2
       : math.min(10, 2 + (state.events.length ~/ 4));
 
+  var totalIn = 0;
+  var totalOut = 0;
+  var totalCacheRead = 0;
+  var totalCacheCreate = 0;
+  for (final item in telemetryList) {
+    totalIn += item.inputTokens;
+    totalOut += item.outputTokens;
+    totalCacheRead += item.cacheReadTokens;
+    totalCacheCreate += item.cacheCreationTokens;
+  }
+
   return VirtualOfficeScene(
-    skyPhase: skyPhaseForHour(localNow.hour),
-    clockHour: localNow.hour,
-    clockMinute: localNow.minute,
+    skyPhase: skyPhaseForHour(resolvedHour),
+    clockHour: resolvedHour,
+    clockMinute: resolvedMinute,
     desks: List<OfficeDeskNode>.unmodifiable(desks),
     residents: List<OfficeResidentNode>.unmodifiable(residents),
     whiteboard: OfficeWhiteboardData(
@@ -499,6 +555,10 @@ VirtualOfficeScene buildVirtualOfficeScene({
       totalTokens: state.totalTokens,
       totalCostUsdMicros: state.totalCostUsdMicros,
       stickyNoteCount: stickyCount,
+      totalInputTokens: totalIn,
+      totalOutputTokens: totalOut,
+      totalCacheReadTokens: totalCacheRead,
+      totalCacheCreationTokens: totalCacheCreate,
     ),
     selectedSessionId: state.selectedOfficeSessionId,
   );

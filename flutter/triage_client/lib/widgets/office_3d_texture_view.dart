@@ -11,6 +11,12 @@ import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/models/virtual_office_scene.dart';
 
 const String kOfficeWhiteboardHitId = '__whiteboard__';
+const String kOfficePetCatHitId = '__pet_cat__';
+const String kOfficePetDogHitId = '__pet_dog__';
+const String kOfficeCafeHitId = '__cafe__';
+const String kOfficeDoorHitId = '__door__';
+const String kOfficeLampHitId = '__lamp__';
+const String kOfficeWindowHitId = '__window__';
 
 enum OfficeWeather {
   clear('Sunny'),
@@ -187,6 +193,11 @@ class Office3DTextureView extends StatefulWidget {
     required this.scene,
     required this.showAmbientLife,
     this.weather = OfficeWeather.clear,
+    this.lightsOn = true,
+    this.doorOpen = false,
+    this.catPetSeq = 0,
+    this.dogPetSeq = 0,
+    this.cafeBrewSeq = 0,
     required this.resetToken,
     required this.onSelectSession,
     required this.onJumpToSession,
@@ -197,6 +208,11 @@ class Office3DTextureView extends StatefulWidget {
   final VirtualOfficeScene scene;
   final bool showAmbientLife;
   final OfficeWeather weather;
+  final bool lightsOn;
+  final bool doorOpen;
+  final int catPetSeq;
+  final int dogPetSeq;
+  final int cafeBrewSeq;
   final int resetToken;
   final ValueChanged<String?> onSelectSession;
   final ValueChanged<String> onJumpToSession;
@@ -297,6 +313,11 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
       widget.scene,
       showAmbientLife: widget.showAmbientLife,
       weather: widget.weather,
+      lightsOn: widget.lightsOn,
+      doorOpen: widget.doorOpen,
+      catPetSeq: widget.catPetSeq,
+      dogPetSeq: widget.dogPetSeq,
+      cafeBrewSeq: widget.cafeBrewSeq,
     );
     if (payload != _lastSceneJson) {
       _lastSceneJson = payload;
@@ -315,6 +336,33 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
       unawaited(_controller.disposeTexture());
     }
     super.dispose();
+  }
+
+  String? _hitTestProjectedLabel(Offset localPos, double vw, double vh) {
+    if (_frameW <= 0 || _frameH <= 0 || _labels.isEmpty) return null;
+    final scaleX = vw / _frameW;
+    final scaleY = vh / _frameH;
+    for (final label in _labels) {
+      final sx = label.x * scaleX;
+      final sy = label.y * scaleY;
+      final dx = (localPos.dx - sx).abs();
+      final dy = (localPos.dy - sy).abs();
+      if (dx <= 60.0 && dy <= 22.0) {
+        if ((label.kind == 'session' || label.kind == 'subagent') &&
+            label.sessionId != null) {
+          return label.sessionId;
+        }
+        if (label.kind == 'whiteboard') return kOfficeWhiteboardHitId;
+        if (label.kind == 'window') return kOfficeWindowHitId;
+        if (label.kind == 'cafe') return kOfficeCafeHitId;
+        if (label.kind == 'pet') {
+          return label.text == 'Mochi'
+              ? kOfficePetCatHitId
+              : kOfficePetDogHitId;
+        }
+      }
+    }
+    return null;
   }
 
   @override
@@ -378,6 +426,17 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
               }
             },
             onTapUp: (details) async {
+              final labelHit = _hitTestProjectedLabel(
+                details.localPosition,
+                vw,
+                vh,
+              );
+              if (labelHit != null) {
+                if (mounted && !_disposed) {
+                  widget.onSelectSession(labelHit);
+                }
+                return;
+              }
               final px = (details.localPosition.dx / vw) * _frameW;
               final py = (details.localPosition.dy / vh) * _frameH;
               final hit = await _controller.hitTest(
@@ -438,12 +497,13 @@ class _ProjectedLabelsPainter extends CustomPainter {
     return switch (l.kind) {
       'session' => 2,
       'subagent' => 3,
-      'whiteboard' => 4,
-      'host' => 5,
-      'resident' => 6,
-      'window' => 7,
-      'cafe' => 8,
-      _ => 9,
+      'pet' => 4,
+      'whiteboard' => 5,
+      'host' => 6,
+      'resident' => 7,
+      'window' => 8,
+      'cafe' => 9,
+      _ => 10,
     };
   }
 
@@ -459,6 +519,7 @@ class _ProjectedLabelsPainter extends CustomPainter {
         _ => const Color(0xff7fd1c7),
       },
       'subagent' => const Color(0xff5fd38d),
+      'pet' => const Color(0xffff8fa3),
       'resident' => const Color(0xffe4b363),
       'host' => const Color(0xff7fd1c7),
       _ => null,
@@ -497,6 +558,11 @@ class _ProjectedLabelsPainter extends CustomPainter {
         const Color(0xe8241d15),
         const Color(0xffd4a373),
         const Color(0xfff2dfc8),
+      ),
+      'pet' => (
+        const Color(0xe8331a24),
+        const Color(0xffff8fa3),
+        const Color(0xffffd6df),
       ),
       _ => (
         const Color(0xe8162528),
@@ -776,6 +842,11 @@ String encodeOffice3dSceneJson(
   VirtualOfficeScene scene, {
   required bool showAmbientLife,
   OfficeWeather weather = OfficeWeather.clear,
+  bool lightsOn = true,
+  bool doorOpen = false,
+  int catPetSeq = 0,
+  int dogPetSeq = 0,
+  int cafeBrewSeq = 0,
 }) {
   String moodName(OfficeWorkerMood m) => switch (m) {
     OfficeWorkerMood.typing => 'typing',
@@ -797,6 +868,11 @@ String encodeOffice3dSceneJson(
     'sky_phase': scene.skyPhase.name,
     'weather': weather.name,
     'clock_label': scene.formattedClock12h,
+    'lights_on': lightsOn,
+    'door_open': doorOpen,
+    'cat_pet_seq': catPetSeq,
+    'dog_pet_seq': dogPetSeq,
+    'cafe_brew_seq': cafeBrewSeq,
     'show_ambient_life': showAmbientLife,
     'waiting_approvals': scene.whiteboard.waitingApprovals,
     'active_agents': scene.whiteboard.activeAgents,

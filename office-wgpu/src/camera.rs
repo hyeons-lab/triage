@@ -2,7 +2,10 @@
 
 use glam::{Mat4, Vec3, Vec4};
 
-use crate::scene::{OfficeWorld, ProjectedLabel, WHITEBOARD_HIT_ID, WeatherKind, WorkerMood};
+use crate::scene::{
+    CAFE_HIT_ID, DOOR_HIT_ID, LAMP_HIT_ID, OfficeWorld, PET_CAT_HIT_ID, PET_DOG_HIT_ID,
+    ProjectedLabel, WHITEBOARD_HIT_ID, WINDOW_HIT_ID, WeatherKind, WorkerMood,
+};
 
 #[derive(Debug, Clone)]
 pub struct OrbitCamera {
@@ -141,7 +144,8 @@ impl OrbitCamera {
                 session_id: None,
                 text: "CAFE".to_string(),
                 subtext: None,
-                bubble: None,
+                bubble: (world.cafe_brew_remaining > 0.0)
+                    .then(|| "Brewing fresh espresso!".to_string()),
                 mood: Some("cafe"),
                 x,
                 y,
@@ -187,6 +191,42 @@ impl OrbitCamera {
                             resident_activity(res.waypoint_index, res.is_walking).to_string(),
                         ),
                         mood: Some("resident"),
+                        x,
+                        y,
+                        waiting: false,
+                        selected: false,
+                        error: false,
+                    });
+                }
+            }
+            if world.cat_happy_remaining > 0.0 {
+                let anchor = world.cat_world_position().0 + Vec3::new(0.0, 0.85, 0.0);
+                if let Some((x, y)) = self.project_point(anchor, width, height) {
+                    out.push(ProjectedLabel {
+                        kind: "pet",
+                        session_id: None,
+                        text: "Mochi".to_string(),
+                        subtext: None,
+                        bubble: Some("Purrr <3".to_string()),
+                        mood: Some("pet"),
+                        x,
+                        y,
+                        waiting: false,
+                        selected: false,
+                        error: false,
+                    });
+                }
+            }
+            if world.dog_happy_remaining > 0.0 {
+                let anchor = world.dog_world_position().0 + Vec3::new(0.0, 0.95, 0.0);
+                if let Some((x, y)) = self.project_point(anchor, width, height) {
+                    out.push(ProjectedLabel {
+                        kind: "pet",
+                        session_id: None,
+                        text: "Biscuit".to_string(),
+                        subtext: None,
+                        bubble: Some("Woof! <3".to_string()),
+                        mood: Some("pet"),
                         x,
                         y,
                         waiting: false,
@@ -287,21 +327,68 @@ impl OrbitCamera {
                     }
                 }
             }
+            for sub in &desk.subagents {
+                if let Some((sx, sy)) =
+                    self.project_point(sub.current_world + Vec3::new(0.0, 0.65, 0.0), width, height)
+                {
+                    let dx = sx - tap_x;
+                    let dy = sy - tap_y;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= MAX_RADIUS_SQ && best.as_ref().is_none_or(|(b, _)| d2 < *b) {
+                        best = Some((d2, desk.data.session_id.clone()));
+                    }
+                }
+            }
         }
 
         if let Some((_, id)) = best {
             return Some(id);
         }
 
-        if let Some((wx, wy)) = self.project_point(Vec3::new(3.2, 2.34, -5.2), width, height) {
-            let dx = wx - tap_x;
-            let dy = wy - tap_y;
-            if dx * dx + dy * dy <= 68.0 * 68.0 {
-                return Some(WHITEBOARD_HIT_ID.to_string());
+        if world.show_ambient_life {
+            let mut pet_best: Option<(f32, &str)> = None;
+            let (cat_pos, _) = world.cat_world_position();
+            if let Some((cx, cy)) =
+                self.project_point(cat_pos + Vec3::new(0.0, 0.25, 0.0), width, height)
+            {
+                let d2 = (cx - tap_x).powi(2) + (cy - tap_y).powi(2);
+                if d2 <= 44.0 * 44.0 {
+                    pet_best = Some((d2, PET_CAT_HIT_ID));
+                }
+            }
+            let (dog_pos, _) = world.dog_world_position();
+            if let Some((gx, gy)) =
+                self.project_point(dog_pos + Vec3::new(0.0, 0.30, 0.0), width, height)
+            {
+                let d2 = (gx - tap_x).powi(2) + (gy - tap_y).powi(2);
+                if d2 <= 46.0 * 46.0 && pet_best.as_ref().is_none_or(|(b, _)| d2 < *b) {
+                    pet_best = Some((d2, PET_DOG_HIT_ID));
+                }
+            }
+            if let Some((_, id)) = pet_best {
+                return Some(id.to_string());
             }
         }
 
-        None
+        let prop_targets: &[(Vec3, f32, &str)] = &[
+            (Vec3::new(3.2, 2.34, -5.2), 68.0, WHITEBOARD_HIT_ID),
+            (Vec3::new(5.5, 0.95, -3.5), 54.0, CAFE_HIT_ID),
+            (Vec3::new(-7.15, 1.15, -2.5), 54.0, DOOR_HIT_ID),
+            (Vec3::new(-5.95, 1.85, 0.45), 44.0, LAMP_HIT_ID),
+            (Vec3::new(-2.2, 3.55, -3.65), 38.0, LAMP_HIT_ID),
+            (Vec3::new(2.8, 3.55, -3.65), 38.0, LAMP_HIT_ID),
+            (Vec3::new(-2.8, 2.38, -5.2), 68.0, WINDOW_HIT_ID),
+        ];
+        let mut prop_best: Option<(f32, &str)> = None;
+        for &(anchor, radius, hit_id) in prop_targets {
+            if let Some((px, py)) = self.project_point(anchor, width, height) {
+                let d2 = (px - tap_x).powi(2) + (py - tap_y).powi(2);
+                if d2 <= radius * radius && prop_best.as_ref().is_none_or(|(b, _)| d2 < *b) {
+                    prop_best = Some((d2, hit_id));
+                }
+            }
+        }
+        prop_best.map(|(_, id)| id.to_string())
     }
 }
 
@@ -613,5 +700,45 @@ mod tests {
             .expect("subagent label");
         assert_eq!(sub.text, "researcher");
         assert_eq!(sub.bubble.as_deref(), Some("Walking in..."));
+    }
+
+    #[test]
+    fn hit_test_detects_pets_cafe_door_lamps_and_window() {
+        let cam = OrbitCamera::default();
+        let mut world = OfficeWorld::default();
+        world.apply_input(OfficeSceneInput {
+            show_ambient_life: true,
+            cat_pet_seq: 1,
+            dog_pet_seq: 1,
+            cafe_brew_seq: 1,
+            ..Default::default()
+        });
+
+        let labels = cam.project_labels(&world, 1000.0, 700.0);
+        let cafe = labels
+            .iter()
+            .find(|l| l.kind == "cafe")
+            .expect("cafe label");
+        assert_eq!(cafe.bubble.as_deref(), Some("Brewing fresh espresso!"));
+        assert_eq!(labels.iter().filter(|l| l.kind == "pet").count(), 2);
+
+        let (cat_pos, _) = world.cat_world_position();
+        let (dog_pos, _) = world.dog_world_position();
+        for (world_pt, expected_id) in [
+            (cat_pos + Vec3::new(0.0, 0.25, 0.0), PET_CAT_HIT_ID),
+            (dog_pos + Vec3::new(0.0, 0.30, 0.0), PET_DOG_HIT_ID),
+            (Vec3::new(5.5, 0.95, -3.5), CAFE_HIT_ID),
+            (Vec3::new(-7.15, 1.15, -2.5), DOOR_HIT_ID),
+            (Vec3::new(-5.95, 1.85, 0.45), LAMP_HIT_ID),
+            (Vec3::new(-2.8, 2.38, -5.2), WINDOW_HIT_ID),
+        ] {
+            let (sx, sy) = cam
+                .project_point(world_pt, 1000.0, 700.0)
+                .expect("prop should project");
+            assert_eq!(
+                cam.hit_test(sx, sy, 1000.0, 700.0, &world).as_deref(),
+                Some(expected_id)
+            );
+        }
     }
 }

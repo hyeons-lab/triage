@@ -345,6 +345,83 @@ void main() {
     },
   );
 
+  testWidgets(
+    '3D room hits toggle lights/door/window and trigger pet/cafe animations',
+    (tester) async {
+      final updateJsons = <Map<String, dynamic>>[];
+      var nextHit = kOfficePetCatHitId;
+      const channel = MethodChannel('triage/office_3d_props_test');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        switch (call.method) {
+          case 'create':
+            return <String, dynamic>{'available': true, 'textureId': 15};
+          case 'updateState':
+            updateJsons.add(
+              jsonDecode((call.arguments as Map)['json'] as String)
+                  as Map<String, dynamic>,
+            );
+            return null;
+          case 'hitTest':
+            return nextHit;
+          default:
+            return null;
+        }
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+      final controller = Office3DTextureController(channel: channel);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+              enable3d: true,
+              controller3d: controller,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(updateJsons.last['lights_on'], isTrue);
+      expect(updateJsons.last['door_open'], isFalse);
+
+      for (final (hitId, expectedToast, key, expectedVal) in [
+        (kOfficePetCatHitId, 'Petted Mochi the cat!', 'cat_pet_seq', 1),
+        (kOfficePetDogHitId, 'Petted Biscuit the corgi!', 'dog_pet_seq', 1),
+        (kOfficeCafeHitId, 'Brewing fresh espresso...', 'cafe_brew_seq', 1),
+        (kOfficeDoorHitId, 'Opened office door', 'door_open', true),
+        (kOfficeLampHitId, 'Studio lights dimmed', 'lights_on', false),
+      ]) {
+        nextHit = hitId;
+        await tester.tap(find.byType(Texture));
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.text(expectedToast), findsOneWidget);
+        expect(updateJsons.last[key], expectedVal);
+      }
+
+      // Clicking window toggles the Scene Atmosphere popover.
+      nextHit = kOfficeWindowHitId;
+      await tester.tap(find.byType(Texture));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('Office Atmosphere'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 3));
+    },
+  );
+
   test('isPlatformOffice3dSupported enables macOS and Android only', () {
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
