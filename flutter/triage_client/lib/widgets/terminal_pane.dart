@@ -609,6 +609,8 @@ class _TerminalPaneState extends State<TerminalPane>
   final FocusNode _composerFocusNode = FocusNode();
   String? _dismissedApprovalSignature;
   String? _lastObservedApprovalSignature;
+  ApprovalPromptState? _retainedApprovalPrompt;
+  Timer? _approvalClearDebounceTimer;
   bool _isPasting = false;
   bool _isPasteDialogShowing = false;
   void Function()? _disposeWebPasteListener;
@@ -721,6 +723,10 @@ class _TerminalPaneState extends State<TerminalPane>
     widget.onTerminalResizeBind?.call(_onTerminalResize);
     _scrollController.addListener(_onScrollChanged);
     _bindTerminal(_terminal, syncFocus: false);
+    if (_isMobile) {
+      _retainedApprovalPrompt = _evaluateRawApprovalPrompt();
+      _lastObservedApprovalSignature = _retainedApprovalPrompt?.signature;
+    }
     _mountedPanes[widget.terminalId] = this;
     _bindController(widget.controller);
     if (widget.focusCursorRevision > 0) {
@@ -842,16 +848,38 @@ class _TerminalPaneState extends State<TerminalPane>
         widget.onTerminalResizeBind?.call(_onTerminalResize);
       }
     }
-    if (!sessionSwapped &&
+    if (!sessionSwapped && widget.isExited && !oldWidget.isExited) {
+      _approvalClearDebounceTimer?.cancel();
+      _approvalClearDebounceTimer = null;
+      _retainedApprovalPrompt = null;
+      _lastObservedApprovalSignature = null;
+      _dismissedApprovalSignature = null;
+    } else if (!sessionSwapped &&
         (oldWidget.pendingApproval != widget.pendingApproval ||
             oldWidget.pendingApprovalReason != widget.pendingApprovalReason)) {
       _dismissedApprovalSignature = null;
+      if (widget.pendingApproval) {
+        _approvalClearDebounceTimer?.cancel();
+        _approvalClearDebounceTimer = null;
+        final raw = _evaluateRawApprovalPrompt();
+        _retainedApprovalPrompt = raw;
+        _lastObservedApprovalSignature = raw?.signature;
+      } else if (_evaluateRawApprovalPrompt() == null) {
+        _approvalClearDebounceTimer?.cancel();
+        _approvalClearDebounceTimer = null;
+        _retainedApprovalPrompt = null;
+        _lastObservedApprovalSignature = null;
+      }
     }
     if (sessionSwapped) {
       _sessionDrafts[oldWidget.terminalId] = _composerController.text;
       _composerController.text = _sessionDrafts[widget.terminalId] ?? '';
+      _approvalClearDebounceTimer?.cancel();
+      _approvalClearDebounceTimer = null;
       _dismissedApprovalSignature = null;
       _lastObservedApprovalSignature = null;
+      _retainedApprovalPrompt = _isMobile ? _evaluateRawApprovalPrompt() : null;
+      _lastObservedApprovalSignature = _retainedApprovalPrompt?.signature;
       _clearPageAnchor();
       _pageJumpGeneration++;
       dismissNoOlderScrollback();
@@ -1030,6 +1058,8 @@ class _TerminalPaneState extends State<TerminalPane>
     _focusNode.dispose();
     _metricsSettleTimer?.cancel();
     _resizeOutDebounceTimer?.cancel();
+    _approvalClearDebounceTimer?.cancel();
+    _approvalClearDebounceTimer = null;
     _scrollToCursorTimer?.cancel();
     _autoScrollTimer?.cancel();
     _webPasteFallbackTimer?.cancel();
@@ -2623,13 +2653,18 @@ class _TerminalPaneState extends State<TerminalPane>
     return view != null && view.viewInsets.bottom > 0.5;
   }
 
+  bool get _hasActiveApprovalPrompt =>
+      _isMobile && _activeApprovalPrompt() != null;
+
   int _effectiveTerminalRowsForViewport(int nextCols, int fittedRows) {
-    // Keep backend PTY rows at full height while mobile soft keyboard or
-    // composer bar temporarily occludes a primary-screen terminal so
-    // opening/closing the keyboard never sends SIGWINCH or triggers a full
-    // TUI clear-and-reload. Alt-screen apps (vim/less) still shrink cleanly.
-    if (_isSoftKeyboardOrComposerActive &&
-        !_terminal.isUsingAltBuffer &&
+    // Keep backend PTY rows at full height while mobile soft keyboard,
+    // composer bar, or approval chips temporarily occlude the viewport so
+    // mounting or dismissing them never sends SIGWINCH or triggers a TUI
+    // clear-and-redraw loop. Alt-screen apps still shrink for keyboard/composer.
+    final holdForKeyboardOrComposer =
+        _isSoftKeyboardOrComposerActive && !_terminal.isUsingAltBuffer;
+    final holdForApprovalChips = _hasActiveApprovalPrompt;
+    if ((holdForKeyboardOrComposer || holdForApprovalChips) &&
         nextCols == _terminal.viewWidth &&
         fittedRows < _terminal.viewHeight) {
       return _terminal.viewHeight;
@@ -3890,21 +3925,55 @@ class _TerminalPaneState extends State<TerminalPane>
   }
 
   ApprovalPromptState? _activeApprovalPrompt() {
+    if (widget.isExited) return null;
     final prompt = _evaluateRawApprovalPrompt();
-    if (prompt == null) return null;
-    if (prompt.signature == _dismissedApprovalSignature) return null;
-    return prompt;
+    if (prompt != null) {
+      if (prompt.signature == _dismissedApprovalSignature) return null;
+      return prompt;
+    }
+    return _retainedApprovalPrompt;
   }
 
   void _syncLiveApprovalPrompt() {
     if (!_isMobile) return;
-    final nextSig = _evaluateRawApprovalPrompt()?.signature;
-    if (nextSig == _lastObservedApprovalSignature) return;
-    _lastObservedApprovalSignature = nextSig;
-    if (nextSig == null || nextSig != _dismissedApprovalSignature) {
-      _dismissedApprovalSignature = null;
+    final raw = _evaluateRawApprovalPrompt();
+    final nextSig = raw?.signature;
+    if (raw != null) {
+      _approvalClearDebounceTimer?.cancel();
+      _approvalClearDebounceTimer = null;
+      if (nextSig != _dismissedApprovalSignature) {
+        _retainedApprovalPrompt = raw;
+      }
+      if (nextSig == _lastObservedApprovalSignature) return;
+      _lastObservedApprovalSignature = nextSig;
+      if (nextSig != _dismissedApprovalSignature) {
+        _dismissedApprovalSignature = null;
+      }
+      _rebuildForCopyButton();
+      return;
     }
-    _rebuildForCopyButton();
+    if (_lastObservedApprovalSignature == null &&
+        _retainedApprovalPrompt == null) {
+      return;
+    }
+    _lastObservedApprovalSignature = null;
+    _dismissedApprovalSignature = null;
+    if (_retainedApprovalPrompt != null) {
+      _approvalClearDebounceTimer ??= Timer(
+        const Duration(milliseconds: 180),
+        () {
+          _approvalClearDebounceTimer = null;
+          if (!mounted || _sessionDestroyed) return;
+          if (_evaluateRawApprovalPrompt() != null) return;
+          if (_retainedApprovalPrompt != null) {
+            _retainedApprovalPrompt = null;
+            _rebuildForCopyButton();
+          }
+        },
+      );
+    } else {
+      _rebuildForCopyButton();
+    }
   }
 
   void _handleApprovalChoice(
@@ -3912,6 +3981,9 @@ class _TerminalPaneState extends State<TerminalPane>
     ApprovalPromptState prompt,
   ) {
     if (!mounted || widget.isExited || !_isRouteCurrentAndUnobscured) return;
+    _approvalClearDebounceTimer?.cancel();
+    _approvalClearDebounceTimer = null;
+    _retainedApprovalPrompt = null;
     _dismissedApprovalSignature = prompt.signature;
     _sendAccessory(choice.bytes);
     setState(() {});
@@ -4212,7 +4284,8 @@ class _TerminalPaneState extends State<TerminalPane>
                                       autoResize: !_metricsResizeSettling,
                                       stickToBottom: !hasSavedScroll,
                                       keepKeyboardCursorVisible:
-                                          _isSoftKeyboardOrComposerActive &&
+                                          (_isSoftKeyboardOrComposerActive ||
+                                              _hasActiveApprovalPrompt) &&
                                           !_terminal.isUsingAltBuffer,
                                       showCursor: !widget.isExited,
                                       fontSize: _kFontSize,
