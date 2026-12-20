@@ -2247,9 +2247,10 @@ impl SessionManager {
                 // Only record as a blocking approval when the judge is actively
                 // enabled on this session; when judging is disabled or off,
                 // screen confirmation prompt detection handles prompts directly.
-                if verdict.source != JudgeSource::Fallback
-                    || (!verdict.reason.starts_with("judging is disabled")
-                        && !verdict.reason.starts_with("judging is off"))
+                if !verdict.is_unjudged_tool()
+                    && (verdict.source != JudgeSource::Fallback
+                        || (!verdict.reason.starts_with("judging is disabled")
+                            && !verdict.reason.starts_with("judging is off")))
                 {
                     self.record_pending_approval(&request.session_id, verdict.reason.clone());
                 }
