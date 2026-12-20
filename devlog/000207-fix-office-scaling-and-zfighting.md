@@ -19,6 +19,7 @@ Fix the odd z-fighting lines and non-scaling desk layout in the Virtual Office w
 - [x] Add unit/widget tests and run Rust + Flutter verification
 - [x] Update devlog, commit, push, open stacked PR, and rebuild/host updated APK
 - [x] Overhaul Virtual Office legibility (camera framing, night contrast, typography, Active filter, HUD diet) and verify tests/APK
+- [x] Make Whiteboard Sessions searchable/scrollable across all sessions and upgrade 2D canvas labels/dot collapse
 
 ## What Changed
 - 2026-12-19T18:54-0800 `devlog/000207-fix-office-scaling-and-zfighting.md`, `devlog/plans/000207-01-fix-office-scaling-and-zfighting.md`: Initialized branch devlog and implementation plan.
@@ -28,7 +29,9 @@ Fix the odd z-fighting lines and non-scaling desk layout in the Virtual Office w
 - 2026-12-19T22:08-0800 `devlog/plans/000207-02-virtual-office-legibility.md`: Added legibility overhaul plan.
 - 2026-12-19T22:08-0800 `office-wgpu/crates/triage-engine3d/src/camera.rs`, `office-wgpu/crates/triage-engine3d/src/renderer/mod.rs`, `office-wgpu/src/camera.rs`, `office-wgpu/src/renderer.rs`, `office-wgpu/src/office_scene.rs`, `flutter/triage_client/android/app/src/main/kotlin/com/hyeonslab/triage_client/Office3DTexturePlugin.kt`: Tightened default distance (`14.8`), min distance (`5.5`/`6.0`), and portrait FOV (`73 deg` clamp, `* 1.20`); raised `MAX_OFFSCREEN_EDGE` to `1600`; brightened `SkyPhase::Night` and pendant lights; changed desk tabletops to birch (`[0.82, 0.68, 0.50, 1.0]`) and raised character shirt emissive.
 - 2026-12-19T22:08-0800 `flutter/triage_client/lib/models/virtual_office_scene.dart`, `flutter/triage_client/lib/widgets/office_3d_texture_view.dart`, `flutter/triage_client/lib/widgets/virtual_office_view.dart`, `flutter/triage_client/test/virtual_office_scene_test.dart`, `flutter/triage_client/test/virtual_office_view_test.dart`, `flutter/triage_client/test/office_3d_texture_view_test.dart`: Added `isOfficeMoodActive`, `activeOnly` filter, responsive floor sizes (`4`/`6`/`9`), `< 1/N >` floor stepper, trimmed HUD bar with display settings inside `Scene`, collapsed narrow live ticker, `Show All` idle banner, higher-contrast 13px/12px/11px typography, mobile zoom LOD, idle-to-dot in `Smart` mode, suffix label extraction, expandable inspector `Grid` toggle with split mobile action layout, and updated/added unit and widget tests (`cargo fmt --check`, `cargo test --workspace` 7 + 22 passed, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo ndk clippy`, `dart format`, `flutter analyze` 0 issues, 24/24 Flutter tests passed).
+- 2026-12-19T22:13-0800 `flutter/triage_client/lib/widgets/virtual_office_view.dart`, `flutter/triage_client/test/virtual_office_view_test.dart`: Added searchable/scrollable `ListView.builder` on Whiteboard `Sessions` (removing the 30-row cap) and expanded Kanban columns up to 12 with `+N more` indicator; upgraded `_VirtualOfficePainter` 2D tags (`13.5px`), speech bubbles (`13.0px`), status dots (`5.5 / 3.6`), slash-suffix label formatting, and idle-to-dot collapse in `Smart` mode. Verified `dart format`, `flutter analyze` (0 issues), and 25/25 Flutter virtual office tests passing.
 
 ## Commits
 - 2d416aa: fix(office): paginate virtual office floors and prevent desk overlap z-fighting
-- HEAD: fix(office): improve virtual office legibility, contrast, and HUD density
+- adbca8e: fix(office): improve virtual office legibility, contrast, and HUD density
+- HEAD: fix(office): add searchable whiteboard sessions and upgrade 2D office labels

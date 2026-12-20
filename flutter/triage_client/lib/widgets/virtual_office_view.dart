@@ -1665,6 +1665,25 @@ class _WhiteboardBreakdownCard extends StatefulWidget {
 
 class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
   _WhiteboardTab _tab = _WhiteboardTab.sessions;
+  final TextEditingController _searchController = TextEditingController();
+  String _sessionQuery = '';
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  List<OfficeDeskNode> _filterDesks(List<OfficeDeskNode> desks) {
+    final q = _sessionQuery.trim().toLowerCase();
+    if (q.isEmpty) return desks;
+    return desks.where((d) {
+      return d.label.toLowerCase().contains(q) ||
+          d.sessionId.toLowerCase().contains(q) ||
+          (d.agentKind ?? '').toLowerCase().contains(q) ||
+          (d.model ?? '').toLowerCase().contains(q);
+    }).toList();
+  }
 
   List<({String name, int count, int tokens, int costMicros})> _aggregate(
     String Function(OfficeDeskNode d) keyOf,
@@ -1812,89 +1831,189 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                     ),
                     const SizedBox(height: 6),
                   ],
-                  for (final desk in desks.take(30))
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 5),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(6),
-                        onTap: () => widget.onSelectDesk(desk.sessionId),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 3,
+                  if (desks.length > 8) ...[
+                    SizedBox(
+                      height: 34,
+                      child: TextField(
+                        controller: _searchController,
+                        onChanged: (v) => setState(() => _sessionQuery = v),
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: Color(0xfff4efe8),
+                        ),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          hintText: 'Filter ${desks.length} sessions...',
+                          hintStyle: const TextStyle(
+                            fontSize: 12.5,
+                            color: Color(0xff9bb0b3),
                           ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      desk.label,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: Color(0xfff4efe8),
-                                      ),
-                                    ),
+                          prefixIcon: const Icon(
+                            Icons.search,
+                            size: 16,
+                            color: Color(0xff9bb0b3),
+                          ),
+                          suffixIcon: _sessionQuery.isNotEmpty
+                              ? IconButton(
+                                  tooltip: 'Clear session filter',
+                                  padding: EdgeInsets.zero,
+                                  icon: const Icon(
+                                    Icons.close,
+                                    size: 15,
+                                    color: Color(0xffb5c7c9),
                                   ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    formatRelativeAge(
-                                      desk.lastEventMs,
-                                      widget.now,
-                                    ),
-                                    style: const TextStyle(
-                                      fontSize: 11,
-                                      color: Color(0xffb5c2c4),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    '${formatCompactTokens(desk.totalTokens)} tok  '
-                                    '${formatUsdMicros(desk.estimatedCostUsdMicros)}',
-                                    style: const TextStyle(
-                                      fontSize: 11.5,
-                                      color: Color(0xffbed0d3),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  GestureDetector(
-                                    onTap: () =>
-                                        widget.onJumpToSession(desk.sessionId),
-                                    child: const Icon(
-                                      Icons.open_in_new,
-                                      size: 14,
-                                      color: Color(0xff7fd1c7),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 3),
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(2),
-                                child: LinearProgressIndicator(
-                                  value: (desk.totalTokens / maxDeskTok).clamp(
-                                    0.05,
-                                    1.0,
-                                  ),
-                                  minHeight: 3,
-                                  backgroundColor: const Color(0xff29241f),
-                                  valueColor: AlwaysStoppedAnimation<Color>(
-                                    desk.mood ==
-                                            OfficeWorkerMood.waitingApproval
-                                        ? const Color(0xffffc857)
-                                        : const Color(0xff7fd1c7),
-                                  ),
-                                ),
-                              ),
-                            ],
+                                  onPressed: () {
+                                    _searchController.clear();
+                                    setState(() => _sessionQuery = '');
+                                  },
+                                )
+                              : null,
+                          filled: true,
+                          fillColor: const Color(0xff24201c),
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 7,
+                          ),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            borderSide: const BorderSide(
+                              color: Color(0xff4a423b),
+                            ),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            borderSide: const BorderSide(
+                              color: Color(0xff4a423b),
+                            ),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            borderSide: const BorderSide(
+                              color: Color(0xff7fd1c7),
+                            ),
                           ),
                         ),
                       ),
                     ),
+                    const SizedBox(height: 8),
+                  ],
+                  Builder(
+                    builder: (context) {
+                      final filtered = _filterDesks(desks);
+                      if (filtered.isEmpty) {
+                        return const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 12),
+                          child: Text(
+                            'No matching sessions.',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Color(0xffb5c2c4),
+                            ),
+                          ),
+                        );
+                      }
+                      Widget buildDeskRow(OfficeDeskNode desk) {
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 5),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () => widget.onSelectDesk(desk.sessionId),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 3,
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          desk.label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: Color(0xfff4efe8),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        formatRelativeAge(
+                                          desk.lastEventMs,
+                                          widget.now,
+                                        ),
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          color: Color(0xffb5c2c4),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        '${formatCompactTokens(desk.totalTokens)} tok  '
+                                        '${formatUsdMicros(desk.estimatedCostUsdMicros)}',
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          color: Color(0xffbed0d3),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      GestureDetector(
+                                        onTap: () => widget.onJumpToSession(
+                                          desk.sessionId,
+                                        ),
+                                        child: const Icon(
+                                          Icons.open_in_new,
+                                          size: 14,
+                                          color: Color(0xff7fd1c7),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 3),
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(2),
+                                    child: LinearProgressIndicator(
+                                      value: (desk.totalTokens / maxDeskTok)
+                                          .clamp(0.05, 1.0),
+                                      minHeight: 3,
+                                      backgroundColor: const Color(0xff29241f),
+                                      valueColor: AlwaysStoppedAnimation<Color>(
+                                        desk.mood ==
+                                                OfficeWorkerMood.waitingApproval
+                                            ? const Color(0xffffc857)
+                                            : const Color(0xff7fd1c7),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        );
+                      }
+
+                      if (filtered.length <= 6) {
+                        return Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (final desk in filtered) buildDeskRow(desk),
+                          ],
+                        );
+                      }
+                      return ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 260),
+                        child: ListView.builder(
+                          shrinkWrap: true,
+                          itemCount: filtered.length,
+                          itemBuilder: (_, idx) => buildDeskRow(filtered[idx]),
+                        ),
+                      );
+                    },
+                  ),
                 ] else if (_tab == _WhiteboardTab.byAgent ||
                     _tab == _WhiteboardTab.byModel) ...[
                   Builder(
@@ -2030,8 +2149,8 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                       color: Color(0xff8a837b),
                                     ),
                                   )
-                                else
-                                  for (final d in colDesks.take(6))
+                                else ...[
+                                  for (final d in colDesks.take(12))
                                     Padding(
                                       padding: const EdgeInsets.only(bottom: 4),
                                       child: InkWell(
@@ -2084,6 +2203,19 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                         ),
                                       ),
                                     ),
+                                  if (colDesks.length > 12)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 2),
+                                      child: Text(
+                                        '+${colDesks.length - 12} more',
+                                        style: const TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: Color(0xffb5c2c4),
+                                        ),
+                                      ),
+                                    ),
+                                ],
                               ],
                             ),
                           ),
@@ -3217,6 +3349,18 @@ class _VirtualOfficePainter extends CustomPainter {
     }
   }
 
+  String _shortLabel(String raw, int maxLen) {
+    final trimmed = raw.trim();
+    final slash = trimmed.lastIndexOf('/');
+    final effective = (slash >= 0 && slash < trimmed.length - 1)
+        ? trimmed.substring(slash + 1).trim()
+        : trimmed;
+    final base = effective.isNotEmpty ? effective : trimmed;
+    if (base.length <= maxLen) return base;
+    if (maxLen <= 3) return base.substring(0, maxLen);
+    return '${base.substring(0, maxLen - 3)}...';
+  }
+
   void _paintDeskLabels(
     Canvas canvas,
     OfficeDeskNode desk,
@@ -3246,9 +3390,9 @@ class _VirtualOfficePainter extends CustomPainter {
             isPriority ||
             (labelDensity == OfficeLabelDensity.smart && zoomScale >= 1.35));
     if (showBubble) {
-      final bubbleAnchor = workerPos.translate(0, -29 + bob * 0.5);
-      final bw = desk.bubbleText!.length * 5.8 + 12.0;
-      const bh = 18.0;
+      final bubbleAnchor = workerPos.translate(0, -32 + bob * 0.5);
+      final bw = desk.bubbleText!.length * 7.6 + 16.0;
+      const bh = 24.0;
       final left = (bubbleAnchor.dx - bw / 2).clamp(6.0, 880.0 - bw - 6.0);
       final top = (bubbleAnchor.dy - bh).clamp(4.0, 560.0 - bh - 4.0);
       final bubbleRect = Rect.fromLTWH(left, top, bw, bh);
@@ -3266,7 +3410,7 @@ class _VirtualOfficePainter extends CustomPainter {
       }
     }
 
-    final tagCenter = center.translate(0, 31);
+    final tagCenter = center.translate(0, 34);
     final dotColor = isWaiting
         ? const Color(0xffffc857)
         : isError
@@ -3281,6 +3425,7 @@ class _VirtualOfficePainter extends CustomPainter {
           tagCenter,
           highlight: isSelected || isWaiting,
           accent: dotColor,
+          short: false,
         );
       case OfficeLabelDensity.minimal:
         if (isPriority) {
@@ -3295,14 +3440,16 @@ class _VirtualOfficePainter extends CustomPainter {
           _drawCollapsedStatusDot(canvas, tagCenter, dotColor);
         }
       case OfficeLabelDensity.smart:
-        final clipped = desk.label.length > 18
-            ? '${desk.label.substring(0, 15)}...'
-            : desk.label;
-        final bw = clipped.length * 5.8 + 12.0;
+        if (!isPriority && !isOfficeMoodActive(desk.mood) && zoomScale < 1.35) {
+          _drawCollapsedStatusDot(canvas, tagCenter, dotColor);
+          return;
+        }
+        final clipped = _shortLabel(desk.label, 18);
+        final bw = clipped.length * 7.8 + 16.0;
         final tagRect = Rect.fromCenter(
           center: tagCenter,
           width: bw,
-          height: 16.0,
+          height: 22.0,
         );
         if (isPriority || !occupied.any((r) => r.overlaps(tagRect))) {
           occupied.add(tagRect.inflate(2.0));
@@ -3315,7 +3462,7 @@ class _VirtualOfficePainter extends CustomPainter {
           );
         } else {
           occupied.add(
-            Rect.fromCenter(center: tagCenter, width: 10.0, height: 10.0),
+            Rect.fromCenter(center: tagCenter, width: 12.0, height: 12.0),
           );
           _drawCollapsedStatusDot(canvas, tagCenter, dotColor);
         }
@@ -3323,8 +3470,16 @@ class _VirtualOfficePainter extends CustomPainter {
   }
 
   void _drawCollapsedStatusDot(Canvas canvas, Offset center, Color dotColor) {
-    canvas.drawCircle(center, 4.0, Paint()..color = const Color(0xe011191b));
-    canvas.drawCircle(center, 2.8, Paint()..color = dotColor);
+    canvas.drawCircle(center, 5.5, Paint()..color = const Color(0xee0f171a));
+    canvas.drawCircle(
+      center,
+      5.5,
+      Paint()
+        ..color = const Color(0xff4a646a)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.1,
+    );
+    canvas.drawCircle(center, 3.6, Paint()..color = dotColor);
   }
 
   void _paintCharacterAvatar({
@@ -3388,37 +3543,41 @@ class _VirtualOfficePainter extends CustomPainter {
     required bool isError,
   }) {
     final bg = isWarning
-        ? const Color(0xff332711)
+        ? const Color(0xf538270a)
         : isError
-        ? const Color(0xff35191c)
-        : const Color(0xff1a282c);
+        ? const Color(0xf53a161a)
+        : const Color(0xf0111c20);
     final border = isWarning
-        ? const Color(0xffffc857)
+        ? const Color(0xffffd166)
         : isError
         ? const Color(0xffff7b72)
-        : const Color(0xff3d6166);
+        : const Color(0xff56989f);
     final fg = isWarning
-        ? const Color(0xffffe2a8)
+        ? const Color(0xfffff2c2)
         : isError
-        ? const Color(0xffffb4ae)
-        : const Color(0xffe6eded);
+        ? const Color(0xffffd6d2)
+        : const Color(0xffffffff);
 
     final painter = TextPainter(
       text: TextSpan(
         text: text,
-        style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w600, color: fg),
+        style: TextStyle(
+          fontSize: 13.0,
+          fontWeight: FontWeight.w700,
+          color: fg,
+        ),
       ),
       maxLines: 1,
       textDirection: TextDirection.ltr,
     )..layout();
 
-    final bw = painter.width + 12;
-    const bh = 18.0;
+    final bw = painter.width + 16;
+    const bh = 24.0;
     final left = (anchor.dx - bw / 2).clamp(6.0, 880.0 - bw - 6.0);
     final top = (anchor.dy - bh).clamp(4.0, 560.0 - bh - 4.0);
     final rrect = RRect.fromRectAndRadius(
       Rect.fromLTWH(left, top, bw, bh),
-      const Radius.circular(6),
+      const Radius.circular(7),
     );
     canvas.drawRRect(rrect, Paint()..color = bg);
     canvas.drawRRect(
@@ -3426,9 +3585,9 @@ class _VirtualOfficePainter extends CustomPainter {
       Paint()
         ..color = border
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.2,
+        ..strokeWidth = 1.4,
     );
-    painter.paint(canvas, Offset(left + 6, top + 3));
+    painter.paint(canvas, Offset(left + 8, top + (bh - painter.height) / 2));
   }
 
   void _drawNameTag(
@@ -3437,36 +3596,37 @@ class _VirtualOfficePainter extends CustomPainter {
     Offset center, {
     bool highlight = false,
     Color accent = const Color(0xff7fd1c7),
+    bool short = true,
   }) {
-    final clipped = label.length > 18 ? '${label.substring(0, 15)}...' : label;
+    final clipped = short
+        ? _shortLabel(label, 18)
+        : (label.length > 22 ? '${label.substring(0, 19)}...' : label);
     final painter = TextPainter(
       text: TextSpan(
         text: clipped,
         style: TextStyle(
-          fontSize: 9.5,
-          fontWeight: FontWeight.w600,
-          color: highlight ? const Color(0xffe6eded) : const Color(0xff9bb0b3),
+          fontSize: 13.5,
+          fontWeight: FontWeight.w700,
+          color: highlight ? const Color(0xffffffff) : const Color(0xfff0f5f5),
         ),
       ),
       maxLines: 1,
       textDirection: TextDirection.ltr,
     )..layout();
-    final bw = painter.width + 12;
-    const bh = 16.0;
+    final bw = painter.width + 16;
+    const bh = 22.0;
     final rrect = RRect.fromRectAndRadius(
       Rect.fromCenter(center: center, width: bw, height: bh),
-      const Radius.circular(5),
+      const Radius.circular(7),
     );
-    canvas.drawRRect(rrect, Paint()..color = const Color(0xe011191b));
-    if (highlight) {
-      canvas.drawRRect(
-        rrect,
-        Paint()
-          ..color = accent
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1,
-      );
-    }
+    canvas.drawRRect(rrect, Paint()..color = const Color(0xf00f171a));
+    canvas.drawRRect(
+      rrect,
+      Paint()
+        ..color = highlight ? accent : const Color(0xff4a646a)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.4,
+    );
     painter.paint(
       canvas,
       Offset(center.dx - painter.width / 2, center.dy - painter.height / 2),

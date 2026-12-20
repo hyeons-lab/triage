@@ -438,4 +438,62 @@ void main() {
       expect(find.text('1/2'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'Whiteboard Sessions tab filters and selects from 40+ sessions without truncation',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+      final labels = <String, String>{};
+      final telemetry = <SessionAgentTelemetryVm>[];
+      for (var i = 0; i < 40; i++) {
+        final id = 'sess-${i.toString().padLeft(2, '0')}';
+        labels[id] = 'triage / $id';
+        telemetry.add(
+          SessionAgentTelemetryVm(
+            sessionId: id,
+            agentKind: 'claude',
+            workState: 'idle',
+            lastEventMs: 1000 + i,
+          ),
+        );
+      }
+      store.dispatch(
+        AgentActivitySeeded(events: const [], telemetry: telemetry),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: labels,
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.text('Board'));
+      await tester.pump();
+      expect(find.text('Filter 40 sessions...'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), 'sess-00');
+      await tester.pump();
+      expect(find.text('triage / sess-00'), findsOneWidget);
+
+      await tester.tap(find.text('triage / sess-00'));
+      await tester.pump();
+      expect(store.value.selectedOfficeSessionId, 'sess-00');
+      expect(find.text('Clear Desk'), findsOneWidget);
+    },
+  );
 }
