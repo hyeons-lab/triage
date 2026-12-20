@@ -309,4 +309,59 @@ void main() {
       expect(find.text('Labels: All'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'VirtualOfficeView shows floor pagination chip for >9 sessions while keeping all sessions on Whiteboard',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+      final telemetry = <SessionAgentTelemetryVm>[
+        for (var i = 0; i < 15; i++)
+          SessionAgentTelemetryVm(
+            sessionId: 'sess-$i',
+            agentKind: 'claude',
+            model: 'claude-sonnet-4-6',
+            workState: i < 2 ? 'running_tool' : 'idle',
+            inputTokens: 1000,
+            outputTokens: 200,
+            lastEventMs: 1000 + i,
+          ),
+      ];
+      store.dispatch(
+        AgentActivitySeeded(events: const [], telemetry: telemetry),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.text('Floor 1/2'), findsOneWidget);
+      await tester.tap(find.text('Floor 1/2'));
+      await tester.pump();
+      expect(find.text('Floor 2/2'), findsOneWidget);
+
+      await tester.tap(find.text('Board'));
+      await tester.pump();
+      expect(find.text('claude (15)'), findsNothing);
+      await tester.tap(find.text('By Agent'));
+      await tester.pump();
+      expect(find.text('claude (15)'), findsOneWidget);
+    },
+  );
 }

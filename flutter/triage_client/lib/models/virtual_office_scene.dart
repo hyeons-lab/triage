@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/state/agent_activity_store.dart';
 
+const int kMaxOfficeFloorDesks = 9;
+
 enum OfficeSkyPhase { dawn, day, sunset, night }
 
 enum OfficeToolVisualKind { read, edit, execute, search, think, other }
@@ -167,15 +169,31 @@ class VirtualOfficeScene {
     required this.residents,
     required this.whiteboard,
     this.selectedSessionId,
-  });
+    List<OfficeDeskNode>? allDesks,
+    this.floorPage = 0,
+    this.floorCount = 1,
+  }) : _allDesks = allDesks;
 
   final OfficeSkyPhase skyPhase;
   final int clockHour;
   final int clockMinute;
   final List<OfficeDeskNode> desks;
+  final List<OfficeDeskNode>? _allDesks;
   final List<OfficeResidentNode> residents;
   final OfficeWhiteboardData whiteboard;
   final String? selectedSessionId;
+  final int floorPage;
+  final int floorCount;
+
+  List<OfficeDeskNode> get allDesks => _allDesks ?? desks;
+
+  int get overflowDeskCount => math.max(0, allDesks.length - desks.length);
+
+  int? floorPageForSession(String sessionId) {
+    final idx = allDesks.indexWhere((d) => d.sessionId == sessionId);
+    if (idx < 0) return null;
+    return idx ~/ kMaxOfficeFloorDesks;
+  }
 
   String get formattedClock12h {
     final h12 = clockHour % 12 == 0 ? 12 : clockHour % 12;
@@ -187,7 +205,7 @@ class VirtualOfficeScene {
   OfficeDeskNode? get selectedDesk {
     final target = selectedSessionId;
     if (target == null) return null;
-    for (final desk in desks) {
+    for (final desk in allDesks) {
       if (desk.sessionId == target) return desk;
     }
     return null;
@@ -378,18 +396,27 @@ String? _deriveBubbleText(
   }
 }
 
+int _deskMoodPriority(OfficeWorkerMood mood) {
+  return switch (mood) {
+    OfficeWorkerMood.waitingApproval => 0,
+    OfficeWorkerMood.errorSpark => 1,
+    OfficeWorkerMood.typing || OfficeWorkerMood.thinking => 2,
+    OfficeWorkerMood.completed || OfficeWorkerMood.napping => 3,
+  };
+}
+
 List<Offset> _computeDeskSlots(int count) {
   if (count <= 0) return const [];
   final cols = count <= 2
       ? math.max(1, count)
-      : count <= 6
+      : count <= 4
       ? 2
       : 3;
   final rows = (count / cols).ceil();
-  const minX = 0.37;
-  const maxX = 0.87;
+  const minX = 0.34;
+  const maxX = 0.80;
   const minY = 0.36;
-  const maxY = 0.83;
+  const maxY = 0.82;
 
   final slots = <Offset>[];
   for (var i = 0; i < count; i++) {
@@ -397,10 +424,10 @@ List<Offset> _computeDeskSlots(int count) {
     final col = i % cols;
     final xFrac = cols == 1 ? 0.5 : col / (cols - 1);
     final yFrac = rows == 1 ? 0.45 : row / (rows - 1);
-    // Subtle isometric stagger across rows so overlapping depth reads clearly.
-    final stagger = (row.isOdd && cols > 1) ? 0.035 : -0.02;
-    final x = (minX + (maxX - minX) * xFrac + stagger).clamp(0.32, 0.90);
-    final y = (minY + (maxY - minY) * yFrac).clamp(0.33, 0.86);
+    // Slight stagger only on 2-column layouts so 3x3 columns keep clear aisles.
+    final stagger = cols == 2 ? (row.isOdd ? 0.015 : -0.015) : 0.0;
+    final x = (minX + (maxX - minX) * xFrac + stagger).clamp(0.32, 0.82);
+    final y = (minY + (maxY - minY) * yFrac).clamp(0.34, 0.84);
     slots.add(Offset(x, y));
   }
   return slots;
@@ -412,6 +439,7 @@ VirtualOfficeScene buildVirtualOfficeScene({
   required DateTime now,
   bool showAmbientLife = true,
   int? clockOverrideMinutes,
+  int floorPage = 0,
 }) {
   final eventsBySession = <String, List<AgentActivityEventVm>>{};
   for (final event in state.events) {
@@ -435,28 +463,78 @@ VirtualOfficeScene buildVirtualOfficeScene({
         ),
       );
     }
-    telemetryList.sort((a, b) => b.lastEventMs.compareTo(a.lastEventMs));
   }
 
-  final deskSlots = _computeDeskSlots(telemetryList.length);
-  var waitingSlotIndex = 0;
-  final desks = <OfficeDeskNode>[];
+  final prioritized =
+      <
+          ({
+            SessionAgentTelemetryVm item,
+            List<AgentActivityEventVm> recent,
+            OfficeWorkerMood mood,
+            int priority,
+          })
+        >[
+          for (final item in telemetryList)
+            () {
+              final recent =
+                  eventsBySession[item.sessionId] ??
+                  const <AgentActivityEventVm>[];
+              final mood = _deriveWorkerMood(item, recent);
+              return (
+                item: item,
+                recent: recent,
+                mood: mood,
+                priority: _deskMoodPriority(mood),
+              );
+            }(),
+        ]
+        ..sort((a, b) {
+          final byPriority = a.priority.compareTo(b.priority);
+          if (byPriority != 0) return byPriority;
+          final byTime = b.item.lastEventMs.compareTo(a.item.lastEventMs);
+          if (byTime != 0) return byTime;
+          return a.item.sessionId.compareTo(b.item.sessionId);
+        });
 
-  for (var i = 0; i < telemetryList.length; i++) {
-    final item = telemetryList[i];
-    final recent =
-        eventsBySession[item.sessionId] ?? const <AgentActivityEventVm>[];
-    final deskPos = deskSlots[i];
-    final mood = _deriveWorkerMood(item, recent);
+  final floorCount = prioritized.isEmpty
+      ? 1
+      : ((prioritized.length + kMaxOfficeFloorDesks - 1) ~/
+            kMaxOfficeFloorDesks);
+  final resolvedFloorPage = floorPage.clamp(0, floorCount - 1);
+  final pageStart = resolvedFloorPage * kMaxOfficeFloorDesks;
+  final pageEnd = math.min(
+    prioritized.length,
+    pageStart + kMaxOfficeFloorDesks,
+  );
+  final pageSlots = _computeDeskSlots(math.max(0, pageEnd - pageStart));
+
+  var waitingSlotIndex = 0;
+  final allDesks = <OfficeDeskNode>[];
+  final visibleDesks = <OfficeDeskNode>[];
+
+  for (var i = 0; i < prioritized.length; i++) {
+    final entry = prioritized[i];
+    final item = entry.item;
+    final recent = entry.recent;
+    final mood = entry.mood;
+    final onCurrentFloor = i >= pageStart && i < pageEnd;
+    final deskPos = onCurrentFloor
+        ? pageSlots[i - pageStart]
+        : const Offset(0.57, 0.57);
     final isWaiting = mood == OfficeWorkerMood.waitingApproval;
-    final workerPos = isWaiting
-        ? Offset(
-            0.225 + (waitingSlotIndex % 2) * 0.045,
-            (0.60 + (waitingSlotIndex ~/ 2) * 0.095).clamp(0.58, 0.86),
-          )
-        : Offset(deskPos.dx, (deskPos.dy + 0.068).clamp(0.35, 0.90));
-    if (isWaiting) {
-      waitingSlotIndex++;
+    final Offset workerPos;
+    if (onCurrentFloor) {
+      if (isWaiting) {
+        workerPos = Offset(
+          0.15 + (waitingSlotIndex % 3) * 0.055,
+          (0.56 + ((waitingSlotIndex ~/ 3) % 3) * 0.11).clamp(0.54, 0.84),
+        );
+        waitingSlotIndex++;
+      } else {
+        workerPos = Offset(deskPos.dx, (deskPos.dy + 0.068).clamp(0.35, 0.90));
+      }
+    } else {
+      workerPos = deskPos;
     }
 
     final rawLabel = sessionLabelsById[item.sessionId];
@@ -465,40 +543,42 @@ VirtualOfficeScene buildVirtualOfficeScene({
         : item.sessionId;
     final fill = item.contextFillFraction;
 
-    desks.add(
-      OfficeDeskNode(
-        sessionId: item.sessionId,
-        label: label,
-        agentKind: item.agentKind,
-        model: item.model,
-        workState: item.workState,
-        mood: mood,
-        toolKind: classifyOfficeTool(item.currentTool),
-        currentTool: item.currentTool,
-        pendingApprovalReason: item.pendingApprovalReason,
-        bubbleText: _deriveBubbleText(item, mood, recent),
-        contextFillFraction: fill,
-        monitorCount: monitorCountForContextFill(fill),
-        totalTokens: item.totalTokens,
-        estimatedCostUsdMicros: item.estimatedCostUsdMicros,
-        inputTokens: item.inputTokens,
-        outputTokens: item.outputTokens,
-        cacheReadTokens: item.cacheReadTokens,
-        cacheCreationTokens: item.cacheCreationTokens,
-        lastEventMs: item.lastEventMs,
-        contextUsedTokens: item.contextUsedTokens,
-        contextWindowTokens: item.contextWindowTokens,
-        activeSubagents: item.activeSubagents,
-        deskPosition: deskPos,
-        workerPosition: workerPos,
-        isSelected: state.selectedOfficeSessionId == item.sessionId,
-        recentEvents: List<AgentActivityEventVm>.unmodifiable(recent),
-      ),
+    final node = OfficeDeskNode(
+      sessionId: item.sessionId,
+      label: label,
+      agentKind: item.agentKind,
+      model: item.model,
+      workState: item.workState,
+      mood: mood,
+      toolKind: classifyOfficeTool(item.currentTool),
+      currentTool: item.currentTool,
+      pendingApprovalReason: item.pendingApprovalReason,
+      bubbleText: _deriveBubbleText(item, mood, recent),
+      contextFillFraction: fill,
+      monitorCount: monitorCountForContextFill(fill),
+      totalTokens: item.totalTokens,
+      estimatedCostUsdMicros: item.estimatedCostUsdMicros,
+      inputTokens: item.inputTokens,
+      outputTokens: item.outputTokens,
+      cacheReadTokens: item.cacheReadTokens,
+      cacheCreationTokens: item.cacheCreationTokens,
+      lastEventMs: item.lastEventMs,
+      contextUsedTokens: item.contextUsedTokens,
+      contextWindowTokens: item.contextWindowTokens,
+      activeSubagents: item.activeSubagents,
+      deskPosition: deskPos,
+      workerPosition: workerPos,
+      isSelected: state.selectedOfficeSessionId == item.sessionId,
+      recentEvents: List<AgentActivityEventVm>.unmodifiable(recent),
     );
+    allDesks.add(node);
+    if (onCurrentFloor) {
+      visibleDesks.add(node);
+    }
   }
 
   final residents = <OfficeResidentNode>[];
-  if (showAmbientLife && desks.length < 3) {
+  if (showAmbientLife && visibleDesks.length < 3) {
     residents.add(
       const OfficeResidentNode(
         id: 'resident-coffee',
@@ -508,7 +588,7 @@ VirtualOfficeScene buildVirtualOfficeScene({
         activityLabel: 'brewing coffee',
       ),
     );
-    if (desks.length < 2) {
+    if (visibleDesks.length < 2) {
       residents.add(
         const OfficeResidentNode(
           id: 'resident-board',
@@ -547,7 +627,10 @@ VirtualOfficeScene buildVirtualOfficeScene({
     skyPhase: skyPhaseForHour(resolvedHour),
     clockHour: resolvedHour,
     clockMinute: resolvedMinute,
-    desks: List<OfficeDeskNode>.unmodifiable(desks),
+    desks: List<OfficeDeskNode>.unmodifiable(visibleDesks),
+    allDesks: List<OfficeDeskNode>.unmodifiable(allDesks),
+    floorPage: resolvedFloorPage,
+    floorCount: floorCount,
     residents: List<OfficeResidentNode>.unmodifiable(residents),
     whiteboard: OfficeWhiteboardData(
       activeAgents: state.activeAgentCount,

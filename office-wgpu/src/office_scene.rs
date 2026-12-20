@@ -884,7 +884,7 @@ impl OfficeSceneGraph {
             }
         }
 
-        for desk in &world.desks {
+        for (desk_index, desk) in world.desks.iter().enumerate() {
             let needs_rebuild = self
                 .desks
                 .get(&desk.data.session_id)
@@ -898,7 +898,14 @@ impl OfficeSceneGraph {
                 .entry(desk.data.session_id.clone())
                 .or_insert_with(|| spawn_desk_rig(&mut self.engine, &self.assets, desk));
 
-            update_desk_rig(&mut self.engine, &self.assets, rig, desk, world.elapsed);
+            update_desk_rig(
+                &mut self.engine,
+                &self.assets,
+                rig,
+                desk,
+                desk_index,
+                world.elapsed,
+            );
         }
 
         // Pool up to 3 desk PointLights over selected or waiting desks.
@@ -3320,13 +3327,17 @@ fn update_desk_rig(
     assets: &SharedAssets,
     rig: &mut DeskRig,
     desk: &DeskEntity,
+    desk_index: usize,
     elapsed: f32,
 ) {
     let is_waiting = desk.data.mood == WorkerMood::WaitingApproval;
     let is_selected = desk.data.is_selected;
 
+    // Tiny deterministic vertical offset guarantees distinct Y planes so coplanar
+    // desk surfaces (halo pads, tabletops) never z-fight.
+    let y_micro_offset = (desk_index % 12) as f32 * 0.0006;
     if let Ok(mut lt) = engine.world.get::<&mut LocalTransform>(rig.root) {
-        lt.translation = desk.desk_world;
+        lt.translation = desk.desk_world + Vec3::new(0.0, y_micro_offset, 0.0);
     }
 
     let show_halo = is_selected || is_waiting;

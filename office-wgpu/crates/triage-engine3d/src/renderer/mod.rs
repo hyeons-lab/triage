@@ -174,7 +174,7 @@ impl EngineRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState {
                     constant: 2,
-                    slope_scale: 2.0,
+                    slope_scale: 2.5,
                     clamp: 0.0,
                 },
             }),
@@ -375,7 +375,16 @@ impl EngineRenderer {
             light_view_proj: light_vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
             sun_dir_intensity: [sun_dir.x, sun_dir.y, sun_dir.z, rig.sun.intensity],
-            sun_color_bias: [rig.sun.color[0], rig.sun.color[1], rig.sun.color[2], 0.0025],
+            sun_color_bias: [
+                rig.sun.color[0],
+                rig.sun.color[1],
+                rig.sun.color[2],
+                if cfg!(target_os = "android") {
+                    0.0035
+                } else {
+                    0.0025
+                },
+            ],
             ambient_sky_intensity: [
                 rig.ambient.sky_color[0],
                 rig.ambient.sky_color[1],

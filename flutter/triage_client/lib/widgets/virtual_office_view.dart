@@ -56,6 +56,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
   int _cameraResetToken = 0;
   String? _focusTargetId;
   int _focusToken = 0;
+  int _floorPage = 0;
 
   bool _canAttempt3d() {
     if (widget.enable3d == false || _native3dUnavailable) {
@@ -178,6 +179,13 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
     });
   }
 
+  void _jumpToSessionFloor(VirtualOfficeScene scene, String sessionId) {
+    final targetPage = scene.floorPageForSession(sessionId);
+    if (targetPage != null && targetPage != _floorPage && mounted) {
+      setState(() => _floorPage = targetPage);
+    }
+  }
+
   void _handle3dSelect(String? id) {
     if (id == kOfficeWhiteboardHitId) {
       widget.store.dispatch(const AgentOfficeSessionSelected(null));
@@ -263,9 +271,10 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
           now: now,
           showAmbientLife: _showAmbientLife,
           clockOverrideMinutes: _clockOverrideMinutes,
+          floorPage: _floorPage,
         );
         final selectedDesk = scene.selectedDesk;
-        final waitingDesk = scene.desks
+        final waitingDesk = scene.allDesks
             .where((d) => d.mood == OfficeWorkerMood.waitingApproval)
             .firstOrNull;
         final canUse3d = _canAttempt3d();
@@ -412,6 +421,19 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                                 active: _weather != OfficeWeather.clear,
                                 onTap: () =>
                                     setState(() => _weather = _weather.next),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            if (scene.floorCount > 1) ...[
+                              _OfficeOverlayChip(
+                                icon: Icons.layers_outlined,
+                                label:
+                                    'Floor ${scene.floorPage + 1}/${scene.floorCount}',
+                                active: scene.floorPage > 0,
+                                onTap: () => setState(
+                                  () => _floorPage =
+                                      (scene.floorPage + 1) % scene.floorCount,
+                                ),
                               ),
                               const SizedBox(width: 6),
                             ],
@@ -570,7 +592,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                       ),
                     ),
                   if (_showLiveTicker &&
-                      (state.events.isNotEmpty || scene.desks.isNotEmpty))
+                      (state.events.isNotEmpty || scene.allDesks.isNotEmpty))
                     Positioned(
                       top: tickerTop,
                       left: 12,
@@ -586,6 +608,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                           ),
                           onSelectSession: (sessionId) {
                             setState(() => _showWhiteboardCard = false);
+                            _jumpToSessionFloor(scene, sessionId);
                             _focusCameraOn(sessionId);
                             widget.store.dispatch(
                               AgentOfficeSessionSelected(sessionId),
@@ -594,7 +617,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                         ),
                       ),
                     ),
-                  if (scene.desks.isEmpty && !_showWhiteboardCard)
+                  if (scene.allDesks.isEmpty && !_showWhiteboardCard)
                     Positioned(
                       left: 12,
                       bottom: 12,
@@ -627,6 +650,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                         waitingCount: scene.whiteboard.waitingApprovals,
                         firstSessionLabel: waitingDesk.label,
                         onSelectWaiting: () {
+                          _jumpToSessionFloor(scene, waitingDesk.sessionId);
                           _focusCameraOn(waitingDesk.sessionId);
                           widget.store.dispatch(
                             AgentOfficeSessionSelected(waitingDesk.sessionId),
@@ -695,6 +719,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                                 setState(() => _showWhiteboardCard = false),
                             onSelectDesk: (sessionId) {
                               setState(() => _showWhiteboardCard = false);
+                              _jumpToSessionFloor(scene, sessionId);
                               _focusCameraOn(sessionId);
                               widget.store.dispatch(
                                 AgentOfficeSessionSelected(sessionId),
@@ -1445,7 +1470,7 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
     String Function(OfficeDeskNode d) keyOf,
   ) {
     final map = <String, ({int count, int tokens, int costMicros})>{};
-    for (final d in widget.scene.desks) {
+    for (final d in widget.scene.allDesks) {
       final k = keyOf(d);
       final prev = map[k] ?? (count: 0, tokens: 0, costMicros: 0);
       map[k] = (
@@ -1469,7 +1494,7 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
   @override
   Widget build(BuildContext context) {
     final wb = widget.scene.whiteboard;
-    final desks = widget.scene.desks;
+    final desks = widget.scene.allDesks;
     final maxDeskTok = desks.fold<int>(1, (m, d) => math.max(m, d.totalTokens));
 
     return Material(
