@@ -123,6 +123,46 @@ pub fn is_read_only_tool(raw: &str) -> bool {
         "todowrite",
         "task_boundary",
         "taskboundary",
+        // Planning, lifecycle, and structured output tools.
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "structured_output",
+        "submit_result",
+        "submit_reminder_decision",
+        "nothing_to_do",
+        // Subagent, swarm, workflow, and task coordination tools.
+        "agent",
+        "swarm",
+        "workflow",
+        "run_workflow",
+        "subagent_handback",
+        "monitor",
+        "schedule_wakeup",
+        "list_agents",
+        "list_peer_sessions",
+        "read_notifications",
+        "list_resources",
+        "read_resource",
+        // Triage MCP read and coordination tools (matched after mcp__triage__ stripping).
+        "chat_identity",
+        "chat_channels",
+        "chat_read",
+        "chat_wait",
+        "chat_search",
+        "chat_send",
+        "chat_signal",
+        "list_sessions",
+        "snapshot_session",
+        "styled_rows",
+        "receive_session_messages",
+        "wait_for_session_message",
+        "wait_for_sessions",
+        "ack_session_messages",
+        "list_templates",
+        "list_hosts",
+        "list_worker_profiles",
+        "list_worker_groups",
+        "get_worker_group",
     ];
     tool_list_matches(name, READ_ONLY_TOOLS)
 }
@@ -5580,5 +5620,56 @@ mod tests {
             tokenize_words(r"cargo check --target-dir=.\target\win"),
             vec!["cargo", "check", r"--target-dir=.\target\win"]
         );
+    }
+
+    #[test]
+    fn agent_coordination_and_lifecycle_tools_are_allowed() {
+        let rules = JudgeRules::new(&JudgeConfig::default());
+        let allowed_tools = [
+            "swarm",
+            "exit_plan_mode",
+            "enter_plan_mode",
+            "StructuredOutput",
+            "Monitor",
+            "SubagentHandback",
+            "Agent",
+            "Workflow",
+            "ScheduleWakeup",
+            "ReadNotifications",
+            "mcp__triage__chat_send",
+            "mcp__triage__list_worker_profiles",
+        ];
+        for tool in allowed_tools {
+            let verdict = rules
+                .evaluate(&JudgeRequest {
+                    session_id: crate::session::SessionId::default(),
+                    tool_name: tool.to_string(),
+                    command_line: None,
+                    path: None,
+                    cwd: None,
+                })
+                .expect("tool should produce verdict");
+            assert_eq!(
+                verdict.decision,
+                JudgeDecision::Allow,
+                "expected allow for {tool}, got {verdict:?}"
+            );
+        }
+
+        for unknown in ["TaskStop", "browser_navigate", "mcp__external__delete_repo"] {
+            let verdict = rules
+                .evaluate(&JudgeRequest {
+                    session_id: crate::session::SessionId::default(),
+                    tool_name: unknown.to_string(),
+                    command_line: None,
+                    path: None,
+                    cwd: None,
+                })
+                .expect("unknown tool should produce fallback verdict");
+            assert!(
+                verdict.is_unjudged_tool(),
+                "expected unjudged fallback verdict for {unknown}, got {verdict:?}"
+            );
+        }
     }
 }

@@ -226,6 +226,7 @@ impl ActivityHub {
             .map(|s| sanitize_activity_text(s, 140))
             .filter(|s| !s.is_empty());
         let is_blocking_ask = verdict.decision == JudgeDecision::Ask
+            && !verdict.is_unjudged_tool()
             && (!verdict.reason.starts_with("judging is disabled")
                 && !verdict.reason.starts_with("judging is off"));
 
@@ -1265,5 +1266,28 @@ mod tests {
         assert_eq!(codex_tels[0].output_tokens, 500);
         assert_eq!(codex_tels[0].context_used_tokens, 2000);
         let _ = std::fs::remove_file(&codex_path);
+    }
+
+    #[test]
+    fn unjudged_tool_fallback_does_not_mark_waiting_approval() {
+        let mut hub = ActivityHub::default();
+        let req = JudgeRequest {
+            session_id: sid("s-unjudged"),
+            tool_name: "future_tool".to_string(),
+            command_line: None,
+            path: None,
+            cwd: None,
+        };
+        let verdict = JudgeVerdict::fallback("tool future_tool is not judged");
+        let (ev, tel) = hub.record_judge_verdict(
+            sid("s-unjudged"),
+            Some(AgentKind::Antigravity),
+            &req,
+            &verdict,
+            1000,
+        );
+        assert_eq!(ev.kind, AgentActivityKind::ToolUse);
+        assert_eq!(tel.work_state, AgentWorkState::RunningTool);
+        assert_eq!(tel.pending_approval_reason, None);
     }
 }
