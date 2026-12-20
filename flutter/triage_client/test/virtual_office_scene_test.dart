@@ -302,6 +302,31 @@ void main() {
       expect(pagedMobile.desks.length, 4);
       expect(pagedMobile.floorCount, 24);
       expect(pagedMobile.floorPageForSession('s-00'), 23);
+
+      final labeled = buildVirtualOfficeScene(
+        state: const AgentActivityState(
+          telemetryBySession: {
+            'session-1': SessionAgentTelemetryVm(
+              sessionId: 'session-1',
+              agentKind: 'claude',
+              workState: 'thinking',
+              lastEventMs: 2000,
+            ),
+            'ext-uuid-2': SessionAgentTelemetryVm(
+              sessionId: 'ext-uuid-2',
+              agentKind: 'antigravity',
+              workState: 'thinking',
+              lastEventMs: 1000,
+            ),
+          },
+        ),
+        sessionLabelsById: const {'session-1': 'triage / main'},
+        now: DateTime(2026, 12, 16, 14, 0),
+      );
+      expect(labeled.allDesks.first.sessionId, 'session-1');
+      expect(labeled.allDesks.first.hasTerminalSession, isTrue);
+      expect(labeled.allDesks.last.sessionId, 'ext-uuid-2');
+      expect(labeled.allDesks.last.hasTerminalSession, isFalse);
     },
   );
 }

@@ -48,6 +48,7 @@ class OfficeDeskNode {
     required this.deskPosition,
     required this.workerPosition,
     required this.isSelected,
+    this.hasTerminalSession = true,
     this.recentEvents = const <AgentActivityEventVm>[],
   });
 
@@ -76,6 +77,7 @@ class OfficeDeskNode {
   final Offset deskPosition;
   final Offset workerPosition;
   final bool isSelected;
+  final bool hasTerminalSession;
   final List<AgentActivityEventVm> recentEvents;
 
   String get statusSubtext {
@@ -609,6 +611,7 @@ VirtualOfficeScene buildVirtualOfficeScene({
       deskPosition: deskPos,
       workerPosition: workerPos,
       isSelected: state.selectedOfficeSessionId == item.sessionId,
+      hasTerminalSession: sessionLabelsById.containsKey(item.sessionId),
       recentEvents: List<AgentActivityEventVm>.unmodifiable(recent),
     );
     allDesks.add(node);

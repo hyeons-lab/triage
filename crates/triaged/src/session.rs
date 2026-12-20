@@ -2214,7 +2214,15 @@ impl SessionManager {
     /// Emits one structured event per decision. That log is the audit trail for
     /// everything auto-approved on the user's behalf, so it is deliberately at
     /// `info` and carries the command verbatim.
-    pub fn judge_tool_call(&self, request: triage_core::judge::JudgeRequest) -> JudgeVerdict {
+    pub fn judge_tool_call(&self, mut request: triage_core::judge::JudgeRequest) -> JudgeVerdict {
+        let (resolved_session_id, resolved_agent_kind) = match self
+            .resolve_session_for_hook(Some(request.session_id.as_str()), request.cwd.as_deref())
+        {
+            Some((sid, kind)) => (sid, kind),
+            None => (request.session_id.clone(), None),
+        };
+        request.session_id = resolved_session_id;
+
         let verdict = self.decide_tool_call(&request);
         let record = triage_core::judge::JudgeRecord {
             timestamp: current_iso8601_timestamp(),
@@ -2260,12 +2268,11 @@ impl SessionManager {
             }
         }
 
-        let agent_kind = self.agent_kind_for_session(&request.session_id);
         let (ev, tel) = {
             let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
             hub.record_judge_verdict(
                 request.session_id.clone(),
-                agent_kind,
+                resolved_agent_kind,
                 &request,
                 &verdict,
                 now_unix_millis(),
@@ -2286,18 +2293,6 @@ impl SessionManager {
         }
         for item in telemetry {
             self.broadcast_global(ServerMessage::AgentTelemetryUpdated { telemetry: item });
-        }
-    }
-
-    fn agent_kind_for_session(&self, session_id: &SessionId) -> Option<AgentKind> {
-        let sessions = self.sessions().ok()?;
-        match sessions.get(session_id) {
-            Some(ManagedSession::Live { agent, .. }) => agent.as_ref().map(|a| a.kind),
-            Some(ManagedSession::Historical { session, .. })
-            | Some(ManagedSession::Restoring { session, .. }) => {
-                session.persisted.agent.as_ref().map(|a| a.kind)
-            }
-            None => None,
         }
     }
 
@@ -2377,8 +2372,19 @@ impl SessionManager {
     }
 
     pub fn report_agent_hook_event(&self, report: triage_core::activity::AgentHookEventReport) {
-        let Some((session_id, agent_kind)) =
-            self.resolve_session_for_hook(report.session_id.as_deref(), report.cwd.as_deref())
+        let Some((session_id, agent_kind)) = self
+            .resolve_session_for_hook(report.session_id.as_deref(), report.cwd.as_deref())
+            .or_else(|| {
+                // Keep truly external sessions updated across PostToolUse/Stop
+                // hooks so desks opened by PreToolUse do not stall.
+                report
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| SessionId::new(s).ok())
+                    .map(|sid| (sid, None))
+            })
         else {
             return;
         };
@@ -17306,6 +17312,78 @@ mod tests {
             verdict_off.source,
             triage_core::judge::JudgeSource::Fallback
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn judge_tool_call_resolves_external_uuid_via_unique_live_cwd() {
+        let manager = SessionManager::new(SessionManagerConfig::new(unique_log_dir()));
+        manager.start_judge(triage_core::config::JudgeConfig {
+            default_enabled_per_session: true,
+            ..triage_core::config::JudgeConfig::default()
+        });
+        let session_cwd = unique_log_dir();
+        std::fs::create_dir_all(&session_cwd).expect("create temp cwd");
+        let mut launch = StartSessionRequest::new(long_running_shell_command());
+        launch.cwd = Some(session_cwd.clone());
+        let session_id = manager.start_session(launch).expect("start session");
+        manager
+            .set_session_judge_policy(session_id.clone(), Some(false))
+            .expect("pin judge off for live session");
+
+        let conversation_uuid = SessionId::new("8547bc92-bc80-49cc-ae3c-d0179c801b57").unwrap();
+        let verdict = manager.judge_tool_call(triage_core::judge::JudgeRequest {
+            session_id: conversation_uuid.clone(),
+            tool_name: "run_command".to_string(),
+            command_line: Some("ls".to_string()),
+            path: None,
+            cwd: Some(session_cwd.to_string_lossy().into_owned()),
+        });
+        assert_eq!(verdict.decision, triage_core::judge::JudgeDecision::Ask);
+        assert_eq!(verdict.source, triage_core::judge::JudgeSource::Fallback);
+
+        let telemetry = manager.list_agent_telemetry().expect("list telemetry");
+        assert!(telemetry.iter().any(|t| t.session_id == session_id));
+        assert!(!telemetry.iter().any(|t| t.session_id == conversation_uuid));
+        let _ = std::fs::remove_dir_all(&session_cwd);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn external_session_receives_judge_and_lifecycle_hook_updates() {
+        let (manager, _live_session) = manager_with_judge(true);
+        let external_sid = SessionId::new("ext-conv-42").expect("valid external sid");
+        let verdict = manager.judge_tool_call(triage_core::judge::JudgeRequest {
+            session_id: external_sid.clone(),
+            tool_name: "run_command".to_string(),
+            command_line: Some("ls".to_string()),
+            path: None,
+            cwd: None,
+        });
+        assert_eq!(verdict.decision, triage_core::judge::JudgeDecision::Allow);
+
+        manager.report_agent_hook_event(triage_core::activity::AgentHookEventReport {
+            session_id: Some(external_sid.as_str().to_string()),
+            hook_event: "Stop".to_string(),
+            agent_format: "claude".to_string(),
+            tool_name: None,
+            command_line: None,
+            path: None,
+            cwd: None,
+            subagent_name: None,
+            message: Some("Done".to_string()),
+        });
+
+        let telemetry = manager.list_agent_telemetry().expect("list telemetry");
+        let ext = telemetry
+            .iter()
+            .find(|t| t.session_id == external_sid)
+            .expect("external telemetry row");
+        assert_eq!(
+            ext.work_state,
+            triage_core::activity::AgentWorkState::Completed
+        );
+        assert_eq!(ext.agent_kind, Some(triage_core::agent::AgentKind::Claude));
     }
 
     #[test]

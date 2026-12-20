@@ -496,4 +496,66 @@ void main() {
       expect(find.text('Clear Desk'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'External desks disable terminal jump and show link_off icon on Whiteboard',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+      store.dispatch(
+        const AgentActivitySeeded(
+          events: [],
+          telemetry: [
+            SessionAgentTelemetryVm(
+              sessionId: 'session-1',
+              agentKind: 'claude',
+              workState: 'running_tool',
+              lastEventMs: 2000,
+            ),
+            SessionAgentTelemetryVm(
+              sessionId: 'ext-uuid-2',
+              agentKind: 'antigravity',
+              workState: 'running_tool',
+              lastEventMs: 1000,
+            ),
+          ],
+        ),
+      );
+      store.dispatch(const AgentOfficeSessionSelected('ext-uuid-2'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {'session-1': 'triage / main'},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final extBtnFinder = find.widgetWithText(
+        FilledButton,
+        'External session',
+      );
+      expect(extBtnFinder, findsOneWidget);
+      final extBtn = tester.widget<FilledButton>(extBtnFinder);
+      expect(extBtn.onPressed, isNull);
+      expect(find.text('Jump to Terminal'), findsNothing);
+
+      await tester.tap(find.text('Board'));
+      await tester.pump();
+      expect(find.byIcon(Icons.open_in_new), findsOneWidget);
+      expect(find.byIcon(Icons.link_off), findsOneWidget);
+    },
+  );
 }

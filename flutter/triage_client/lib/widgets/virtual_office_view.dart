@@ -723,11 +723,24 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                               AgentOfficeSessionSelected(waitingDesk.sessionId),
                             );
                           },
-                          onReviewNow: () => widget.store.dispatch(
-                            AgentActivityJumpToSessionRequested(
-                              waitingDesk.sessionId,
-                            ),
-                          ),
+                          onReviewNow: waitingDesk.hasTerminalSession
+                              ? () => widget.store.dispatch(
+                                  AgentActivityJumpToSessionRequested(
+                                    waitingDesk.sessionId,
+                                  ),
+                                )
+                              : () {
+                                  _jumpToSessionFloor(
+                                    scene,
+                                    waitingDesk.sessionId,
+                                  );
+                                  _focusCameraOn(waitingDesk.sessionId);
+                                  widget.store.dispatch(
+                                    AgentOfficeSessionSelected(
+                                      waitingDesk.sessionId,
+                                    ),
+                                  );
+                                },
                         ),
                       ),
                     ),
@@ -1491,29 +1504,52 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                         ),
                       ),
                     ),
-                    FilledButton.tonal(
-                      style: FilledButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        backgroundColor: isWaiting
-                            ? const Color(0xffffc857)
-                            : const Color(0xff253b40),
-                        foregroundColor: isWaiting
-                            ? Colors.black
-                            : const Color(0xffffffff),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 5,
-                        ),
-                      ),
-                      onPressed: widget.onJumpToSession,
-                      child: Text(
-                        isWaiting ? 'Review Approval' : 'Jump to Terminal',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
+                    desk.hasTerminalSession
+                        ? FilledButton.tonal(
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              backgroundColor: isWaiting
+                                  ? const Color(0xffffc857)
+                                  : const Color(0xff253b40),
+                              foregroundColor: isWaiting
+                                  ? Colors.black
+                                  : const Color(0xffffffff),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 5,
+                              ),
+                            ),
+                            onPressed: widget.onJumpToSession,
+                            child: Text(
+                              isWaiting
+                                  ? 'Review Approval'
+                                  : 'Jump to Terminal',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          )
+                        : Tooltip(
+                            message: 'Running outside a Triage terminal',
+                            child: FilledButton.tonal(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                              ),
+                              onPressed: null,
+                              child: const Text(
+                                'External session',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
                   ],
                 ),
               ),
@@ -1961,16 +1997,30 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                         ),
                                       ),
                                       const SizedBox(width: 6),
-                                      GestureDetector(
-                                        onTap: () => widget.onJumpToSession(
-                                          desk.sessionId,
-                                        ),
-                                        child: const Icon(
-                                          Icons.open_in_new,
-                                          size: 14,
-                                          color: Color(0xff7fd1c7),
-                                        ),
-                                      ),
+                                      desk.hasTerminalSession
+                                          ? Tooltip(
+                                              message: 'Jump to Terminal',
+                                              child: GestureDetector(
+                                                onTap: () =>
+                                                    widget.onJumpToSession(
+                                                      desk.sessionId,
+                                                    ),
+                                                child: const Icon(
+                                                  Icons.open_in_new,
+                                                  size: 14,
+                                                  color: Color(0xff7fd1c7),
+                                                ),
+                                              ),
+                                            )
+                                          : const Tooltip(
+                                              message:
+                                                  'External session (no Triage terminal)',
+                                              child: Icon(
+                                                Icons.link_off,
+                                                size: 14,
+                                                color: Color(0xff6b777a),
+                                              ),
+                                            ),
                                     ],
                                   ),
                                   const SizedBox(height: 3),
