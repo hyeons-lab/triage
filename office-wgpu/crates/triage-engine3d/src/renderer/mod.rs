@@ -9,7 +9,7 @@ use crate::renderer::gpu_scene::{
     GpuScene, InstanceRaw, MAX_POINT_LIGHTS, PointLightGpu, extract_render_frame,
 };
 
-pub const MAX_OFFSCREEN_EDGE: u32 = 1280;
+pub const MAX_OFFSCREEN_EDGE: u32 = 1600;
 const MSAA_SAMPLE_COUNT: u32 = 4;
 
 #[cfg(target_os = "android")]

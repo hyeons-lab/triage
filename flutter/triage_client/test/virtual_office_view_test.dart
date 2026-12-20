@@ -96,7 +96,7 @@ void main() {
         ),
       );
 
-      expect(find.text('Ambient On'), findsOneWidget);
+      expect(find.text('Active (2)'), findsOneWidget);
       expect(find.text('LIVE'), findsOneWidget);
       expect(find.text('triage / wait wants approval'), findsOneWidget);
       expect(find.widgetWithText(FilledButton, 'Review'), findsOneWidget);
@@ -108,7 +108,10 @@ void main() {
       await tester.tap(find.byTooltip('Close inspector'));
       await tester.pump();
 
-      // Tapping Live toggles the ticker visibility, and ambient toggle flips Ambient On <-> Ambient Off.
+      // Open Scene popover to toggle Live ticker and Ambient life.
+      await tester.tap(find.text('Scene'));
+      await tester.pump();
+      expect(find.text('Ambient On'), findsOneWidget);
       await tester.tap(find.text('Live'));
       await tester.pump();
       expect(find.text('LIVE'), findsNothing);
@@ -119,6 +122,8 @@ void main() {
       await tester.tap(find.text('Ambient On'));
       await tester.pump();
       expect(find.text('Ambient Off'), findsOneWidget);
+      await tester.tap(find.byTooltip('Close scene settings'));
+      await tester.pump();
 
       // Selecting a desk opens the inspector card with model, tokens, subagents, and jump action.
       store.dispatch(const AgentOfficeSessionSelected('s-run'));
@@ -218,7 +223,8 @@ void main() {
       await tester.pump();
 
       expect(find.byType(Texture), findsNothing);
-      expect(find.text('Ambient On'), findsOneWidget);
+      expect(find.text('Scene'), findsOneWidget);
+      expect(find.text('Board'), findsOneWidget);
     },
   );
 
@@ -287,31 +293,40 @@ void main() {
       await tester.tap(find.byTooltip('Close scene settings'));
       await tester.pump();
 
-      // Select s-run, inspect context breakdown legend, and dismiss desk with Clear Desk.
+      // Select s-run, inspect context breakdown legend + expandable Grid, and dismiss desk with Clear Desk.
       store.dispatch(const AgentOfficeSessionSelected('s-run'));
       await tester.pump();
       expect(find.text('Input 3k'), findsOneWidget);
       expect(find.text('Output 700'), findsOneWidget);
       expect(find.text('Clear Desk'), findsOneWidget);
+      expect(find.text('Grid ▾'), findsOneWidget);
+      await tester.tap(find.text('Grid ▾'));
+      await tester.pump();
+      expect(find.text('Grid ▴'), findsOneWidget);
 
       await tester.tap(find.text('Clear Desk'));
       await tester.pump();
       expect(store.value.telemetryBySession.containsKey('s-run'), isFalse);
       expect(find.text('Clear Desk'), findsNothing);
 
-      // Cycle Labels density chip cleanly in 2D mode.
-      expect(find.text('Labels: Smart'), findsOneWidget);
-      await tester.tap(find.text('Labels: Smart'));
+      // Cycle Labels density chips cleanly inside Scene popover.
+      await tester.tap(find.text('Scene'));
       await tester.pump();
-      expect(find.text('Labels: Minimal'), findsOneWidget);
-      await tester.tap(find.text('Labels: Minimal'));
+      await tester.tap(find.text('Minimal'));
       await tester.pump();
-      expect(find.text('Labels: All'), findsOneWidget);
+      await tester.tap(find.text('All'));
+      await tester.pump();
+      await tester.tap(find.text('Smart'));
+      await tester.pump();
+      final smartChip = tester.widget<ChoiceChip>(
+        find.widgetWithText(ChoiceChip, 'Smart'),
+      );
+      expect(smartChip.selected, isTrue);
     },
   );
 
   testWidgets(
-    'VirtualOfficeView shows floor pagination chip for >9 sessions while keeping all sessions on Whiteboard',
+    'VirtualOfficeView defaults to Active filter, toggles All floors with < 1/N >, and keeps all sessions on Whiteboard',
     (tester) async {
       tester.view.physicalSize = const Size(1200, 800);
       tester.view.devicePixelRatio = 1.0;
@@ -351,17 +366,76 @@ void main() {
       );
       await tester.pump();
 
-      expect(find.text('Floor 1/2'), findsOneWidget);
-      await tester.tap(find.text('Floor 1/2'));
+      // Starts on Active (2) so only 1 floor is needed until switched to All (15).
+      expect(find.text('Active (2)'), findsOneWidget);
+      expect(find.text('1/2'), findsNothing);
+
+      await tester.tap(find.text('Active (2)'));
       await tester.pump();
-      expect(find.text('Floor 2/2'), findsOneWidget);
+      expect(find.text('All (15)'), findsOneWidget);
+      expect(find.text('1/2'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Next floor'));
+      await tester.pump();
+      expect(find.text('2/2'), findsOneWidget);
 
       await tester.tap(find.text('Board'));
       await tester.pump();
-      expect(find.text('claude (15)'), findsNothing);
       await tester.tap(find.text('By Agent'));
       await tester.pump();
       expect(find.text('claude (15)'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'VirtualOfficeView shows idle-hidden Show All banner and caps mobile floors at 4 desks',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+      store.dispatch(
+        AgentActivitySeeded(
+          events: const [],
+          telemetry: [
+            for (var i = 0; i < 5; i++)
+              SessionAgentTelemetryVm(
+                sessionId: 'idle-$i',
+                agentKind: 'claude',
+                workState: 'idle',
+                lastEventMs: 1000 + i,
+              ),
+          ],
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {},
+              clock: () => DateTime(2026, 12, 16, 22, 0),
+              enableAnimations: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('5 idle sessions hidden'), findsOneWidget);
+      expect(find.text('Show All'), findsOneWidget);
+
+      await tester.tap(find.text('Show All'));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.text('All (5)'), findsOneWidget);
+      expect(find.text('1/2'), findsOneWidget);
     },
   );
 }

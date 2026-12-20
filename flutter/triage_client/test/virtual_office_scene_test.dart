@@ -278,6 +278,30 @@ void main() {
       );
       expect(lastPage.floorPage, 10);
       expect(lastPage.desks.length, 4);
+
+      final activeOnly = buildVirtualOfficeScene(
+        state: state,
+        sessionLabelsById: const {},
+        now: DateTime(2026, 12, 16, 14, 0),
+        activeOnly: true,
+        maxFloorDesks: 4,
+      );
+      expect(activeOnly.activeOnly, isTrue);
+      expect(activeOnly.activeSessionCount, 4);
+      expect(activeOnly.allDesks.length, 94);
+      expect(activeOnly.desks.length, 4);
+      expect(activeOnly.floorCount, 1);
+
+      final pagedMobile = buildVirtualOfficeScene(
+        state: state,
+        sessionLabelsById: const {},
+        now: DateTime(2026, 12, 16, 14, 0),
+        activeOnly: false,
+        maxFloorDesks: 4,
+      );
+      expect(pagedMobile.desks.length, 4);
+      expect(pagedMobile.floorCount, 24);
+      expect(pagedMobile.floorPageForSession('s-00'), 23);
     },
   );
 }

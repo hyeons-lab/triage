@@ -172,6 +172,9 @@ class VirtualOfficeScene {
     List<OfficeDeskNode>? allDesks,
     this.floorPage = 0,
     this.floorCount = 1,
+    this.activeOnly = false,
+    this.activeSessionCount = 0,
+    this.maxFloorDesks = kMaxOfficeFloorDesks,
   }) : _allDesks = allDesks;
 
   final OfficeSkyPhase skyPhase;
@@ -184,15 +187,22 @@ class VirtualOfficeScene {
   final String? selectedSessionId;
   final int floorPage;
   final int floorCount;
+  final bool activeOnly;
+  final int activeSessionCount;
+  final int maxFloorDesks;
 
   List<OfficeDeskNode> get allDesks => _allDesks ?? desks;
 
   int get overflowDeskCount => math.max(0, allDesks.length - desks.length);
 
   int? floorPageForSession(String sessionId) {
-    final idx = allDesks.indexWhere((d) => d.sessionId == sessionId);
+    final pool = activeOnly
+        ? allDesks.where((d) => isOfficeMoodActive(d.mood)).toList()
+        : allDesks;
+    final idx = pool.indexWhere((d) => d.sessionId == sessionId);
     if (idx < 0) return null;
-    return idx ~/ kMaxOfficeFloorDesks;
+    final perFloor = math.max(1, maxFloorDesks);
+    return idx ~/ perFloor;
   }
 
   String get formattedClock12h {
@@ -396,6 +406,16 @@ String? _deriveBubbleText(
   }
 }
 
+bool isOfficeMoodActive(OfficeWorkerMood mood) {
+  return switch (mood) {
+    OfficeWorkerMood.waitingApproval ||
+    OfficeWorkerMood.errorSpark ||
+    OfficeWorkerMood.typing ||
+    OfficeWorkerMood.thinking => true,
+    OfficeWorkerMood.completed || OfficeWorkerMood.napping => false,
+  };
+}
+
 int _deskMoodPriority(OfficeWorkerMood mood) {
   return switch (mood) {
     OfficeWorkerMood.waitingApproval => 0,
@@ -440,7 +460,10 @@ VirtualOfficeScene buildVirtualOfficeScene({
   bool showAmbientLife = true,
   int? clockOverrideMinutes,
   int floorPage = 0,
+  int maxFloorDesks = kMaxOfficeFloorDesks,
+  bool activeOnly = false,
 }) {
+  final effectiveMaxDesks = maxFloorDesks.clamp(1, kMaxOfficeFloorDesks);
   final eventsBySession = <String, List<AgentActivityEventVm>>{};
   for (final event in state.events) {
     final list = eventsBySession.putIfAbsent(event.sessionId, () => []);
@@ -496,17 +519,33 @@ VirtualOfficeScene buildVirtualOfficeScene({
           return a.item.sessionId.compareTo(b.item.sessionId);
         });
 
-  final floorCount = prioritized.isEmpty
+  var activeCount = 0;
+  final floorPoolIndices = <int>[];
+  for (var i = 0; i < prioritized.length; i++) {
+    final isActive = isOfficeMoodActive(prioritized[i].mood);
+    if (isActive) {
+      activeCount++;
+    }
+    if (!activeOnly || isActive) {
+      floorPoolIndices.add(i);
+    }
+  }
+
+  final floorCount = floorPoolIndices.isEmpty
       ? 1
-      : ((prioritized.length + kMaxOfficeFloorDesks - 1) ~/
-            kMaxOfficeFloorDesks);
+      : ((floorPoolIndices.length + effectiveMaxDesks - 1) ~/
+            effectiveMaxDesks);
   final resolvedFloorPage = floorPage.clamp(0, floorCount - 1);
-  final pageStart = resolvedFloorPage * kMaxOfficeFloorDesks;
+  final pageStart = resolvedFloorPage * effectiveMaxDesks;
   final pageEnd = math.min(
-    prioritized.length,
-    pageStart + kMaxOfficeFloorDesks,
+    floorPoolIndices.length,
+    pageStart + effectiveMaxDesks,
   );
   final pageSlots = _computeDeskSlots(math.max(0, pageEnd - pageStart));
+  final visibleSlotByPrioritizedIndex = <int, int>{
+    for (var p = pageStart; p < pageEnd; p++)
+      floorPoolIndices[p]: p - pageStart,
+  };
 
   var waitingSlotIndex = 0;
   final allDesks = <OfficeDeskNode>[];
@@ -517,9 +556,10 @@ VirtualOfficeScene buildVirtualOfficeScene({
     final item = entry.item;
     final recent = entry.recent;
     final mood = entry.mood;
-    final onCurrentFloor = i >= pageStart && i < pageEnd;
+    final slotIdx = visibleSlotByPrioritizedIndex[i];
+    final onCurrentFloor = slotIdx != null;
     final deskPos = onCurrentFloor
-        ? pageSlots[i - pageStart]
+        ? pageSlots[slotIdx]
         : const Offset(0.57, 0.57);
     final isWaiting = mood == OfficeWorkerMood.waitingApproval;
     final Offset workerPos;
@@ -631,6 +671,9 @@ VirtualOfficeScene buildVirtualOfficeScene({
     allDesks: List<OfficeDeskNode>.unmodifiable(allDesks),
     floorPage: resolvedFloorPage,
     floorCount: floorCount,
+    activeOnly: activeOnly,
+    activeSessionCount: activeCount,
+    maxFloorDesks: effectiveMaxDesks,
     residents: List<OfficeResidentNode>.unmodifiable(residents),
     whiteboard: OfficeWhiteboardData(
       activeAgents: state.activeAgentCount,

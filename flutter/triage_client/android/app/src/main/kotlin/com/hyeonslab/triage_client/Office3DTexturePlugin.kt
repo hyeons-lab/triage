@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-private const val MAX_OFFSCREEN_EDGE = 1280
+private const val MAX_OFFSCREEN_EDGE = 1600
 
 internal object Office3DNative {
   interface FrameCallback {

@@ -21,8 +21,8 @@ impl Default for OrbitCameraController {
         Self {
             yaw: 0.78,
             pitch: 0.56,
-            distance: 16.0,
-            min_distance: 5.0,
+            distance: 14.8,
+            min_distance: 5.5,
             max_distance: 32.0,
             target: Vec3::new(0.0, 0.75, 0.15),
             fov_y_deg: 42.0,
@@ -96,9 +96,9 @@ impl OrbitCameraController {
         let safe_aspect = aspect.max(0.25);
         let base_fov_y = self.fov_y_deg.to_radians();
         let fov_y = if safe_aspect < 1.0 {
-            let desired_half_tan_x = (base_fov_y * 0.5).tan() * 1.45;
+            let desired_half_tan_x = (base_fov_y * 0.5).tan() * 1.20;
             let adaptive_y = 2.0 * (desired_half_tan_x / safe_aspect).atan();
-            adaptive_y.clamp(base_fov_y, 85.0_f32.to_radians())
+            adaptive_y.clamp(base_fov_y, 73.0_f32.to_radians())
         } else {
             base_fov_y
         };

@@ -39,10 +39,11 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
   final Map<String, Offset> _lerpedWorkerPositions = <String, Offset>{};
   bool _showAmbientLife = true;
   bool _showLiveTicker = true;
-  bool _tickerExpanded = true;
+  bool? _tickerExpandedOverride;
   bool _native3dUnavailable = false;
   bool _showWhiteboardCard = false;
   bool _showSettingsPopover = false;
+  bool _activeOnly = true;
   OfficeWeather _weather = OfficeWeather.clear;
   OfficeLabelDensity _labelDensity = OfficeLabelDensity.smart;
   bool _lightsOn = true;
@@ -180,8 +181,22 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
   }
 
   void _jumpToSessionFloor(VirtualOfficeScene scene, String sessionId) {
+    final targetIdx = scene.allDesks.indexWhere(
+      (d) => d.sessionId == sessionId,
+    );
+    if (targetIdx < 0 || !mounted) return;
+    final targetDesk = scene.allDesks[targetIdx];
+    final needsShowAll = _activeOnly && !isOfficeMoodActive(targetDesk.mood);
+    if (needsShowAll) {
+      final perFloor = math.max(1, scene.maxFloorDesks);
+      setState(() {
+        _activeOnly = false;
+        _floorPage = targetIdx ~/ perFloor;
+      });
+      return;
+    }
     final targetPage = scene.floorPageForSession(sessionId);
-    if (targetPage != null && targetPage != _floorPage && mounted) {
+    if (targetPage != null && targetPage != _floorPage) {
       setState(() => _floorPage = targetPage);
     }
   }
@@ -265,18 +280,6 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
       valueListenable: widget.store,
       builder: (context, state, _) {
         final now = (widget.clock ?? DateTime.now)();
-        final scene = buildVirtualOfficeScene(
-          state: state,
-          sessionLabelsById: widget.sessionLabelsById,
-          now: now,
-          showAmbientLife: _showAmbientLife,
-          clockOverrideMinutes: _clockOverrideMinutes,
-          floorPage: _floorPage,
-        );
-        final selectedDesk = scene.selectedDesk;
-        final waitingDesk = scene.allDesks
-            .where((d) => d.mood == OfficeWorkerMood.waitingApproval)
-            .firstOrNull;
         final canUse3d = _canAttempt3d();
         final show3d =
             canUse3d && state.officeRenderMode == OfficeRenderMode.mode3d;
@@ -285,7 +288,32 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
           color: const Color(0xff1b1917),
           child: LayoutBuilder(
             builder: (context, box) {
-              final tickerTop = box.maxWidth >= 900 ? 10.0 : 48.0;
+              final maxFloorDesks = box.maxWidth < 520.0
+                  ? 4
+                  : box.maxWidth < 840.0
+                  ? 6
+                  : 9;
+              final scene = buildVirtualOfficeScene(
+                state: state,
+                sessionLabelsById: widget.sessionLabelsById,
+                now: now,
+                showAmbientLife: _showAmbientLife,
+                clockOverrideMinutes: _clockOverrideMinutes,
+                floorPage: _floorPage,
+                maxFloorDesks: maxFloorDesks,
+                activeOnly: _activeOnly,
+              );
+              final selectedDesk = scene.selectedDesk;
+              final waitingDesk = scene.allDesks
+                  .where((d) => d.mood == OfficeWorkerMood.waitingApproval)
+                  .firstOrNull;
+              final tickerTop = box.maxWidth >= 900 ? 10.0 : 50.0;
+              final tickerExpanded =
+                  _tickerExpandedOverride ?? (box.maxWidth >= 600);
+              final hiddenIdleActiveFilter =
+                  _activeOnly &&
+                  scene.desks.isEmpty &&
+                  scene.allDesks.isNotEmpty;
               return Stack(
                 children: [
                   Positioned.fill(
@@ -392,45 +420,32 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (canUse3d) ...[
+                            if (scene.allDesks.isNotEmpty) ...[
                               _OfficeOverlayChip(
-                                icon: show3d
-                                    ? Icons.view_in_ar
-                                    : Icons.layers_outlined,
-                                label: show3d ? '3D' : '2D',
-                                active: show3d,
-                                onTap: () => widget.store.dispatch(
-                                  AgentOfficeRenderModeSelected(
-                                    show3d
-                                        ? OfficeRenderMode.mode2d
-                                        : OfficeRenderMode.mode3d,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            if (show3d) ...[
-                              _OfficeOverlayChip(
-                                icon: switch (_weather) {
-                                  OfficeWeather.clear =>
-                                    Icons.wb_sunny_outlined,
-                                  OfficeWeather.clouds => Icons.cloud_outlined,
-                                  OfficeWeather.rain => Icons.grain,
-                                },
-                                label: _weather.label,
-                                active: _weather != OfficeWeather.clear,
-                                onTap: () =>
-                                    setState(() => _weather = _weather.next),
+                                icon: _activeOnly
+                                    ? Icons.bolt
+                                    : Icons.groups_outlined,
+                                label: _activeOnly
+                                    ? 'Active (${scene.activeSessionCount})'
+                                    : 'All (${scene.allDesks.length})',
+                                active: _activeOnly,
+                                onTap: () => setState(() {
+                                  _activeOnly = !_activeOnly;
+                                  _floorPage = 0;
+                                }),
                               ),
                               const SizedBox(width: 6),
                             ],
                             if (scene.floorCount > 1) ...[
-                              _OfficeOverlayChip(
-                                icon: Icons.layers_outlined,
-                                label:
-                                    'Floor ${scene.floorPage + 1}/${scene.floorCount}',
-                                active: scene.floorPage > 0,
-                                onTap: () => setState(
+                              _OfficeFloorStepper(
+                                page: scene.floorPage,
+                                count: scene.floorCount,
+                                onPrev: () => setState(
+                                  () => _floorPage =
+                                      (scene.floorPage - 1 + scene.floorCount) %
+                                      scene.floorCount,
+                                ),
+                                onNext: () => setState(
                                   () => _floorPage =
                                       (scene.floorPage + 1) % scene.floorCount,
                                 ),
@@ -468,36 +483,6 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                               }),
                             ),
                             const SizedBox(width: 6),
-                            _OfficeOverlayChip(
-                              icon: Icons.bolt_outlined,
-                              label: 'Live',
-                              active: _showLiveTicker,
-                              onTap: () => setState(
-                                () => _showLiveTicker = !_showLiveTicker,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            _OfficeOverlayChip(
-                              icon: Icons.subtitles_outlined,
-                              label: 'Labels: ${_labelDensity.label}',
-                              active:
-                                  _labelDensity != OfficeLabelDensity.minimal,
-                              onTap: () => setState(
-                                () => _labelDensity = _labelDensity.next,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            _OfficeOverlayChip(
-                              icon: Icons.pets_outlined,
-                              label: _showAmbientLife
-                                  ? 'Ambient On'
-                                  : 'Ambient Off',
-                              active: _showAmbientLife,
-                              onTap: () => setState(
-                                () => _showAmbientLife = !_showAmbientLife,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
                             _OfficeOverlayButton(
                               tooltip: 'Reset office zoom',
                               icon: Icons.center_focus_strong,
@@ -510,7 +495,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                   ),
                   if (_showSettingsPopover)
                     Positioned(
-                      top: 48,
+                      top: 50,
                       right: 12,
                       child: ConstrainedBox(
                         constraints: BoxConstraints(
@@ -522,7 +507,11 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                           weather: _weather,
                           lightsOn: _lightsOn,
                           doorOpen: _doorOpen,
+                          canUse3d: canUse3d,
                           show3d: show3d,
+                          labelDensity: _labelDensity,
+                          showLiveTicker: _showLiveTicker,
+                          showAmbientLife: _showAmbientLife,
                           hasClockOverride: _clockOverrideMinutes != null,
                           clockMinutes:
                               _clockOverrideMinutes ??
@@ -532,6 +521,21 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                           onResetClock: () =>
                               setState(() => _clockOverrideMinutes = null),
                           onSelectWeather: (w) => setState(() => _weather = w),
+                          onToggle3d: () => widget.store.dispatch(
+                            AgentOfficeRenderModeSelected(
+                              show3d
+                                  ? OfficeRenderMode.mode2d
+                                  : OfficeRenderMode.mode3d,
+                            ),
+                          ),
+                          onSelectLabelDensity: (d) =>
+                              setState(() => _labelDensity = d),
+                          onToggleLiveTicker: () => setState(
+                            () => _showLiveTicker = !_showLiveTicker,
+                          ),
+                          onToggleAmbient: () => setState(
+                            () => _showAmbientLife = !_showAmbientLife,
+                          ),
                           onToggleLights: () {
                             setState(() => _lightsOn = !_lightsOn);
                             _showToast(
@@ -567,7 +571,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                     )
                   else if (_interactionToast != null)
                     Positioned(
-                      top: 48,
+                      top: 50,
                       right: 12,
                       child: IgnorePointer(
                         child: Container(
@@ -576,16 +580,16 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                             vertical: 6,
                           ),
                           decoration: BoxDecoration(
-                            color: const Color(0xe8152326),
+                            color: const Color(0xf0152326),
                             borderRadius: BorderRadius.circular(14),
                             border: Border.all(color: const Color(0xff7fd1c7)),
                           ),
                           child: Text(
                             _interactionToast!,
                             style: const TextStyle(
-                              fontSize: 11,
+                              fontSize: 12,
                               fontWeight: FontWeight.w600,
-                              color: Color(0xffe6eded),
+                              color: Color(0xfff0f5f5),
                             ),
                           ),
                         ),
@@ -597,14 +601,16 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                       top: tickerTop,
                       left: 12,
                       child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 320),
+                        constraints: BoxConstraints(
+                          maxWidth: math.min(340.0, box.maxWidth - 24.0),
+                        ),
                         child: _LiveOfficeTicker(
                           scene: scene,
                           events: state.events.take(3).toList(),
                           sessionLabelsById: widget.sessionLabelsById,
-                          expanded: _tickerExpanded,
+                          expanded: tickerExpanded,
                           onToggleExpanded: () => setState(
-                            () => _tickerExpanded = !_tickerExpanded,
+                            () => _tickerExpandedOverride = !tickerExpanded,
                           ),
                           onSelectSession: (sessionId) {
                             setState(() => _showWhiteboardCard = false);
@@ -617,25 +623,82 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                         ),
                       ),
                     ),
-                  if (scene.allDesks.isEmpty && !_showWhiteboardCard)
+                  if (hiddenIdleActiveFilter &&
+                      !_showWhiteboardCard &&
+                      selectedDesk == null)
+                    Positioned(
+                      left: 12,
+                      bottom: 12,
+                      child: Material(
+                        color: const Color(0xf0141d20),
+                        borderRadius: BorderRadius.circular(10),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: const Color(0xff3c5055)),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '${scene.allDesks.length} idle sessions hidden',
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xffd2dfe1),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              FilledButton.tonal(
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  backgroundColor: const Color(0xff234544),
+                                  foregroundColor: const Color(0xffe6eded),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                ),
+                                onPressed: () => setState(() {
+                                  _activeOnly = false;
+                                  _floorPage = 0;
+                                }),
+                                child: const Text(
+                                  'Show All',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    )
+                  else if (scene.allDesks.isEmpty && !_showWhiteboardCard)
                     Positioned(
                       left: 12,
                       bottom: 12,
                       child: Container(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
+                          horizontal: 12,
+                          vertical: 8,
                         ),
                         decoration: BoxDecoration(
-                          color: const Color(0xe6141d20),
+                          color: const Color(0xf0141d20),
                           borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: const Color(0xff2a363a)),
+                          border: Border.all(color: const Color(0xff35464b)),
                         ),
                         child: const Text(
                           'Office is quiet. Start an agent session to assign a desk.',
                           style: TextStyle(
-                            fontSize: 11,
-                            color: Color(0xff9bb0b3),
+                            fontSize: 12,
+                            color: Color(0xffc2d2d5),
                           ),
                         ),
                       ),
@@ -646,19 +709,24 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                     Positioned(
                       left: 12,
                       bottom: 12,
-                      child: _WaitingApprovalBanner(
-                        waitingCount: scene.whiteboard.waitingApprovals,
-                        firstSessionLabel: waitingDesk.label,
-                        onSelectWaiting: () {
-                          _jumpToSessionFloor(scene, waitingDesk.sessionId);
-                          _focusCameraOn(waitingDesk.sessionId);
-                          widget.store.dispatch(
-                            AgentOfficeSessionSelected(waitingDesk.sessionId),
-                          );
-                        },
-                        onReviewNow: () => widget.store.dispatch(
-                          AgentActivityJumpToSessionRequested(
-                            waitingDesk.sessionId,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: math.max(160.0, box.maxWidth - 24.0),
+                        ),
+                        child: _WaitingApprovalBanner(
+                          waitingCount: scene.whiteboard.waitingApprovals,
+                          firstSessionLabel: waitingDesk.label,
+                          onSelectWaiting: () {
+                            _jumpToSessionFloor(scene, waitingDesk.sessionId);
+                            _focusCameraOn(waitingDesk.sessionId);
+                            widget.store.dispatch(
+                              AgentOfficeSessionSelected(waitingDesk.sessionId),
+                            );
+                          },
+                          onReviewNow: () => widget.store.dispatch(
+                            AgentActivityJumpToSessionRequested(
+                              waitingDesk.sessionId,
+                            ),
                           ),
                         ),
                       ),
@@ -761,7 +829,7 @@ class _OfficeOverlayChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: active ? const Color(0xe61c2e31) : const Color(0xe6141d20),
+      color: active ? const Color(0xf01c3135) : const Color(0xf0141e22),
       borderRadius: BorderRadius.circular(16),
       child: InkWell(
         onTap: onTap,
@@ -771,7 +839,7 @@ class _OfficeOverlayChip extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(16),
             border: Border.all(
-              color: active ? const Color(0xff42837d) : const Color(0xff2c383b),
+              color: active ? const Color(0xff58a69f) : const Color(0xff38484c),
             ),
           ),
           child: Row(
@@ -779,24 +847,105 @@ class _OfficeOverlayChip extends StatelessWidget {
             children: [
               Icon(
                 icon,
-                size: 14,
+                size: 15,
                 color: active
-                    ? const Color(0xff7fd1c7)
-                    : const Color(0xff8a999b),
+                    ? const Color(0xff8be3d9)
+                    : const Color(0xffb5c7c9),
               ),
               const SizedBox(width: 5),
               Text(
                 label,
                 style: TextStyle(
-                  fontSize: 11,
+                  fontSize: 12,
                   fontWeight: FontWeight.w600,
                   color: active
-                      ? const Color(0xffe6eded)
-                      : const Color(0xff9aa6a8),
+                      ? const Color(0xffffffff)
+                      : const Color(0xfff0f5f5),
                 ),
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _OfficeFloorStepper extends StatelessWidget {
+  const _OfficeFloorStepper({
+    required this.page,
+    required this.count,
+    required this.onPrev,
+    required this.onNext,
+  });
+
+  final int page;
+  final int count;
+  final VoidCallback onPrev;
+  final VoidCallback onNext;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: page > 0 ? const Color(0xf01c3135) : const Color(0xf0141e22),
+      borderRadius: BorderRadius.circular(16),
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: page > 0 ? const Color(0xff58a69f) : const Color(0xff38484c),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Tooltip(
+              message: 'Previous floor',
+              child: InkWell(
+                onTap: onPrev,
+                borderRadius: const BorderRadius.horizontal(
+                  left: Radius.circular(16),
+                ),
+                child: const Padding(
+                  padding: EdgeInsets.fromLTRB(7, 6, 3, 6),
+                  child: Icon(
+                    Icons.chevron_left,
+                    size: 16,
+                    color: Color(0xffd2e3e6),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2),
+              child: Text(
+                '${page + 1}/$count',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                  color: Color(0xfff0f5f5),
+                ),
+              ),
+            ),
+            Tooltip(
+              message: 'Next floor',
+              child: InkWell(
+                onTap: onNext,
+                borderRadius: const BorderRadius.horizontal(
+                  right: Radius.circular(16),
+                ),
+                child: const Padding(
+                  padding: EdgeInsets.fromLTRB(3, 6, 7, 6),
+                  child: Icon(
+                    Icons.chevron_right,
+                    size: 16,
+                    color: Color(0xffd2e3e6),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -854,33 +1003,37 @@ class _WaitingApprovalBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: const Color(0xf21e2524),
+      color: const Color(0xf5232927),
       borderRadius: BorderRadius.circular(10),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: const Color(0xffffc857)),
+          border: Border.all(color: const Color(0xffffd166), width: 1.2),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             const Icon(
               Icons.notifications_active_outlined,
-              size: 16,
-              color: Color(0xffffc857),
+              size: 17,
+              color: Color(0xffffd166),
             ),
             const SizedBox(width: 8),
-            InkWell(
-              onTap: onSelectWaiting,
-              child: Text(
-                waitingCount == 1
-                    ? '$firstSessionLabel wants approval'
-                    : '$waitingCount agents waiting ($firstSessionLabel)',
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: Color(0xffffe2a8),
+            Flexible(
+              child: InkWell(
+                onTap: onSelectWaiting,
+                child: Text(
+                  waitingCount == 1
+                      ? '$firstSessionLabel wants approval'
+                      : '$waitingCount agents waiting ($firstSessionLabel)',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xfffff2c2),
+                  ),
                 ),
               ),
             ),
@@ -892,13 +1045,13 @@ class _WaitingApprovalBanner extends StatelessWidget {
                 foregroundColor: Colors.black,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 10,
-                  vertical: 4,
+                  vertical: 5,
                 ),
               ),
               onPressed: onReviewNow,
               child: const Text(
                 'Review',
-                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
               ),
             ),
           ],
@@ -943,6 +1096,7 @@ class _ContextBucket {
 
 class _DeskInspectorCardState extends State<_DeskInspectorCard> {
   int? _inspectedCell;
+  bool _showGrid = false;
 
   List<_ContextBucket> _buildBuckets(OfficeDeskNode desk) {
     const totalCells = 200;
@@ -1077,9 +1231,9 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                              fontSize: 13,
+                              fontSize: 14.5,
                               fontWeight: FontWeight.w700,
-                              color: Color(0xffe6eded),
+                              color: Color(0xffffffff),
                             ),
                           ),
                         ),
@@ -1091,14 +1245,15 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                               vertical: 2,
                             ),
                             decoration: BoxDecoration(
-                              color: const Color(0xff222d30),
+                              color: const Color(0xff243236),
                               borderRadius: BorderRadius.circular(4),
                             ),
                             child: Text(
                               desk.agentKind!,
                               style: const TextStyle(
-                                fontSize: 10,
-                                color: Color(0xff9bb0b3),
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xffcfe0e3),
                               ),
                             ),
                           ),
@@ -1109,18 +1264,18 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                   const SizedBox(width: 8),
                   IconButton(
                     tooltip: 'Close inspector',
-                    iconSize: 16,
+                    iconSize: 18,
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(
                       minWidth: 26,
                       minHeight: 26,
                     ),
                     onPressed: widget.onClose,
-                    icon: const Icon(Icons.close, color: Color(0xff8e9b9d)),
+                    icon: const Icon(Icons.close, color: Color(0xffb5c7c9)),
                   ),
                 ],
               ),
-              const SizedBox(height: 4),
+              const SizedBox(height: 5),
               Wrap(
                 spacing: 8,
                 runSpacing: 4,
@@ -1129,7 +1284,7 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                   Text(
                     stateLabel,
                     style: TextStyle(
-                      fontSize: 12,
+                      fontSize: 12.5,
                       fontWeight: FontWeight.w700,
                       color: stateColor,
                     ),
@@ -1137,8 +1292,8 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                   Text(
                     '${desk.model ?? 'model pending'} | ${formatCompactTokens(desk.totalTokens)} tok | ${formatUsdMicros(desk.estimatedCostUsdMicros)} | $lastAgo',
                     style: const TextStyle(
-                      fontSize: 11,
-                      color: Color(0xff9aa6a8),
+                      fontSize: 12,
+                      color: Color(0xffc2d2d5),
                     ),
                   ),
                 ],
@@ -1163,7 +1318,7 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                         child: Text(
                           sub,
                           style: const TextStyle(
-                            fontSize: 10,
+                            fontSize: 11.5,
                             color: Color(0xffffd88a),
                           ),
                         ),
@@ -1172,60 +1327,77 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                 ),
               ],
               const SizedBox(height: 8),
-              // 25x8 (200-cell) Agentopia-style Context Breakdown Grid.
-              LayoutBuilder(
-                builder: (context, gridConstraints) {
-                  final gridW = gridConstraints.maxWidth;
-                  const cols = 25;
-                  const rows = 8;
-                  const gap = 2.0;
-                  final cellSize = ((gridW - gap * (cols - 1)) / cols).clamp(
-                    4.0,
-                    16.0,
-                  );
-                  final exactW = cellSize * cols + gap * (cols - 1);
-                  final exactH = cellSize * rows + gap * (rows - 1);
-                  return GestureDetector(
-                    onTapDown: (d) {
-                      final c = (d.localPosition.dx / (cellSize + gap))
-                          .floor()
-                          .clamp(0, cols - 1);
-                      final r = (d.localPosition.dy / (cellSize + gap))
-                          .floor()
-                          .clamp(0, rows - 1);
-                      setState(() => _inspectedCell = r * cols + c);
-                    },
-                    child: CustomPaint(
-                      size: Size(exactW, exactH),
-                      painter: _ContextGridPainter(
-                        buckets: buckets,
-                        cols: cols,
-                        rows: rows,
-                        cellSize: cellSize,
-                        gap: gap,
-                        selectedCell: _inspectedCell,
+              if (_showGrid)
+                LayoutBuilder(
+                  builder: (context, gridConstraints) {
+                    final gridW = gridConstraints.maxWidth;
+                    const cols = 25;
+                    const rows = 8;
+                    const gap = 2.0;
+                    final cellSize = ((gridW - gap * (cols - 1)) / cols).clamp(
+                      4.0,
+                      16.0,
+                    );
+                    final exactW = cellSize * cols + gap * (cols - 1);
+                    final exactH = cellSize * rows + gap * (rows - 1);
+                    return GestureDetector(
+                      onTapDown: (d) {
+                        final c = (d.localPosition.dx / (cellSize + gap))
+                            .floor()
+                            .clamp(0, cols - 1);
+                        final r = (d.localPosition.dy / (cellSize + gap))
+                            .floor()
+                            .clamp(0, rows - 1);
+                        setState(() => _inspectedCell = r * cols + c);
+                      },
+                      child: CustomPaint(
+                        size: Size(exactW, exactH),
+                        painter: _ContextGridPainter(
+                          buckets: buckets,
+                          cols: cols,
+                          rows: rows,
+                          cellSize: cellSize,
+                          gap: gap,
+                          selectedCell: _inspectedCell,
+                        ),
                       ),
+                    );
+                  },
+                )
+              else
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: SizedBox(
+                    height: 8,
+                    child: Row(
+                      children: [
+                        for (final b in buckets)
+                          if (b.cells > 0)
+                            Expanded(
+                              flex: b.cells,
+                              child: Container(color: b.color),
+                            ),
+                      ],
                     ),
-                  );
-                },
-              ),
-              const SizedBox(height: 5),
+                  ),
+                ),
+              const SizedBox(height: 6),
               Wrap(
                 spacing: 10,
-                runSpacing: 3,
+                runSpacing: 4,
                 children: [
                   for (final b in buckets)
                     Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Container(
-                          width: 7,
-                          height: 7,
+                          width: 8,
+                          height: 8,
                           decoration: BoxDecoration(
                             color: b.color,
                             borderRadius: BorderRadius.circular(2),
                             border: Border.all(
-                              color: const Color(0x44ffffff),
+                              color: const Color(0x55ffffff),
                               width: 0.5,
                             ),
                           ),
@@ -1236,28 +1408,28 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                               ? '${b.label} ${formatCompactTokens(b.tokens)}'
                               : b.label,
                           style: const TextStyle(
-                            fontSize: 9.5,
-                            color: Color(0xff9eb0b3),
+                            fontSize: 11,
+                            color: Color(0xffc2d2d5),
                           ),
                         ),
                       ],
                     ),
                 ],
               ),
-              if (inspected != null) ...[
+              if (_showGrid && inspected != null) ...[
                 const SizedBox(height: 4),
                 Text(
                   'Cell #${_inspectedCell! + 1}: ${inspected.label} '
                   '(${(inspected.cells * 0.5).toStringAsFixed(1)}% window, '
                   '${formatCompactTokens(inspected.tokens)} tok)',
                   style: const TextStyle(
-                    fontSize: 10,
+                    fontSize: 11,
                     fontWeight: FontWeight.w600,
                     color: Color(0xff7fd1c7),
                   ),
                 ),
               ],
-              const SizedBox(height: 6),
+              const SizedBox(height: 8),
               Row(
                 children: [
                   Expanded(
@@ -1266,56 +1438,84 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                           ? 'Context ${formatCompactTokens(desk.contextUsedTokens)} / ${formatCompactTokens(desk.contextWindowTokens)} (${desk.monitorCount} monitors)'
                           : '${desk.monitorCount} monitor${desk.monitorCount == 1 ? '' : 's'}',
                       style: const TextStyle(
-                        fontSize: 10,
-                        color: Color(0xff8e9b9d),
+                        fontSize: 11.5,
+                        color: Color(0xffb5c7c9),
                       ),
                     ),
                   ),
                   const SizedBox(width: 6),
-                  OutlinedButton(
-                    style: OutlinedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      side: const BorderSide(color: Color(0xff39484c)),
-                      foregroundColor: const Color(0xffb8cbce),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: () => setState(() => _showGrid = !_showGrid),
+                    child: Padding(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 5,
+                        horizontal: 6,
+                        vertical: 4,
                       ),
-                    ),
-                    onPressed: widget.onDismissDesk,
-                    child: const Text(
-                      'Clear Desk',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  FilledButton.tonal(
-                    style: FilledButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      backgroundColor: isWaiting
-                          ? const Color(0xffffc857)
-                          : const Color(0xff223236),
-                      foregroundColor: isWaiting
-                          ? Colors.black
-                          : const Color(0xffe6eded),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 5,
-                      ),
-                    ),
-                    onPressed: widget.onJumpToSession,
-                    child: Text(
-                      isWaiting ? 'Review Approval' : 'Jump to Terminal',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
+                      child: Text(
+                        _showGrid ? 'Grid ▴' : 'Grid ▾',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xff7fd1c7),
+                        ),
                       ),
                     ),
                   ),
                 ],
+              ),
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerRight,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  alignment: WrapAlignment.end,
+                  children: [
+                    OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        side: const BorderSide(color: Color(0xff4a6065)),
+                        foregroundColor: const Color(0xffd2dfe1),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 5,
+                        ),
+                      ),
+                      onPressed: widget.onDismissDesk,
+                      child: const Text(
+                        'Clear Desk',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    FilledButton.tonal(
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        backgroundColor: isWaiting
+                            ? const Color(0xffffc857)
+                            : const Color(0xff253b40),
+                        foregroundColor: isWaiting
+                            ? Colors.black
+                            : const Color(0xffffffff),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                      ),
+                      onPressed: widget.onJumpToSession,
+                      child: Text(
+                        isWaiting ? 'Review Approval' : 'Jump to Terminal',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
               if (desk.recentEvents.isNotEmpty) ...[
                 const SizedBox(height: 8),
@@ -1329,8 +1529,8 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                         Text(
                           formatRelativeAge(event.timestampMs, widget.now),
                           style: const TextStyle(
-                            fontSize: 9.5,
-                            color: Color(0xff728285),
+                            fontSize: 11,
+                            color: Color(0xff9eb0b3),
                           ),
                         ),
                         if (event.toolName != null &&
@@ -1348,7 +1548,7 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                             child: Text(
                               event.toolName!,
                               style: const TextStyle(
-                                fontSize: 9,
+                                fontSize: 10.5,
                                 color: Color(0xff7fd1c7),
                               ),
                             ),
@@ -1361,8 +1561,8 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                              fontSize: 10,
-                              color: Color(0xff9eb0b3),
+                              fontSize: 11.5,
+                              color: Color(0xffd2dfe1),
                             ),
                           ),
                         ),
@@ -1524,31 +1724,34 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                     child: Text(
                       'Office Whiteboard',
                       style: TextStyle(
-                        fontSize: 13,
+                        fontSize: 14.5,
                         fontWeight: FontWeight.w700,
-                        color: Color(0xfff2ede6),
+                        color: Color(0xffffffff),
                       ),
                     ),
                   ),
                   IconButton(
                     tooltip: 'Close whiteboard',
-                    iconSize: 16,
+                    iconSize: 18,
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(
                       minWidth: 26,
                       minHeight: 26,
                     ),
                     onPressed: widget.onClose,
-                    icon: const Icon(Icons.close, color: Color(0xffa69e94)),
+                    icon: const Icon(Icons.close, color: Color(0xffc9c0b5)),
                   ),
                 ],
               ),
-              const SizedBox(height: 4),
+              const SizedBox(height: 5),
               Text(
                 'Active ${wb.activeAgents}  |  Waiting ${wb.waitingApprovals}  |  '
                 '${formatCompactTokens(wb.totalTokens)} tok  |  '
                 '${formatUsdMicros(wb.totalCostUsdMicros)}',
-                style: const TextStyle(fontSize: 11, color: Color(0xffc9c0b5)),
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  color: Color(0xffe6dfd5),
+                ),
               ),
               const SizedBox(height: 6),
               Wrap(
@@ -1566,18 +1769,18 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                       selected: _tab == tab,
                       visualDensity: VisualDensity.compact,
                       labelStyle: TextStyle(
-                        fontSize: 10.5,
+                        fontSize: 12,
                         fontWeight: FontWeight.w600,
                         color: _tab == tab
-                            ? const Color(0xffe6eded)
-                            : const Color(0xff9eb0b3),
+                            ? const Color(0xffffffff)
+                            : const Color(0xffc2d2d5),
                       ),
                       selectedColor: const Color(0xff234544),
                       backgroundColor: const Color(0xff24201c),
                       side: BorderSide(
                         color: _tab == tab
                             ? const Color(0xff7fd1c7)
-                            : const Color(0xff3a342e),
+                            : const Color(0xff4a423b),
                       ),
                       onSelected: (_) => setState(() => _tab = tab),
                     ),
@@ -1609,7 +1812,7 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                     ),
                     const SizedBox(height: 6),
                   ],
-                  for (final desk in desks.take(5))
+                  for (final desk in desks.take(30))
                     Padding(
                       padding: const EdgeInsets.only(bottom: 5),
                       child: InkWell(
@@ -1631,9 +1834,9 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
-                                        fontSize: 11,
+                                        fontSize: 12.5,
                                         fontWeight: FontWeight.w600,
-                                        color: Color(0xffe6dfd5),
+                                        color: Color(0xfff4efe8),
                                       ),
                                     ),
                                   ),
@@ -1644,8 +1847,8 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                       widget.now,
                                     ),
                                     style: const TextStyle(
-                                      fontSize: 9.5,
-                                      color: Color(0xff8e9b9d),
+                                      fontSize: 11,
+                                      color: Color(0xffb5c2c4),
                                     ),
                                   ),
                                   const SizedBox(width: 8),
@@ -1653,8 +1856,8 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                     '${formatCompactTokens(desk.totalTokens)} tok  '
                                     '${formatUsdMicros(desk.estimatedCostUsdMicros)}',
                                     style: const TextStyle(
-                                      fontSize: 10,
-                                      color: Color(0xff9bb0b3),
+                                      fontSize: 11.5,
+                                      color: Color(0xffbed0d3),
                                     ),
                                   ),
                                   const SizedBox(width: 6),
@@ -1663,7 +1866,7 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                         widget.onJumpToSession(desk.sessionId),
                                     child: const Icon(
                                       Icons.open_in_new,
-                                      size: 13,
+                                      size: 14,
                                       color: Color(0xff7fd1c7),
                                     ),
                                   ),
@@ -1725,17 +1928,17 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: const TextStyle(
-                                            fontSize: 11,
+                                            fontSize: 12.5,
                                             fontWeight: FontWeight.w600,
-                                            color: Color(0xffe6dfd5),
+                                            color: Color(0xfff4efe8),
                                           ),
                                         ),
                                       ),
                                       Text(
                                         '${formatCompactTokens(r.tokens)} tok  ${formatUsdMicros(r.costMicros)}',
                                         style: const TextStyle(
-                                          fontSize: 10,
-                                          color: Color(0xff9bb0b3),
+                                          fontSize: 11.5,
+                                          color: Color(0xffbed0d3),
                                         ),
                                       ),
                                     ],
@@ -1813,7 +2016,7 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                 Text(
                                   '$title (${colDesks.length})',
                                   style: TextStyle(
-                                    fontSize: 10,
+                                    fontSize: 11.5,
                                     fontWeight: FontWeight.w700,
                                     color: accent,
                                   ),
@@ -1823,12 +2026,12 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                   const Text(
                                     'None',
                                     style: TextStyle(
-                                      fontSize: 9.5,
-                                      color: Color(0xff6b655f),
+                                      fontSize: 11,
+                                      color: Color(0xff8a837b),
                                     ),
                                   )
                                 else
-                                  for (final d in colDesks.take(4))
+                                  for (final d in colDesks.take(6))
                                     Padding(
                                       padding: const EdgeInsets.only(bottom: 4),
                                       child: InkWell(
@@ -1858,9 +2061,9 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                                 maxLines: 1,
                                                 overflow: TextOverflow.ellipsis,
                                                 style: const TextStyle(
-                                                  fontSize: 10,
+                                                  fontSize: 11.5,
                                                   fontWeight: FontWeight.w700,
-                                                  color: Color(0xfff0eae1),
+                                                  color: Color(0xfff4efe8),
                                                 ),
                                               ),
                                               if (d.bubbleText != null) ...[
@@ -1871,8 +2074,8 @@ class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
                                                   overflow:
                                                       TextOverflow.ellipsis,
                                                   style: const TextStyle(
-                                                    fontSize: 9,
-                                                    color: Color(0xffb4aba0),
+                                                    fontSize: 10.5,
+                                                    color: Color(0xffccc2b6),
                                                   ),
                                                 ),
                                               ],
@@ -1915,7 +2118,7 @@ class _MiniStatBadge extends StatelessWidget {
       child: Text(
         text,
         style: TextStyle(
-          fontSize: 9.5,
+          fontSize: 11,
           fontWeight: FontWeight.w600,
           color: color,
         ),
@@ -1930,12 +2133,20 @@ class _OfficeSettingsPopover extends StatelessWidget {
     required this.weather,
     required this.lightsOn,
     required this.doorOpen,
+    required this.canUse3d,
     required this.show3d,
+    required this.labelDensity,
+    required this.showLiveTicker,
+    required this.showAmbientLife,
     required this.hasClockOverride,
     required this.clockMinutes,
     required this.onClockMinutesChanged,
     required this.onResetClock,
     required this.onSelectWeather,
+    required this.onToggle3d,
+    required this.onSelectLabelDensity,
+    required this.onToggleLiveTicker,
+    required this.onToggleAmbient,
     required this.onToggleLights,
     required this.onToggleDoor,
     required this.onBrewCoffee,
@@ -1948,12 +2159,20 @@ class _OfficeSettingsPopover extends StatelessWidget {
   final OfficeWeather weather;
   final bool lightsOn;
   final bool doorOpen;
+  final bool canUse3d;
   final bool show3d;
+  final OfficeLabelDensity labelDensity;
+  final bool showLiveTicker;
+  final bool showAmbientLife;
   final bool hasClockOverride;
   final int clockMinutes;
   final ValueChanged<int> onClockMinutesChanged;
   final VoidCallback onResetClock;
   final ValueChanged<OfficeWeather> onSelectWeather;
+  final VoidCallback onToggle3d;
+  final ValueChanged<OfficeLabelDensity> onSelectLabelDensity;
+  final VoidCallback onToggleLiveTicker;
+  final VoidCallback onToggleAmbient;
   final VoidCallback onToggleLights;
   final VoidCallback onToggleDoor;
   final VoidCallback onBrewCoffee;
@@ -1974,7 +2193,7 @@ class _OfficeSettingsPopover extends StatelessWidget {
       borderRadius: BorderRadius.circular(12),
       elevation: 8,
       child: Container(
-        padding: const EdgeInsets.all(11),
+        padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(12),
           border: Border.all(color: const Color(0xff42837d)),
@@ -1986,32 +2205,101 @@ class _OfficeSettingsPopover extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  const Icon(Icons.tune, size: 15, color: Color(0xff7fd1c7)),
+                  const Icon(Icons.tune, size: 16, color: Color(0xff7fd1c7)),
                   const SizedBox(width: 6),
                   const Expanded(
                     child: Text(
                       'Office Atmosphere',
                       style: TextStyle(
-                        fontSize: 12,
+                        fontSize: 13.5,
                         fontWeight: FontWeight.w700,
-                        color: Color(0xffe6eded),
+                        color: Color(0xffffffff),
                       ),
                     ),
                   ),
                   IconButton(
                     tooltip: 'Close scene settings',
-                    iconSize: 15,
+                    iconSize: 16,
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(
                       minWidth: 24,
                       minHeight: 24,
                     ),
                     onPressed: onClose,
-                    icon: const Icon(Icons.close, color: Color(0xff8e9b9d)),
+                    icon: const Icon(Icons.close, color: Color(0xffb5c7c9)),
                   ),
                 ],
               ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 8),
+              const Text(
+                'Display',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xffcfe0e3),
+                ),
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  if (canUse3d)
+                    _RoomActionChip(
+                      icon: show3d ? Icons.view_in_ar : Icons.layers_outlined,
+                      label: show3d ? '3D' : '2D',
+                      active: show3d,
+                      onTap: onToggle3d,
+                    ),
+                  _RoomActionChip(
+                    icon: Icons.bolt_outlined,
+                    label: 'Live',
+                    active: showLiveTicker,
+                    onTap: onToggleLiveTicker,
+                  ),
+                  _RoomActionChip(
+                    icon: Icons.pets_outlined,
+                    label: showAmbientLife ? 'Ambient On' : 'Ambient Off',
+                    active: showAmbientLife,
+                    onTap: onToggleAmbient,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Labels',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xffcfe0e3),
+                ),
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  for (final d in OfficeLabelDensity.values)
+                    ChoiceChip(
+                      label: Text(d.label),
+                      selected: labelDensity == d,
+                      visualDensity: VisualDensity.compact,
+                      selectedColor: const Color(0xff234544),
+                      backgroundColor: const Color(0xff1c272a),
+                      side: BorderSide(
+                        color: labelDensity == d
+                            ? const Color(0xff7fd1c7)
+                            : const Color(0xff384b50),
+                      ),
+                      labelStyle: const TextStyle(
+                        fontSize: 11.5,
+                        color: Color(0xfff0f5f5),
+                      ),
+                      onSelected: (_) => onSelectLabelDensity(d),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
               Row(
                 children: [
                   Expanded(
@@ -2020,9 +2308,9 @@ class _OfficeSettingsPopover extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 10.5,
+                        fontSize: 12,
                         fontWeight: FontWeight.w600,
-                        color: Color(0xffb8cbce),
+                        color: Color(0xffcfe0e3),
                       ),
                     ),
                   ),
@@ -2033,7 +2321,7 @@ class _OfficeSettingsPopover extends StatelessWidget {
                       child: const Text(
                         'Auto',
                         style: TextStyle(
-                          fontSize: 10.5,
+                          fontSize: 11.5,
                           fontWeight: FontWeight.w700,
                           color: Color(0xff7fd1c7),
                         ),
@@ -2072,10 +2360,10 @@ class _OfficeSettingsPopover extends StatelessWidget {
                       label: Text(label),
                       visualDensity: VisualDensity.compact,
                       backgroundColor: const Color(0xff1c272a),
-                      side: const BorderSide(color: Color(0xff2f4247)),
+                      side: const BorderSide(color: Color(0xff384b50)),
                       labelStyle: const TextStyle(
-                        fontSize: 10,
-                        color: Color(0xffcfe0e2),
+                        fontSize: 11.5,
+                        color: Color(0xfff0f5f5),
                       ),
                       onPressed: () => onClockMinutesChanged(mins),
                     ),
@@ -2086,9 +2374,9 @@ class _OfficeSettingsPopover extends StatelessWidget {
                 const Text(
                   'Weather',
                   style: TextStyle(
-                    fontSize: 10.5,
+                    fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: Color(0xffb8cbce),
+                    color: Color(0xffcfe0e3),
                   ),
                 ),
                 const SizedBox(height: 4),
@@ -2106,11 +2394,11 @@ class _OfficeSettingsPopover extends StatelessWidget {
                         side: BorderSide(
                           color: weather == w
                               ? const Color(0xff7fd1c7)
-                              : const Color(0xff2f4247),
+                              : const Color(0xff384b50),
                         ),
                         labelStyle: const TextStyle(
-                          fontSize: 10,
-                          color: Color(0xffe6eded),
+                          fontSize: 11.5,
+                          color: Color(0xfff0f5f5),
                         ),
                         onSelected: (_) => onSelectWeather(w),
                       ),
@@ -2120,9 +2408,9 @@ class _OfficeSettingsPopover extends StatelessWidget {
                 const Text(
                   'Room & Pets',
                   style: TextStyle(
-                    fontSize: 10.5,
+                    fontSize: 12,
                     fontWeight: FontWeight.w600,
-                    color: Color(0xffb8cbce),
+                    color: Color(0xffcfe0e3),
                   ),
                 ),
                 const SizedBox(height: 4),
@@ -3322,10 +3610,10 @@ class _LiveOfficeTicker extends StatelessWidget {
                   const Text(
                     'LIVE',
                     style: TextStyle(
-                      fontSize: 10,
+                      fontSize: 11,
                       fontWeight: FontWeight.w800,
                       letterSpacing: 0.6,
-                      color: Color(0xffe6eded),
+                      color: Color(0xffffffff),
                     ),
                   ),
                   const SizedBox(width: 7),
@@ -3337,9 +3625,9 @@ class _LiveOfficeTicker extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 11,
+                        fontSize: 12,
                         fontWeight: FontWeight.w600,
-                        color: Color(0xffb8cbce),
+                        color: Color(0xffd2e3e6),
                       ),
                     ),
                   ),
@@ -3348,8 +3636,8 @@ class _LiveOfficeTicker extends StatelessWidget {
                     expanded
                         ? Icons.keyboard_arrow_up
                         : Icons.keyboard_arrow_down,
-                    size: 14,
-                    color: const Color(0xff8a999b),
+                    size: 16,
+                    color: const Color(0xffb5c7c9),
                   ),
                 ],
               ),
@@ -3376,9 +3664,9 @@ class _LiveOfficeTicker extends StatelessWidget {
                         Text(
                           formatTimestampHms(event.timestampMs),
                           style: const TextStyle(
-                            fontSize: 9.5,
+                            fontSize: 11,
                             fontFeatures: [FontFeature.tabularFigures()],
-                            color: Color(0xff7f8b8d),
+                            color: Color(0xff9cb0b3),
                           ),
                         ),
                         const SizedBox(width: 6),
@@ -3388,8 +3676,8 @@ class _LiveOfficeTicker extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                              fontSize: 10.5,
-                              color: Color(0xffd2dfe1),
+                              fontSize: 12,
+                              color: Color(0xffebf2f3),
                             ),
                           ),
                         ),

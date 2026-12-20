@@ -55,7 +55,7 @@ bool isPlatformOffice3dSupported() {
 }
 
 (int, int) clampOffice3dDimensions(double rawW, double rawH) {
-  const int maxEdge = 1280;
+  const int maxEdge = 1600;
   var w = math.max(64.0, rawW.isFinite ? rawW : 800.0);
   var h = math.max(64.0, rawH.isFinite ? rawH : 520.0);
   final largest = math.max(w, h);
@@ -201,6 +201,18 @@ String _clipLabelText(String text, int maxLen) {
   return '${text.substring(0, maxLen - 3)}...';
 }
 
+String _formatCompactSessionLabel(String raw, int maxLen) {
+  final trimmed = raw.trim();
+  final slash = trimmed.lastIndexOf('/');
+  if (slash >= 0 && slash < trimmed.length - 1) {
+    final suffix = trimmed.substring(slash + 1).trim();
+    if (suffix.isNotEmpty) {
+      return _clipLabelText(suffix, maxLen);
+    }
+  }
+  return _clipLabelText(trimmed, maxLen);
+}
+
 int _labelPriorityScore(Office3DProjectedLabel l, bool isHovered) {
   final hasBubble = l.bubble != null && l.bubble!.trim().isNotEmpty;
   if (l.waiting) return 0;
@@ -242,8 +254,8 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
   }
 
   final isNarrow = viewportSize.width < 520.0;
-  final isClose = camDist < 11.2 && !isNarrow;
-  final isMid = camDist < 14.0 && !isNarrow;
+  final isClose = camDist < (isNarrow ? 10.5 : 11.5);
+  final isMid = camDist < (isNarrow ? 13.0 : 14.5);
 
   final focusedSessionIds = <String>{};
   for (final l in labels) {
@@ -316,11 +328,12 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
             label.error ||
             hovered ||
             (label.kind == 'session' && label.selected) ||
-            hasReactionBubble ||
-            (label.kind == 'host' && label.waiting);
+            hasReactionBubble;
         if (isUrgentOrFocused) {
           requestedMode = Office3DLabelRenderMode.full;
-          displayTitle = _clipLabelText(label.text, 22);
+          displayTitle = label.kind == 'session'
+              ? _formatCompactSessionLabel(label.text, 22)
+              : _clipLabelText(label.text, 22);
           displaySubtext =
               (label.kind == 'session' &&
                   (label.selected || hovered || isClose))
@@ -345,7 +358,7 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
               displayBubble = bubble;
             }
           case 'host':
-            if (hovered || label.waiting) {
+            if (hovered) {
               requestedMode = Office3DLabelRenderMode.full;
               displayTitle = _clipLabelText(label.text, 22);
               displayBubble = bubble;
@@ -369,7 +382,7 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
               displaySubtext = subtext;
             } else if (label.waiting || isMid) {
               requestedMode = Office3DLabelRenderMode.compact;
-              displayTitle = _clipLabelText(label.text, 24);
+              displayTitle = _clipLabelText(label.text, 26);
             }
           case 'subagent':
             final parentFocused =
@@ -377,7 +390,7 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
                 focusedSessionIds.contains(label.sessionId);
             if (hovered || parentFocused || isClose) {
               requestedMode = Office3DLabelRenderMode.compact;
-              displayTitle = _clipLabelText(label.text, 14);
+              displayTitle = _clipLabelText(label.text, 16);
               if (hovered || isClose) {
                 displayBubble = bubble;
               }
@@ -385,27 +398,31 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
               requestedMode = Office3DLabelRenderMode.dot;
             }
           case 'session':
+            final isIdleSession =
+                label.mood == 'napping' || label.mood == 'completed';
             if (label.waiting || label.error || label.selected || hovered) {
               requestedMode = Office3DLabelRenderMode.full;
-              displayTitle = _clipLabelText(label.text, 22);
+              displayTitle = _formatCompactSessionLabel(label.text, 24);
               if (label.selected || hovered || isClose) {
                 displaySubtext = subtext;
               }
               displayBubble = bubble;
             } else if (isClose) {
               requestedMode = Office3DLabelRenderMode.full;
-              displayTitle = _clipLabelText(label.text, 20);
+              displayTitle = _formatCompactSessionLabel(label.text, 22);
               displaySubtext = subtext;
               displayBubble = bubble;
+            } else if (isIdleSession) {
+              requestedMode = Office3DLabelRenderMode.dot;
             } else if (isMid) {
               requestedMode = Office3DLabelRenderMode.compact;
-              displayTitle = _clipLabelText(label.text, 16);
+              displayTitle = _formatCompactSessionLabel(label.text, 18);
               if (label.mood == 'typing' || label.mood == 'thinking') {
                 displayBubble = bubble;
               }
             } else {
               requestedMode = Office3DLabelRenderMode.compact;
-              displayTitle = _clipLabelText(label.text, 14);
+              displayTitle = _formatCompactSessionLabel(label.text, 16);
             }
           default:
             if (hovered || label.waiting || label.error) {
@@ -422,13 +439,13 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
       final center = Offset(sx, syBase);
       final dotRect = Rect.fromCenter(
         center: center,
-        width: 12.0,
-        height: 12.0,
+        width: 14.0,
+        height: 14.0,
       );
       final coveredByPill =
           label.kind == 'subagent' && occupied.any((r) => r.overlaps(dotRect));
       final overlapsDot = dotCenters.any(
-        (c) => (c.dx - sx).abs() < 9.0 && (c.dy - syBase).abs() < 9.0,
+        (c) => (c.dx - sx).abs() < 11.0 && (c.dy - syBase).abs() < 11.0,
       );
       if (coveredByPill || (label.kind != 'session' && overlapsDot)) {
         continue;
@@ -440,11 +457,11 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
           label: label,
           mode: Office3DLabelRenderMode.dot,
           center: center,
-          hitRect: Rect.fromCenter(center: center, width: 22.0, height: 22.0),
+          hitRect: Rect.fromCenter(center: center, width: 28.0, height: 28.0),
           displayTitle: '',
           isHovered: hovered,
-          pillWidth: 10.0,
-          pillHeight: 10.0,
+          pillWidth: 12.0,
+          pillHeight: 12.0,
           dotColor: dotColor ?? const Color(0xff7fd1c7),
         ),
       );
@@ -452,15 +469,15 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
     }
 
     final hasDot = dotColor != null;
-    final titleW = displayTitle.length * 6.8 + (hasDot ? 11.0 : 0.0);
-    final subW = displaySubtext != null ? displaySubtext.length * 5.8 : 0.0;
-    final pillW = math.max(36.0, math.max(titleW, subW) + 14.0);
-    final pillH = displaySubtext != null ? 31.0 : 20.0;
+    final titleW = displayTitle.length * 7.8 + (hasDot ? 13.0 : 0.0);
+    final subW = displaySubtext != null ? displaySubtext.length * 6.4 : 0.0;
+    final pillW = math.max(46.0, math.max(titleW, subW) + 18.0);
+    final pillH = displaySubtext != null ? 40.0 : 26.0;
     final bubbleW = displayBubble != null
-        ? math.max(40.0, displayBubble.length * 6.4 + 14.0)
+        ? math.max(52.0, displayBubble.length * 7.2 + 18.0)
         : 0.0;
     final footW = math.max(pillW, bubbleW);
-    final topExtra = displayBubble != null ? 26.0 : 0.0;
+    final topExtra = displayBubble != null ? 30.0 : 0.0;
 
     if (density == OfficeLabelDensity.all) {
       var sy = syBase;
@@ -475,7 +492,7 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
           occupied.add(candidate);
           break;
         }
-        sy -= 22.0;
+        sy -= 26.0;
       }
       final center = Offset(sx, sy);
       planned.add(
@@ -509,9 +526,9 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
         (label.kind == 'host' && label.waiting);
 
     final offsets = isPriority
-        ? const [0.0, -20.0]
+        ? const [0.0, -28.0]
         : (label.kind == 'session' || label.kind == 'subagent')
-        ? const [0.0, -18.0]
+        ? const [0.0, -24.0]
         : const [0.0];
 
     var chosenSy = syBase;
@@ -587,8 +604,8 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
       final center = Offset(sx, syBase);
       final dotRect = Rect.fromCenter(
         center: center,
-        width: 12.0,
-        height: 12.0,
+        width: 14.0,
+        height: 14.0,
       );
       dotCenters.add(center);
       occupied.add(dotRect.inflate(2.0));
@@ -597,11 +614,11 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
           label: label,
           mode: Office3DLabelRenderMode.dot,
           center: center,
-          hitRect: Rect.fromCenter(center: center, width: 22.0, height: 22.0),
+          hitRect: Rect.fromCenter(center: center, width: 28.0, height: 28.0),
           displayTitle: '',
           isHovered: hovered,
-          pillWidth: 10.0,
-          pillHeight: 10.0,
+          pillWidth: 12.0,
+          pillHeight: 12.0,
           dotColor: dotColor ?? const Color(0xff7fd1c7),
         ),
       );
@@ -974,7 +991,7 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
 
   @override
   Widget build(BuildContext context) {
-    final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 1.5);
+    final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 2.0);
     return LayoutBuilder(
       builder: (context, constraints) {
         final vw = constraints.maxWidth.isFinite
@@ -1116,43 +1133,43 @@ class _ProjectedLabelsPainter extends CustomPainter {
   ) {
     if (label.waiting) {
       return (
-        const Color(0xe8332711),
-        const Color(0xffffc857),
-        const Color(0xffffe2a8),
+        const Color(0xf538270a),
+        const Color(0xffffd166),
+        const Color(0xfffff2c2),
       );
     }
     if (label.error) {
       return (
-        const Color(0xe835191c),
+        const Color(0xf53a161a),
         const Color(0xffff7b72),
-        const Color(0xffffb8b2),
+        const Color(0xffffd6d2),
       );
     }
     return switch (label.mood ?? label.kind) {
       'thinking' => (
-        const Color(0xe8211b30),
-        const Color(0xffcfa8ff),
-        const Color(0xffe9dcff),
+        const Color(0xf4231c36),
+        const Color(0xffd7b8ff),
+        const Color(0xfff1e8ff),
       ),
       'subagent' => (
-        const Color(0xe8142725),
+        const Color(0xf4132a27),
         const Color(0xff5fd38d),
-        const Color(0xffd9f7e6),
+        const Color(0xffe2faec),
       ),
       'resident' => (
-        const Color(0xe8241d15),
-        const Color(0xffd4a373),
-        const Color(0xfff2dfc8),
+        const Color(0xf4282016),
+        const Color(0xffe2b07d),
+        const Color(0xfff7e7d4),
       ),
       'pet' => (
-        const Color(0xe8331a24),
+        const Color(0xf4361925),
         const Color(0xffff8fa3),
-        const Color(0xffffd6df),
+        const Color(0xffffdfe6),
       ),
       _ => (
-        const Color(0xe8162528),
-        const Color(0xff4b878d),
-        const Color(0xffe6eded),
+        const Color(0xf4111c20),
+        const Color(0xff56989f),
+        const Color(0xfff2f7f8),
       ),
     };
   }
@@ -1179,33 +1196,33 @@ class _ProjectedLabelsPainter extends CustomPainter {
         final dotColor = item.dotColor ?? const Color(0xff7fd1c7);
         canvas.drawCircle(
           center.translate(0, 1.0),
-          4.8,
-          Paint()..color = const Color(0x66000000),
+          6.0,
+          Paint()..color = const Color(0x77000000),
         );
         canvas.drawCircle(
           center,
-          4.8,
-          Paint()..color = const Color(0xe011191b),
+          6.0,
+          Paint()..color = const Color(0xee0d1518),
         );
         canvas.drawCircle(
           center,
-          4.8,
+          6.0,
           Paint()
             ..color = item.isHovered
                 ? const Color(0xff9cf0e4)
-                : const Color(0xff2c3b3f)
+                : const Color(0xff4a646a)
             ..style = PaintingStyle.stroke
-            ..strokeWidth = item.isHovered ? 1.4 : 1.0,
+            ..strokeWidth = item.isHovered ? 1.6 : 1.2,
         );
-        canvas.drawCircle(center, 3.2, Paint()..color = dotColor);
+        canvas.drawCircle(center, 3.8, Paint()..color = dotColor);
         if (item.isHovered) {
           canvas.drawCircle(
             center,
-            6.5,
+            7.8,
             Paint()
               ..color = const Color(0x889cf0e4)
               ..style = PaintingStyle.stroke
-              ..strokeWidth = 1.2,
+              ..strokeWidth = 1.4,
           );
         }
         continue;
@@ -1216,20 +1233,24 @@ class _ProjectedLabelsPainter extends CustomPainter {
       final isWindow = label.kind == 'window';
       final dotColor = item.dotColor;
       final hasDot = dotColor != null;
-      final titleFg = label.selected || label.waiting || isWhiteboard
-          ? const Color(0xffe6eded)
+      final titleFg = label.waiting
+          ? const Color(0xfffff2c2)
+          : label.error
+          ? const Color(0xffffd6d2)
+          : label.selected || isWhiteboard
+          ? const Color(0xffffffff)
           : isCafe
-          ? const Color(0xffe8ccb0)
+          ? const Color(0xfff5d8ba)
           : isWindow
-          ? const Color(0xffbde4f4)
-          : const Color(0xffb8cbce);
+          ? const Color(0xffd4f0ff)
+          : const Color(0xfff2f7f8);
 
       final titleTp = TextPainter(
         text: TextSpan(
           text: item.displayTitle,
           style: TextStyle(
-            fontSize: 11,
-            fontWeight: FontWeight.w600,
+            fontSize: 13,
+            fontWeight: FontWeight.w700,
             color: titleFg,
           ),
         ),
@@ -1244,11 +1265,11 @@ class _ProjectedLabelsPainter extends CustomPainter {
           text: TextSpan(
             text: subtext,
             style: TextStyle(
-              fontSize: 9.5,
-              fontWeight: FontWeight.w500,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
               color: label.waiting
-                  ? const Color(0xfff0cf8a)
-                  : const Color(0xff8fa7ab),
+                  ? const Color(0xffffdfa0)
+                  : const Color(0xffcfe0e3),
             ),
           ),
           maxLines: 1,
@@ -1257,12 +1278,12 @@ class _ProjectedLabelsPainter extends CustomPainter {
       }
 
       final measuredContentW = math.max(
-        titleTp.width + (hasDot ? 11.0 : 0.0),
+        titleTp.width + (hasDot ? 13.0 : 0.0),
         subTp?.width ?? 0.0,
       );
-      final pillW = math.max(item.pillWidth, measuredContentW + 14.0);
+      final pillW = math.max(item.pillWidth, measuredContentW + 18.0);
       final pillH = item.pillHeight;
-      final bubbleOffsetY = (pillH * 0.5) + 15.0;
+      final bubbleOffsetY = (pillH * 0.5) + 18.0;
 
       if (item.displayBubble != null && item.displayBubble!.isNotEmpty) {
         final (bBg, bBorder, bFg) = _bubblePalette(label);
@@ -1278,20 +1299,20 @@ class _ProjectedLabelsPainter extends CustomPainter {
 
       final rrect = RRect.fromRectAndRadius(
         Rect.fromCenter(center: center, width: pillW, height: pillH),
-        const Radius.circular(6),
+        const Radius.circular(8),
       );
       canvas.drawRRect(
         rrect.shift(const Offset(0, 1.5)),
-        Paint()..color = const Color(0x66000000),
+        Paint()..color = const Color(0x77000000),
       );
       canvas.drawRRect(
         rrect,
         Paint()
           ..color = isCafe
-              ? const Color(0xe01c1610)
+              ? const Color(0xf0211912)
               : isWindow
-              ? const Color(0xe0101d24)
-              : const Color(0xe011191b),
+              ? const Color(0xf0101e26)
+              : const Color(0xf00f171a),
       );
       canvas.drawRRect(
         rrect,
@@ -1299,39 +1320,42 @@ class _ProjectedLabelsPainter extends CustomPainter {
           ..color = item.isHovered
               ? const Color(0xff9cf0e4)
               : label.waiting
-              ? const Color(0xffffc857)
+              ? const Color(0xffffd166)
               : label.error
               ? const Color(0xffff7b72)
               : (label.selected || isWhiteboard)
               ? const Color(0xff7fd1c7)
               : isCafe
-              ? const Color(0xffd4a373)
+              ? const Color(0xffe2b07d)
               : isWindow
-              ? const Color(0xff4a7b94)
-              : const Color(0xff2c3b3f)
+              ? const Color(0xff5fa2c2)
+              : const Color(0xff4a646a)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = item.isHovered ? 1.6 : 1.0,
+          ..strokeWidth = item.isHovered ? 1.8 : 1.3,
       );
 
-      final titleRowW = titleTp.width + (hasDot ? 11.0 : 0.0);
+      final titleRowW = titleTp.width + (hasDot ? 13.0 : 0.0);
       final titleLeft = center.dx - titleRowW * 0.5;
       final titleTop = subTp != null
-          ? center.dy - pillH * 0.5 + 3.5
+          ? center.dy - pillH * 0.5 + 4.5
           : center.dy - titleTp.height * 0.5;
       if (hasDot) {
         canvas.drawCircle(
-          Offset(titleLeft + 3.0, titleTop + titleTp.height * 0.5),
-          3.0,
+          Offset(titleLeft + 3.5, titleTop + titleTp.height * 0.5),
+          3.6,
           Paint()..color = dotColor,
         );
       }
-      titleTp.paint(canvas, Offset(titleLeft + (hasDot ? 9.5 : 0.0), titleTop));
+      titleTp.paint(
+        canvas,
+        Offset(titleLeft + (hasDot ? 11.5 : 0.0), titleTop),
+      );
       if (subTp != null) {
         subTp.paint(
           canvas,
           Offset(
             center.dx - subTp.width * 0.5,
-            titleTop + titleTp.height + 1.0,
+            titleTop + titleTp.height + 2.0,
           ),
         );
       }
@@ -1350,22 +1374,18 @@ class _ProjectedLabelsPainter extends CustomPainter {
     final tp = TextPainter(
       text: TextSpan(
         text: text,
-        style: TextStyle(
-          fontSize: 10.5,
-          fontWeight: FontWeight.w600,
-          color: fg,
-        ),
+        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: fg),
       ),
       maxLines: 1,
       textDirection: TextDirection.ltr,
     )..layout();
-    final bw = tp.width + 14;
-    const bh = 19.0;
+    final bw = tp.width + 18;
+    const bh = 24.0;
     final rect = Rect.fromCenter(center: center, width: bw, height: bh);
-    final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(7));
+    final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(8));
     canvas.drawRRect(
       rrect.shift(const Offset(0, 1.5)),
-      Paint()..color = const Color(0x55000000),
+      Paint()..color = const Color(0x66000000),
     );
     canvas.drawRRect(rrect, Paint()..color = bg);
     canvas.drawRRect(
@@ -1373,28 +1393,28 @@ class _ProjectedLabelsPainter extends CustomPainter {
       Paint()
         ..color = border
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.0,
+        ..strokeWidth = 1.3,
     );
 
     final tail = Path()
-      ..moveTo(center.dx - 4, rect.bottom - 0.5)
-      ..lineTo(center.dx, rect.bottom + 4.5)
-      ..lineTo(center.dx + 4, rect.bottom - 0.5)
+      ..moveTo(center.dx - 4.5, rect.bottom - 0.5)
+      ..lineTo(center.dx, rect.bottom + 5.0)
+      ..lineTo(center.dx + 4.5, rect.bottom - 0.5)
       ..close();
     canvas.drawPath(tail, Paint()..color = bg);
     canvas.drawLine(
-      Offset(center.dx - 4, rect.bottom),
-      Offset(center.dx, rect.bottom + 4.5),
+      Offset(center.dx - 4.5, rect.bottom),
+      Offset(center.dx, rect.bottom + 5.0),
       Paint()
         ..color = border
-        ..strokeWidth = 1.0,
+        ..strokeWidth = 1.3,
     );
     canvas.drawLine(
-      Offset(center.dx + 4, rect.bottom),
-      Offset(center.dx, rect.bottom + 4.5),
+      Offset(center.dx + 4.5, rect.bottom),
+      Offset(center.dx, rect.bottom + 5.0),
       Paint()
         ..color = border
-        ..strokeWidth = 1.0,
+        ..strokeWidth = 1.3,
     );
 
     tp.paint(

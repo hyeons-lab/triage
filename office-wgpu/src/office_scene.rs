@@ -390,7 +390,7 @@ impl OfficeSceneGraph {
         self.update_window(world);
         self.update_whiteboard(world);
         self.update_door(world.door_open_frac);
-        self.update_pendants(world.lights_on);
+        self.update_pendants(world.lights_on, world.sky_phase == SkyPhase::Night);
         self.update_cafe(world);
         self.update_lounge(world);
         self.update_ambient_life(world);
@@ -433,13 +433,13 @@ impl OfficeSceneGraph {
                     [0.15, 0.11, 0.13],
                 ),
                 SkyPhase::Night => (
-                    [0.32, 0.42, 0.62],
-                    [0.16, 0.14, 0.14],
-                    0.34,
+                    [0.50, 0.60, 0.78],
+                    [0.28, 0.24, 0.22],
+                    0.52,
                     Vec3::new(0.26, 0.85, 0.48),
-                    0.78,
-                    [0.54, 0.66, 0.94],
-                    [0.07, 0.09, 0.12],
+                    1.35,
+                    [0.76, 0.84, 0.98],
+                    [0.09, 0.11, 0.14],
                 ),
             };
 
@@ -651,7 +651,7 @@ impl OfficeSceneGraph {
         }
     }
 
-    fn update_pendants(&mut self, lights_on: bool) {
+    fn update_pendants(&mut self, lights_on: bool, is_night: bool) {
         let shade_em = if lights_on { 0.05 } else { 0.0 };
         let (bulb_col, bulb_em) = if lights_on {
             ([1.0, 0.92, 0.72, 1.0], 0.95)
@@ -672,7 +672,13 @@ impl OfficeSceneGraph {
                 .get::<&mut PointLight>(self.pendants.lights[i])
             {
                 pl.enabled = lights_on;
-                pl.intensity = if lights_on { 1.35 } else { 0.0 };
+                pl.intensity = if !lights_on {
+                    0.0
+                } else if is_night {
+                    2.20
+                } else {
+                    1.50
+                };
             }
         }
     }
@@ -2554,9 +2560,14 @@ fn update_character_pose(
     }
 
     set_visible(engine, rig.selection_ring, selected);
-    set_color_emissive(engine, rig.torso, shirt_color, 0.05);
-    set_color_emissive(engine, rig.left_arm, shirt_color, 0.05);
-    set_color_emissive(engine, rig.right_arm, shirt_color, 0.05);
+    let shirt_em = if matches!(mood, WorkerMood::Napping | WorkerMood::Completed) {
+        0.08
+    } else {
+        0.14
+    };
+    set_color_emissive(engine, rig.torso, shirt_color, shirt_em);
+    set_color_emissive(engine, rig.left_arm, shirt_color, shirt_em);
+    set_color_emissive(engine, rig.right_arm, shirt_color, shirt_em);
 
     let bob = if is_walking {
         (anim_t * 11.0).sin().abs() * 0.055
@@ -3014,7 +3025,7 @@ fn spawn_desk_rig(engine: &mut EngineWorld, assets: &SharedAssets, desk: &DeskEn
         Vec3::new(0.0, 0.74, 0.0),
         Vec3::new(1.04, 0.045, 0.58),
         0.0,
-        [0.64, 0.45, 0.30, 1.0],
+        [0.82, 0.68, 0.50, 1.0],
         0.0,
     );
     spawn_child_box(
