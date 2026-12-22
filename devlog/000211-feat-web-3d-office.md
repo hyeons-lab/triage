@@ -26,6 +26,7 @@ Enable the 3D Virtual Office on Flutter Web using `office-wgpu` compiled to `was
 - `crates/triaged/Cargo.toml`, `.github/workflows/ci.yml`: Included `dist/office_wgpu/**/*` in `triaged` packaging; added `office-wgpu-web` CI job (fmt, `wasm32` clippy, native tests, `shellcheck`, and `scripts/generate-office-wgpu-web.sh --check`); added `test/office_3d_web_compat_test.dart` to the Chrome web test step.
 - `flutter/triage_client/test/office_3d_texture_view_test.dart`, `test/office_3d_web_compat_test.dart`: Updated platform support test and added `buildSurface`/`onUnavailable` fallback widget test plus web-compat test.
 - `office-wgpu/crates/triage-engine3d/src/lib.rs`, `flutter/triage_client/web/office_wgpu/`: Matched `office-wgpu/src/renderer.rs` by skipping `offscreen_pbr_shadow_renderer_produces_shaded_frame` when headless CI has no GPU adapter, and regenerated `source.sha256` bindings.
+- `scripts/generate-office-wgpu-web.sh`: Normalized host-dependent rustc `-C metadata` crate hashes (`_[0-9a-f]{15,16}___`) and `shim_idx: <N>` in temporary copies during `--check` JS comparison so Linux CI matches Windows-generated bindings while still failing on any real JS/ABI drift.
 
 ## Progress
 
@@ -38,4 +39,5 @@ Enable the 3D Virtual Office on Flutter Web using `office-wgpu` compiled to `was
 ## Commits
 
 - d5f5a99 — feat(office): add WebGPU/WebGL2 3D office support for Flutter web
-- HEAD — fix(office): skip offscreen GPU test when no adapter is available
+- 87ca8d5 — fix(office): skip offscreen GPU test when no adapter is available
+- HEAD — fix(ci): normalize rustc crate hashes in web bindings check

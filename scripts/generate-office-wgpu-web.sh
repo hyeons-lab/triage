@@ -173,7 +173,33 @@ PY
     exit 1
   fi
 
-  if ! diff -u "$OUT_DIR/triage_office_wgpu.js" "$SCRATCH/triage_office_wgpu.js"; then
+  # Normalize host-dependent rustc -C metadata crate hashes and closure shim
+  # indices when comparing across OSes (checked-in JS/wasm remain untouched so
+  # their internal symbol names stay in lockstep).
+  js_in_path="$OUT_DIR/triage_office_wgpu.js"
+  js_fresh_path="$SCRATCH/triage_office_wgpu.js"
+  norm_in_path="$SCRATCH/checked_in.norm.js"
+  norm_fresh_path="$SCRATCH/fresh.norm.js"
+  if command -v cygpath >/dev/null 2>&1; then
+    js_in_path="$(cygpath -w "$js_in_path")"
+    js_fresh_path="$(cygpath -w "$js_fresh_path")"
+    norm_in_path="$(cygpath -w "$norm_in_path")"
+    norm_fresh_path="$(cygpath -w "$norm_fresh_path")"
+  fi
+  "$PYTHON_BIN" - "$js_in_path" "$norm_in_path" "$js_fresh_path" "$norm_fresh_path" <<'PY'
+import pathlib, re, sys
+
+hash_re = re.compile(r"_[0-9a-f]{15,16}___")
+shim_re = re.compile(r"shim_idx: \d+")
+
+for src, dst in ((sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])):
+    text = pathlib.Path(src).read_text(encoding="utf-8").replace("\r\n", "\n")
+    text = hash_re.sub("_<crate_hash>___", text)
+    text = shim_re.sub("shim_idx: <N>", text)
+    pathlib.Path(dst).write_bytes(text.encode("utf-8"))
+PY
+
+  if ! diff -u "$SCRATCH/checked_in.norm.js" "$SCRATCH/fresh.norm.js"; then
     echo "error: office-wgpu web JS bindings are out of date." >&2
     echo "       Run scripts/generate-office-wgpu-web.sh and commit the result." >&2
     exit 1
