@@ -22,6 +22,7 @@ Fix the odd z-fighting lines and non-scaling desk layout in the Virtual Office w
 - [x] Overhaul Virtual Office legibility (camera framing, night contrast, typography, Active filter, HUD diet) and verify tests/APK
 - [x] Make Whiteboard Sessions searchable/scrollable across all sessions and upgrade 2D canvas labels/dot collapse
 - [x] Fix Virtual Office "Jump to Terminal" hook session ID resolution and external session UI state
+- [x] Update `chat_workspace_test.dart` assertion from `'Ambient On'` to `'Scene'` after `adbca8e` moved ambient controls into the `Scene` popover
 
 ## What Changed
 - 2026-12-19T18:54-0800 `devlog/000207-fix-office-scaling-and-zfighting.md`, `devlog/plans/000207-01-fix-office-scaling-and-zfighting.md`: Initialized branch devlog and implementation plan.
@@ -34,9 +35,11 @@ Fix the odd z-fighting lines and non-scaling desk layout in the Virtual Office w
 - 2026-12-19T22:13-0800 `flutter/triage_client/lib/widgets/virtual_office_view.dart`, `flutter/triage_client/test/virtual_office_view_test.dart`: Added searchable/scrollable `ListView.builder` on Whiteboard `Sessions` (removing the 30-row cap) and expanded Kanban columns up to 12 with `+N more` indicator; upgraded `_VirtualOfficePainter` 2D tags (`13.5px`), speech bubbles (`13.0px`), status dots (`5.5 / 3.6`), slash-suffix label formatting, and idle-to-dot collapse in `Smart` mode. Verified `dart format`, `flutter analyze` (0 issues), and 25/25 Flutter virtual office tests passing.
 - 2026-12-20T08:06-0800 `devlog/plans/000207-03-fix-jump-to-terminal-session-resolution.md`, `crates/triage-hook/src/main.rs`, `crates/triaged/src/session.rs`: Added plan 000207-03; updated `triage-hook` `extract_session_id` via `extract_session_id_with_env` to prefer `TRIAGE_SESSION_ID` over payload conversation UUIDs; updated `triaged::judge_tool_call` to resolve target sessions via `resolve_session_for_hook` and `report_agent_hook_event` to fall back to valid external `SessionId` values so external desks receive lifecycle transitions; added Rust unit tests (51/51 `triage-hook`, 3/3 targeted `triaged`, `cargo fmt --check`, and `cargo clippy -p triage-hook -p triaged --all-targets -- -D warnings` passed).
 - 2026-12-20T08:06-0800 `flutter/triage_client/lib/models/virtual_office_scene.dart`, `flutter/triage_client/lib/main.dart`, `flutter/triage_client/lib/widgets/virtual_office_view.dart`, `flutter/triage_client/test/virtual_office_scene_test.dart`, `flutter/triage_client/test/virtual_office_view_test.dart`: Added `OfficeDeskNode.hasTerminalSession`, indexed both `remoteSessionId` and `sessionId` in `sessionLabelsById`, added `SnackBar` feedback in `_jumpToChatSession` when no matching terminal exists, disabled jump controls cleanly for external desks (`'External session'`, `Icons.link_off`, Waiting banner focus), and added scene/widget tests (`dart format`, `flutter analyze`, 26/26 Flutter tests passed).
+- 2026-12-21T23:07-0800 `flutter/triage_client/test/chat_workspace_test.dart`: Updated the Office/Feed toggle test assertions from `'Ambient On'` to `'Scene'` to match commit `adbca8e`, which moved the ambient life toggle from the top-right HUD into the `'Scene'` settings popover.
 
 ## Commits
 - 2d416aa: fix(office): paginate virtual office floors and prevent desk overlap z-fighting
 - adbca8e: fix(office): improve virtual office legibility, contrast, and HUD density
 - 2cefd61: fix(office): add searchable whiteboard sessions and upgrade 2D office labels
-- HEAD: fix(office): resolve hook session ids and mark external desks
+- bbea602: fix(office): resolve hook session ids and mark external desks
+- HEAD: test(office): update chat_workspace_test for Scene HUD popover
