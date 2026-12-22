@@ -752,6 +752,7 @@ fn lifecycle_install_fake_actor(
                 last_input_ms: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 lifecycle: Arc::new(super::super::ActorLifecycleShared::default()),
                 exited,
+                clean_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
             lease: super::super::InputLeaseState::default(),
             launch: super::super::PersistedSessionLaunch {
