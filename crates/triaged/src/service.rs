@@ -70,7 +70,7 @@ fn print_usage() {
          uninstall  stop triaged and remove the login registration\n\
          start      start the installed service\n\
          stop       stop the installed service\n\
-         restart    restart the service (on Unix, gracefully reloads with zero downtime; on Windows, restarts the task; also `reload`)\n\
+         restart    restart the service (gracefully reloads with zero downtime; also `reload`)\n\
          status     show whether the service is installed and running"
     );
 }
@@ -179,7 +179,59 @@ pub fn reload_daemon() -> Result<()> {
         println!("triaged reload initiated (replacement daemon spawned in background).");
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use crate::ipc::{IpcClient, default_socket_path};
+        use std::os::windows::process::CommandExt;
+        use triage_core::session::SessionApi;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        let pipe_path = default_socket_path();
+        let ctx = ServiceContext::detect()?;
+        let old_client = IpcClient::new(pipe_path.clone());
+        let Ok((_, old_token)) = old_client.daemon_identity() else {
+            println!("No running triaged daemon found. Starting service...");
+            return platform::start(&ctx);
+        };
+
+        let mut child = std::process::Command::new(&ctx.exe)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("spawning replacement triaged daemon in background")?;
+
+        let start = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(60);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        while start.elapsed() < timeout {
+            let client = IpcClient::new(pipe_path.clone());
+            if let Ok((_, current_token)) = client.daemon_identity()
+                && current_token != old_token
+                && let Ok(sessions) = client.list_sessions()
+            {
+                println!(
+                    "triaged daemon reloaded successfully ({} live sessions preserved).",
+                    sessions.len()
+                );
+                return Ok(());
+            }
+            if let Ok(Some(status)) = child.try_wait()
+                && !status.success()
+            {
+                anyhow::bail!("replacement triaged daemon exited early with {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+
+        println!("triaged reload initiated (replacement daemon spawned in background).");
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let ctx = ServiceContext::detect()?;
         platform::restart(&ctx)
@@ -563,10 +615,7 @@ fn pid_file_path() -> Option<PathBuf> {
 #[cfg(windows)]
 pub fn record_running_pid() {
     if let Some(path) = pid_file_path() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, std::process::id().to_string());
+        let _ = atomic_write_file(&path, &std::process::id().to_string());
     }
 }
 
@@ -755,7 +804,7 @@ fn schtasks_create_args(exe: &Path) -> Vec<String> {
 /// `crate::shutdown::disable_rescue`), which matters because this runs *before* the
 /// stop is attempted: a stop that then fails must not leave a still-running daemon
 /// permanently unable to save its sessions.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn disable_daemon_shutdown_rescue() {
     let socket_path = crate::ipc::default_socket_path();
     if let Err(error) = crate::ipc::IpcClient::new(socket_path).disable_shutdown_rescue() {
@@ -763,8 +812,7 @@ fn disable_daemon_shutdown_rescue() {
     }
 }
 
-/// Windows has no handover and so no shutdown rescue to disable.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn disable_daemon_shutdown_rescue() {}
 
 // ---------------------------------------------------------------------------
@@ -1026,28 +1074,36 @@ mod platform {
     }
 
     pub(super) fn stop(_ctx: &ServiceContext) -> Result<()> {
-        // The logon task launches the daemon detached, so there's no task
-        // instance to end — kill the process directly. Prefer the PID the daemon
-        // recorded at startup so we stop exactly the service-managed daemon and
-        // not a triaged the user started by hand. The PID file can be stale (the
-        // daemon was force-killed last time, or its PID was reused), so only the
-        // image-name-filtered kill counts as success; otherwise fall back to
-        // killing by image name.
-        let killed_by_pid = recorded_pid().is_some_and(taskkill_pid);
-        if !killed_by_pid {
-            // Fall back to killing by image name — but exclude our own PID: this
-            // CLI (`triaged service stop` / `uninstall`) is itself a triaged.exe,
-            // so a blanket `/IM` would terminate the command mid-run (e.g.
-            // `uninstall` would never reach `schtasks /Delete`).
-            let _ = Command::new("taskkill")
-                .args([
-                    "/FI",
-                    "IMAGENAME eq triaged.exe",
-                    "/FI",
-                    &format!("PID ne {}", std::process::id()),
-                    "/F",
-                ])
-                .status();
+        let pipe_path = crate::ipc::default_socket_path();
+        let client = crate::ipc::IpcClient::new(pipe_path.clone());
+        let stopped_gracefully = if client.shutdown_daemon().is_ok() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if client.daemon_identity().is_err() {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        } else {
+            false
+        };
+
+        if !stopped_gracefully {
+            let killed_by_pid = recorded_pid().is_some_and(taskkill_pid);
+            if !killed_by_pid {
+                let _ = Command::new("taskkill")
+                    .args([
+                        "/FI",
+                        "IMAGENAME eq triaged.exe",
+                        "/FI",
+                        &format!("PID ne {}", std::process::id()),
+                        "/F",
+                    ])
+                    .status();
+            }
         }
         // Always drop the PID file so a stale PID is never read again.
         if let Some(path) = pid_file_path() {
@@ -1084,9 +1140,8 @@ mod platform {
             .ok()
     }
 
-    pub(super) fn restart(ctx: &ServiceContext) -> Result<()> {
-        let _ = stop(ctx);
-        start(ctx)
+    pub(super) fn restart(_ctx: &ServiceContext) -> Result<()> {
+        super::reload_daemon()
     }
 
     pub(super) fn status(_ctx: &ServiceContext) -> Result<()> {

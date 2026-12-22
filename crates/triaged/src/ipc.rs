@@ -2,7 +2,9 @@
 // the named-pipe transport touches no filesystem entries.
 #[cfg(any(unix, test))]
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
+#[cfg(unix)]
+use std::io::BufWriter;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(unix)]
@@ -11,14 +13,14 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use triage_core::activity::{
@@ -48,15 +50,15 @@ use crate::session::SessionManager;
 
 const SUBSCRIPTION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Random identity for this daemon instance. Unlike a PID, launchd cannot reuse it
-/// for the process it starts after a handover owner is killed.
-#[cfg(unix)]
+/// Random identity for this daemon instance. Unlike a PID, launchd/Windows cannot
+/// reuse it for the process started after a handover owner is killed.
+#[cfg(any(unix, windows))]
 static DAEMON_INSTANCE_TOKEN: OnceLock<[u8; 16]> = OnceLock::new();
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static DAEMON_LINEAGE_TOKEN: std::sync::Mutex<Option<[u8; 16]>> = std::sync::Mutex::new(None);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn daemon_instance_token() -> [u8; 16] {
     *DAEMON_INSTANCE_TOKEN.get_or_init(|| {
         let mut token = [0u8; 16];
@@ -65,14 +67,14 @@ pub(crate) fn daemon_instance_token() -> [u8; 16] {
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn inherit_daemon_lineage(token: [u8; 16]) {
     *DAEMON_LINEAGE_TOKEN
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn daemon_lineage_token() -> [u8; 16] {
     DAEMON_LINEAGE_TOKEN
         .lock()
@@ -91,22 +93,76 @@ fn daemon_lineage_token() -> [u8; 16] {
 mod transport {
     use super::*;
 
-    /// A server-side accepted local IPC stream (yielded by the listener). On
-    /// Unix the accept loop uses `UnixStream` directly; this alias names the
-    /// Windows `local_socket::Stream` that `handle_connection` consumes.
-    #[cfg(windows)]
-    pub type LocalStream = interprocess::local_socket::Stream;
-
-    /// A client-side connected local IPC stream. On Unix this is the same
-    /// `UnixStream`; on Windows we use the raw named-pipe stream rather than the
-    /// `local_socket::Stream` wrapper so the connect can take a wait timeout
-    /// (the cross-platform `local_socket` connect hardcodes an unbounded wait).
+    /// A client-side connected local IPC stream. On Unix this is a `UnixStream`;
+    /// on Windows it wraps `tokio::net::windows::named_pipe::NamedPipeClient`
+    /// with a current-thread runtime so reads/writes enforce real timeouts.
     #[cfg(unix)]
     pub type ClientStream = UnixStream;
     #[cfg(windows)]
-    pub type ClientStream = interprocess::os::windows::named_pipe::DuplexPipeStream<
-        interprocess::os::windows::named_pipe::pipe_mode::Bytes,
-    >;
+    pub struct ClientStream {
+        // Declare `pipe` before `rt` so the NamedPipeClient always drops while
+        // its Tokio runtime is still alive, letting mio drain IOCP on teardown.
+        pipe: tokio::net::windows::named_pipe::NamedPipeClient,
+        rt: tokio::runtime::Runtime,
+        read_timeout: Option<Duration>,
+        write_timeout: Option<Duration>,
+    }
+
+    #[cfg(windows)]
+    impl std::io::Read for ClientStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            use tokio::io::AsyncReadExt;
+            let timeout = self.read_timeout;
+            self.rt.block_on(async {
+                match timeout {
+                    Some(dur) => tokio::time::timeout(dur, self.pipe.read(buf))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(ErrorKind::TimedOut, "named pipe read timed out")
+                        })?,
+                    None => self.pipe.read(buf).await,
+                }
+            })
+        }
+    }
+
+    #[cfg(windows)]
+    impl std::io::Write for ClientStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            use tokio::io::AsyncWriteExt;
+            let timeout = self.write_timeout;
+            self.rt.block_on(async {
+                match timeout {
+                    Some(dur) => tokio::time::timeout(dur, self.pipe.write(buf))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(ErrorKind::TimedOut, "named pipe write timed out")
+                        })?,
+                    None => self.pipe.write(buf).await,
+                }
+            })
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            use tokio::io::AsyncWriteExt;
+            let timeout = self.write_timeout;
+            self.rt.block_on(async {
+                match timeout {
+                    Some(dur) => {
+                        tokio::time::timeout(dur, self.pipe.flush())
+                            .await
+                            .map_err(|_| {
+                                std::io::Error::new(
+                                    ErrorKind::TimedOut,
+                                    "named pipe flush timed out",
+                                )
+                            })?
+                    }
+                    None => self.pipe.flush().await,
+                }
+            })
+        }
+    }
 
     /// Upper bound on how long a client waits for a daemon instance to become
     /// available. The accept loop re-arms in microseconds, so this only matters
@@ -114,9 +170,10 @@ mod transport {
     /// (`ERROR_PIPE_BUSY`) could block the client indefinitely.
     #[cfg(windows)]
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+    #[cfg(windows)]
+    const ERROR_PIPE_BUSY: i32 = 231;
 
     pub const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(12);
-    #[cfg(unix)]
     const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
     #[cfg(unix)]
@@ -137,24 +194,49 @@ mod transport {
 
     #[cfg(windows)]
     pub fn set_read_timeout(
-        _stream: &ClientStream,
-        _timeout: Option<Duration>,
+        stream: &mut ClientStream,
+        timeout: Option<Duration>,
     ) -> std::io::Result<()> {
+        stream.read_timeout = timeout;
         Ok(())
     }
 
     #[cfg(windows)]
     pub fn connect(path: &Path) -> std::io::Result<ClientStream> {
-        use interprocess::ConnectWaitMode;
-        use interprocess::os::windows::named_pipe::{DuplexPipeStream, pipe_mode::Bytes};
-        // `connect_by_path` does not prepend the `\\.\pipe\` prefix, so pass the
-        // fully-qualified endpoint. A missing daemon fails fast (the pipe does
-        // not exist); only an all-instances-busy pipe consumes the timeout.
+        use tokio::net::windows::named_pipe::ClientOptions;
+
         let endpoint = super::display_endpoint(path);
-        DuplexPipeStream::<Bytes>::connect_by_path_with_wait_mode(
-            endpoint.as_str(),
-            ConnectWaitMode::Timeout(CONNECT_TIMEOUT),
-        )
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let pipe = rt.block_on(async {
+            let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
+            loop {
+                match ClientOptions::new().open(&endpoint) {
+                    Ok(pipe) => return Ok(pipe),
+                    Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(std::io::Error::new(
+                                ErrorKind::TimedOut,
+                                format!("timed out waiting for busy named pipe {endpoint}"),
+                            ));
+                        }
+                        let wait_ms = deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_millis()
+                            .clamp(1, 200) as u32;
+                        let _ = crate::windows_security::wait_named_pipe(&endpoint, wait_ms);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        })?;
+        Ok(ClientStream {
+            rt,
+            pipe,
+            read_timeout: Some(CLIENT_READ_TIMEOUT),
+            write_timeout: Some(CLIENT_WRITE_TIMEOUT),
+        })
     }
 
     /// Signal end-of-request to the server. On Unix we half-close the write side
@@ -189,14 +271,6 @@ mod transport {
     /// 9-unit `\\.\pipe\` prefix.
     #[cfg(all(windows, test))]
     pub const MAX_PIPE_TOKEN_LEN: usize = triage_core::ipc::MAX_WINDOWS_PIPE_TOKEN_LEN;
-
-    #[cfg(windows)]
-    pub fn windows_pipe_name(
-        path: &Path,
-    ) -> std::io::Result<interprocess::local_socket::Name<'static>> {
-        use interprocess::local_socket::{GenericNamespaced, ToNsName};
-        windows_pipe_token(path)?.to_ns_name::<GenericNamespaced>()
-    }
 }
 
 /// Human-facing description of the daemon's control endpoint, for log and error
@@ -300,34 +374,107 @@ impl IpcServer {
 
     #[cfg(windows)]
     pub fn serve(self) -> Result<()> {
-        use interprocess::local_socket::ListenerOptions;
-        use interprocess::local_socket::traits::ListenerExt as _;
+        self.serve_with_on_bound(|| {})
+    }
+
+    #[cfg(windows)]
+    pub fn serve_with_on_bound<F>(self, on_bound: F) -> Result<()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        use tokio::net::windows::named_pipe::ServerOptions;
 
         let pipe_name = display_endpoint(&self.config.socket_path);
+        let bind_grace = self.config.bind_grace;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("triage-ipc-rt")
+            .build()
+            .context("building Tokio runtime for Windows IPC server")?;
 
-        // `create_sync` sets FILE_FLAG_FIRST_PIPE_INSTANCE, so a second daemon's
-        // create fails atomically — no need for a self-connect preflight (which
-        // could itself block and left a phantom connection in the accept loop).
-        let listener = ListenerOptions::new()
-            .name(transport::windows_pipe_name(&self.config.socket_path)?)
-            .create_sync()
-            .with_context(|| {
-                format!("creating named pipe {pipe_name} (is another triaged already running?)")
-            })?;
+        let manager = Arc::clone(&self.manager);
+        let web_cache = Arc::clone(&self.web_cache);
 
-        for incoming in listener.incoming() {
-            match incoming {
-                Ok(stream) => {
-                    let manager = Arc::clone(&self.manager);
-                    let web_cache = Arc::clone(&self.web_cache);
-                    spawn_client_handler(move || handle_connection(manager, web_cache, stream));
+        rt.block_on(async move {
+            let mut first_opts = ServerOptions::new();
+            first_opts.first_pipe_instance(true);
+            let deadline = std::time::Instant::now() + bind_grace;
+            let mut backoff = Duration::from_millis(25);
+            let initial_server = loop {
+                match crate::windows_security::create_owner_only_pipe_server(
+                    &first_opts,
+                    &pipe_name,
+                ) {
+                    Ok(server) => break server,
+                    Err(error) => {
+                        let retryable = matches!(error.raw_os_error(), Some(5 | 231));
+                        if !retryable || std::time::Instant::now() >= deadline {
+                            return Err(error).with_context(|| {
+                                format!(
+                                    "creating named pipe {pipe_name} (is another triaged already running?)"
+                                )
+                            });
+                        }
+                        tracing::info!(
+                            pipe = %pipe_name,
+                            %error,
+                            "named pipe still held by outgoing daemon; retrying in {}ms",
+                            backoff.as_millis()
+                        );
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(250));
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(error = ?error, "failed to accept named pipe connection");
+            };
+
+            OWN_SOCKET_BOUND.store(true, std::sync::atomic::Ordering::Release);
+            // Invoke post-bind hook (used on cold start to safely run crash-reattach
+            // only AFTER first_pipe_instance(true) proves no other daemon is running).
+            on_bound();
+
+            let mut next_server = initial_server;
+            loop {
+                match next_server.connect().await {
+                    Ok(()) => {
+                        let connected = next_server;
+                        next_server = match crate::windows_security::create_owner_only_pipe_server(
+                            &ServerOptions::new(),
+                            &pipe_name,
+                        ) {
+                            Ok(server) => server,
+                            Err(error) => {
+                                tracing::warn!(?error, "failed recreating named pipe instance");
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                                match crate::windows_security::create_owner_only_pipe_server(
+                                    &ServerOptions::new(),
+                                    &pipe_name,
+                                ) {
+                                    Ok(server) => server,
+                                    Err(err2) => {
+                                        return Err(err2)
+                                            .context("recreating named pipe instance");
+                                    }
+                                }
+                            }
+                        };
+                        let manager = Arc::clone(&manager);
+                        let web_cache = Arc::clone(&web_cache);
+                        tokio::spawn(async move {
+                            if let Err(error) =
+                                handle_connection_windows(manager, web_cache, connected).await
+                                && !is_closed_socket_error(&error)
+                            {
+                                tracing::warn!(error = ?error, "IPC client handler failed");
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = ?error, "failed to accept named pipe connection");
+                    }
                 }
             }
-        }
-        Ok(())
+        })
     }
 }
 
@@ -335,6 +482,7 @@ impl IpcServer {
 /// by the Unix and Windows accept loops, which differ only in how they obtain
 /// the stream. A clean client disconnect (`is_closed_socket_error`) is not worth
 /// logging; anything else is surfaced as a warning.
+#[cfg(unix)]
 fn spawn_client_handler<F>(handler: F)
 where
     F: FnOnce() -> Result<()> + Send + 'static,
@@ -373,12 +521,33 @@ impl IpcClient {
     }
 
     /// Tell the running daemon that the stop about to be requested is a real one,
-    /// so it exits on the supervisor's SIGTERM instead of handing its sessions to a
-    /// detached replacement. See `WireRequest::DisableShutdownRescue`.
+    /// so it exits on the supervisor's stop signal instead of handing its sessions
+    /// to a detached replacement. See `WireRequest::DisableShutdownRescue`.
     pub fn disable_shutdown_rescue(&self) -> Result<()> {
         match self.round_trip(WireRequest::DisableShutdownRescue)? {
             WireSuccess::Unit => Ok(()),
             other => bail!("unexpected disable-shutdown-rescue response: {other:?}"),
+        }
+    }
+
+    /// Query the running daemon's PID and random instance token.
+    #[cfg(any(unix, windows))]
+    pub fn daemon_identity(&self) -> Result<(u32, [u8; 16])> {
+        match self.round_trip(WireRequest::DaemonIdentity)? {
+            WireSuccess::DaemonIdentity {
+                pid,
+                instance_token,
+            } => Ok((pid, instance_token)),
+            other => bail!("unexpected daemon-identity response: {other:?}"),
+        }
+    }
+
+    /// Gracefully shut down the running daemon and terminate its live sessions.
+    #[cfg(windows)]
+    pub fn shutdown_daemon(&self) -> Result<()> {
+        match self.round_trip(WireRequest::Shutdown)? {
+            WireSuccess::Unit => Ok(()),
+            other => bail!("unexpected shutdown response: {other:?}"),
         }
     }
 
@@ -437,7 +606,7 @@ impl IpcClient {
         let mut stream = transport::connect(&self.socket_path)
             .with_context(|| format!("connecting to {}", display_endpoint(&self.socket_path)))?;
         if !timeout.is_zero() {
-            let _ = transport::set_read_timeout(&stream, Some(timeout));
+            let _ = transport::set_read_timeout(&mut stream, Some(timeout));
         }
         write_json_line(&mut stream, &request).context("writing IPC request")?;
         transport::finish_write(&stream).context("finishing IPC request")?;
@@ -456,7 +625,7 @@ impl IpcClient {
             .with_context(|| format!("connecting to {}", display_endpoint(&self.socket_path)))?;
         if !extra_read_timeout.is_zero() {
             let _ = transport::set_read_timeout(
-                &stream,
+                &mut stream,
                 Some(transport::CLIENT_READ_TIMEOUT.saturating_add(extra_read_timeout)),
             );
         }
@@ -983,6 +1152,11 @@ enum WireRequest {
     HandoverProbe {
         owner_token: [u8; 16],
     },
+    /// Return this daemon's PID and random instance token (used by `reload`).
+    DaemonIdentity,
+    /// Gracefully terminate all live sessions and exit the daemon (used by
+    /// `triaged service stop` on Windows).
+    Shutdown,
     ReloadClientAssets,
     ServerUpdateInfo,
     /// "The next terminating signal is a real stop; do not hand my sessions to a
@@ -1064,6 +1238,7 @@ enum WireSuccess {
     SessionEvent(SessionEventEnvelope),
     Heartbeat,
     HandoverState(crate::handover::HandoverState),
+    DaemonIdentity { pid: u32, instance_token: [u8; 16] },
     ServerUpdateInfo(ServerUpdateInfo),
     JudgeVerdict(JudgeVerdict),
     SessionJudgePolicy(SessionJudgePolicy),
@@ -1155,10 +1330,10 @@ pub fn try_prebind_owner_socket(socket_path: &Path) -> Result<bool> {
 /// started on the strength of it would hand over from a daemon with nothing left to
 /// give. Set once, on a successful bind, and never cleared: the process exits rather
 /// than unbinding.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static OWN_SOCKET_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether this process has bound its owner socket. See [`OWN_SOCKET_BOUND`].
+/// Whether this process has bound its owner socket/pipe. See [`OWN_SOCKET_BOUND`].
 #[cfg(unix)]
 pub(crate) fn own_socket_is_bound() -> bool {
     OWN_SOCKET_BOUND.load(std::sync::atomic::Ordering::Acquire)
@@ -1307,13 +1482,72 @@ fn try_bind_owner_socket(socket_path: &Path) -> Result<Option<UnixListener>> {
 }
 
 /// Result of checking the daemon reached by a Phase-2 recovery probe.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HandoverPeerStatus {
     Original,
     Replacement,
     Indeterminate,
     Unreachable,
+}
+
+#[cfg(windows)]
+pub(crate) fn probe_handover_peer(pipe_path: &Path, owner_token: [u8; 16]) -> HandoverPeerStatus {
+    let mut stream = match transport::connect(pipe_path) {
+        Ok(s) => s,
+        Err(_) => return HandoverPeerStatus::Unreachable,
+    };
+    let _ = transport::set_read_timeout(
+        &mut stream,
+        Some(crate::handover::HANDOVER_TEARDOWN_TIMEOUT),
+    );
+    if write_json_line(&mut stream, &WireRequest::HandoverProbe { owner_token }).is_err()
+        || stream.flush().is_err()
+    {
+        return HandoverPeerStatus::Indeterminate;
+    }
+    let mut reader = BufReader::new(stream);
+    match read_json_line::<WireResponse>(&mut reader) {
+        Ok(Some(WireResponse::Ok(success))) if matches!(*success, WireSuccess::Unit) => {
+            HandoverPeerStatus::Original
+        }
+        Ok(Some(WireResponse::Err { .. })) => HandoverPeerStatus::Replacement,
+        Ok(Some(WireResponse::Ok(_))) | Ok(None) | Err(_) => HandoverPeerStatus::Indeterminate,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn handover_v2_request_line() -> Result<String> {
+    let mut line = serde_json::to_string(&WireRequest::HandoverV2)?;
+    line.push('\n');
+    Ok(line)
+}
+
+#[cfg(windows)]
+pub(crate) enum DecodedHandoverResponse {
+    Ok(Box<crate::handover::HandoverState>),
+    Busy,
+    Err(String),
+}
+
+#[cfg(windows)]
+pub(crate) fn decode_handover_response(bytes: &[u8]) -> DecodedHandoverResponse {
+    match serde_json::from_slice::<WireResponse>(bytes) {
+        Ok(WireResponse::Ok(success)) => match *success {
+            WireSuccess::HandoverState(state) => DecodedHandoverResponse::Ok(Box::new(state)),
+            other => {
+                DecodedHandoverResponse::Err(format!("unexpected handover response: {other:?}"))
+            }
+        },
+        Ok(WireResponse::Err { message }) => {
+            if message == crate::handover::HANDOVER_BUSY_MESSAGE {
+                DecodedHandoverResponse::Busy
+            } else {
+                DecodedHandoverResponse::Err(message)
+            }
+        }
+        Err(err) => DecodedHandoverResponse::Err(format!("invalid handover response JSON: {err}")),
+    }
 }
 
 #[cfg(unix)]
@@ -1325,6 +1559,30 @@ fn classify_process_identity(
         (Some(expected), Some(observed)) if expected == observed => HandoverPeerStatus::Original,
         (Some(_), Some(_)) => HandoverPeerStatus::Replacement,
         _ => HandoverPeerStatus::Indeterminate,
+    }
+}
+
+/// Probe whether a live Windows daemon is listening on `pipe_path`.
+#[cfg(windows)]
+pub fn probe_windows_daemon(pipe_path: &Path) -> Option<bool> {
+    match transport::connect(pipe_path) {
+        Ok(mut stream) => {
+            let _ = transport::set_read_timeout(&mut stream, Some(Duration::from_secs(2)));
+            if write_json_line(&mut stream, &WireRequest::DaemonIdentity).is_err()
+                || stream.flush().is_err()
+            {
+                return None;
+            }
+            let mut reader = BufReader::new(stream);
+            match read_json_line::<WireResponse>(&mut reader) {
+                Ok(Some(WireResponse::Ok(_))) => Some(true),
+                _ => None,
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Some(false),
+        Err(err) if matches!(err.raw_os_error(), Some(2 | 3)) => Some(false),
+        Err(err) if err.raw_os_error() == Some(231) => Some(true),
+        Err(_) => None,
     }
 }
 
@@ -1776,33 +2034,275 @@ fn handle_connection(
     dispatch_request(&manager, &web_cache, request, &mut writer)
 }
 
-// Windows named-pipe connection handler. The wire protocol is identical to Unix;
-// the only differences are that there is no FD-passing handover, and the request
-// is read then the same stream is reused for writing (the client sends exactly one
-// request line before reading, so no second read handle is needed).
+// Windows async named-pipe connection handler. Uses Tokio overlapped I/O so
+// every handover phase enforces real deadlines and remote SMB clients are
+// rejected at pipe creation time.
 #[cfg(windows)]
-fn handle_connection(
+async fn handle_connection_windows(
     manager: Arc<SessionManager>,
     web_cache: Arc<crate::http::WebAssetCache>,
-    stream: transport::LocalStream,
+    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
 ) -> Result<()> {
-    let mut reader = BufReader::new(stream);
-    // A client that connects then closes without sending a request line (e.g. a
-    // liveness probe, or the Windows "already in use" preflight) yields EOF here;
-    // that's a normal disconnect, not an error worth logging.
-    let Some(request) = read_json_line::<WireRequest>(&mut reader)? else {
-        return Ok(());
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+
+    let mut reader = AsyncBufReader::new(pipe);
+    let mut line = String::new();
+    let n = match tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => return Ok(()),
     };
-    if matches!(request, WireRequest::Handover | WireRequest::HandoverV2) {
-        bail!("Handover request not supported on Windows");
+    if n == 0 || line.trim().is_empty() {
+        return Ok(());
+    }
+    let request: WireRequest = serde_json::from_str(&line).context("parsing IPC request JSON")?;
+    let mut pipe = reader.into_inner();
+
+    if matches!(request, WireRequest::HandoverV2) {
+        return handle_handover_server_windows(&manager, pipe).await;
+    }
+    if matches!(request, WireRequest::Handover) {
+        let resp = WireResponse::Err {
+            message: "Windows requires HandoverV2".to_string(),
+        };
+        let mut out = serde_json::to_vec(&resp)?;
+        out.push(b'\n');
+        let _ = pipe.write_all(&out).await;
+        let _ = pipe.flush().await;
+        return Ok(());
     }
 
-    let mut writer = BufWriter::new(reader.into_inner());
-    dispatch_request(&manager, &web_cache, request, &mut writer)
+    if let WireRequest::SubscribeSessionEvents {
+        session_id,
+        after_event_seq,
+    } = request
+    {
+        return handle_subscription_windows(&manager, session_id, after_event_seq, pipe).await;
+    }
+
+    if matches!(request, WireRequest::Shutdown) {
+        let shutdown_mgr = Arc::clone(&manager);
+        let _ = tokio::task::spawn_blocking(move || {
+            shutdown_mgr.terminate_all_live_sessions();
+        })
+        .await;
+        let mut out = serde_json::to_vec(&WireResponse::Ok(Box::new(WireSuccess::Unit)))?;
+        out.push(b'\n');
+        let _ = pipe.write_all(&out).await;
+        let _ = pipe.flush().await;
+        tracing::info!("Received IPC Shutdown request; exiting cleanly.");
+        std::process::exit(0);
+    }
+
+    let response = tokio::task::spawn_blocking(move || {
+        WireResponse::from_result(handle_request(&manager, &web_cache, request))
+    })
+    .await
+    .map_err(|e| anyhow!("IPC request worker panicked: {e}"))?;
+    let mut out = serde_json::to_vec(&response)?;
+    out.push(b'\n');
+    pipe.write_all(&out).await.context("writing IPC response")?;
+    pipe.flush().await.context("flushing IPC response")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn handle_subscription_windows(
+    manager: &SessionManager,
+    session_id: SessionId,
+    after_event_seq: Option<u64>,
+    mut pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    match manager.subscribe_session_events_from(SubscribeSessionEventsRequest {
+        session_id,
+        after_event_seq,
+    }) {
+        Ok(events) => {
+            let mut out = serde_json::to_vec(&WireResponse::Ok(Box::new(WireSuccess::Subscribed)))?;
+            out.push(b'\n');
+            pipe.write_all(&out).await?;
+            pipe.flush().await?;
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<SessionEventEnvelope>>(64);
+            let _bridge = thread::Builder::new()
+                .name("triage-ipc-sub-bridge".into())
+                .spawn(move || {
+                    loop {
+                        match events.recv_timeout(SUBSCRIPTION_HEARTBEAT_INTERVAL) {
+                            Ok(event) => {
+                                if tx.blocking_send(Some(event)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if tx.blocking_send(None).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                });
+
+            while let Some(item) = rx.recv().await {
+                let response = match item {
+                    Some(event) => WireResponse::Ok(Box::new(WireSuccess::SessionEvent(event))),
+                    None => WireResponse::Ok(Box::new(WireSuccess::Heartbeat)),
+                };
+                let mut out = serde_json::to_vec(&response)?;
+                out.push(b'\n');
+                pipe.write_all(&out).await?;
+                pipe.flush().await?;
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let mut out = serde_json::to_vec(&WireResponse::Err {
+                message: error.to_string(),
+            })?;
+            out.push(b'\n');
+            let _ = pipe.write_all(&out).await;
+            let _ = pipe.flush().await;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn handle_handover_server_windows(
+    manager: &Arc<SessionManager>,
+    mut pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+) -> Result<()> {
+    use crate::handover::{
+        HANDOVER_ADOPT_BYTE, HANDOVER_ADOPTION_TIMEOUT, HANDOVER_BUSY_MESSAGE,
+        HANDOVER_COMMIT_BYTE, HANDOVER_DONE_BYTE, get_active_tcp_listener_socket,
+        write_data_frame_async,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(_in_flight) = manager.begin_handover() else {
+        let resp = WireResponse::Err {
+            message: HANDOVER_BUSY_MESSAGE.to_string(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&resp) {
+            let _ = write_data_frame_async(&mut pipe, &bytes).await;
+        }
+        tracing::info!("Refused concurrent Windows handover; a swap is already in flight.");
+        return Ok(());
+    };
+
+    tracing::info!("Received Windows HandoverV2 request. Serializing live sessions...");
+
+    let target_pid = crate::windows_security::named_pipe_client_pid(&pipe).ok();
+
+    let mut state = {
+        let mgr = Arc::clone(manager);
+        tokio::task::spawn_blocking(move || mgr.serialize_active_sessions_windows())
+            .await
+            .map_err(|e| anyhow!("serialize_active_sessions_windows panicked: {e}"))??
+    };
+
+    let transferred_session_ids: Vec<SessionId> =
+        state.sessions.iter().map(|s| s.id.clone()).collect();
+
+    state.sends_teardown_commit = true;
+    state.handover_owner_token = Some(daemon_instance_token());
+    state.handover_lineage_token = Some(daemon_lineage_token());
+
+    if let (Some(raw_socket), Some(pid)) = (get_active_tcp_listener_socket(), target_pid) {
+        match crate::windows_security::duplicate_tcp_listener(raw_socket, pid) {
+            Ok(proto_bytes) => {
+                state.windows_tcp_protocol_info = Some(proto_bytes);
+                state.has_tcp_listener = true;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "WSADuplicateSocketW unavailable; successor will fall back to bind retry"
+                );
+                state.has_tcp_listener = false;
+            }
+        }
+    } else {
+        state.has_tcp_listener = false;
+    }
+
+    manager.refresh_parked_input(&mut state);
+
+    let response = WireResponse::Ok(Box::new(WireSuccess::HandoverState(state)));
+    let response_bytes =
+        serde_json::to_vec(&response).context("serializing Windows handover response")?;
+
+    if let Err(error) = write_data_frame_async(&mut pipe, &response_bytes).await {
+        let mgr = Arc::clone(manager);
+        let _ = tokio::task::spawn_blocking(move || mgr.revoke_aborted_handover()).await;
+        return Err(error).context("sending Windows handover Phase-1 frame");
+    }
+
+    tracing::info!("Windows handover Phase 1 sent. Waiting for adoption byte (0x01)...");
+
+    let mut sync_byte = [0u8; 1];
+    let adopted = matches!(
+        tokio::time::timeout(HANDOVER_ADOPTION_TIMEOUT, pipe.read_exact(&mut sync_byte)).await,
+        Ok(Ok(_)) if sync_byte[0] == HANDOVER_ADOPT_BYTE
+    );
+
+    if !adopted {
+        tracing::warn!(
+            "Windows handover aborted before commit; revoking shim tokens and keeping sessions"
+        );
+        let mgr = Arc::clone(manager);
+        let _ = tokio::task::spawn_blocking(move || mgr.revoke_aborted_handover()).await;
+        return Ok(());
+    }
+
+    tracing::info!("Received adoption sync byte (0x01). Initiating Windows Phase 3 commit...");
+
+    if let Err(error) = async {
+        pipe.write_all(&[HANDOVER_COMMIT_BYTE]).await?;
+        pipe.flush().await
+    }
+    .await
+    {
+        tracing::warn!(%error, "failed writing Windows commit byte (0x03); aborting and revoking");
+        let mgr = Arc::clone(manager);
+        let _ = tokio::task::spawn_blocking(move || mgr.revoke_aborted_handover()).await;
+        return Ok(());
+    }
+
+    for (session_id, unlogged_bytes) in manager.take_unrecovered_losses(&transferred_session_ids) {
+        tracing::warn!(
+            session_id = %session_id,
+            unlogged_bytes,
+            "session handed over before log writes recovered"
+        );
+    }
+
+    let deltas = {
+        let mgr = Arc::clone(manager);
+        tokio::task::spawn_blocking(move || {
+            mgr.commit_detach_windows_sessions(&transferred_session_ids)
+        })
+        .await
+        .map_err(|e| anyhow!("commit_detach_windows_sessions panicked: {e}"))?
+    };
+
+    if let Ok(delta_bytes) = serde_json::to_vec(&deltas) {
+        let _ = write_data_frame_async(&mut pipe, &delta_bytes).await;
+    }
+    let _ = pipe.write_all(&[HANDOVER_DONE_BYTE]).await;
+    let _ = pipe.flush().await;
+    drop(pipe);
+
+    tracing::info!("Windows process handover completed successfully. Exiting daemon.");
+    std::process::exit(0);
 }
 
 /// Service a single non-handover request: stream a subscription, or run the
 /// request and write its one-shot response. Shared by both platform handlers.
+#[cfg(unix)]
 fn dispatch_request(
     manager: &SessionManager,
     web_cache: &crate::http::WebAssetCache,
@@ -2095,6 +2595,7 @@ fn handle_handover_server(
     std::process::exit(0);
 }
 
+#[cfg(unix)]
 fn handle_subscription(
     manager: &SessionManager,
     session_id: SessionId,
@@ -2176,7 +2677,7 @@ fn handle_request(
             bail!("handover requests require direct socket handler")
         }
         WireRequest::HandoverProbe { owner_token } => {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 if owner_token == daemon_instance_token() {
                     Ok(WireSuccess::Unit)
@@ -2184,10 +2685,10 @@ fn handle_request(
                     bail!("requested handover belongs to a different daemon")
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = owner_token;
-                bail!("handover probes are only supported on Unix-like operating systems")
+                bail!("handover probes are not supported on this platform")
             }
         }
         WireRequest::ReloadClientAssets => {
@@ -2195,7 +2696,7 @@ fn handle_request(
             Ok(WireSuccess::Unit)
         }
         WireRequest::DisableShutdownRescue => {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             crate::shutdown::disable_rescue();
             Ok(WireSuccess::Unit)
         }
@@ -2271,6 +2772,22 @@ fn handle_session_rpc_request(
         WireRequest::ShutdownSession { session_id } => manager
             .shutdown_session(session_id)
             .map(WireSuccess::CompletedSession),
+        WireRequest::DaemonIdentity => {
+            #[cfg(any(unix, windows))]
+            {
+                Ok(WireSuccess::DaemonIdentity {
+                    pid: std::process::id(),
+                    instance_token: daemon_instance_token(),
+                })
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                bail!("daemon identity is not supported on this platform")
+            }
+        }
+        WireRequest::Shutdown => {
+            bail!("shutdown requests require async control handler")
+        }
         WireRequest::ServerUpdateInfo => {
             Ok(WireSuccess::ServerUpdateInfo(manager.server_update_info()))
         }

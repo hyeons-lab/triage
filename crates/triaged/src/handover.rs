@@ -83,6 +83,38 @@ pub struct HandoverSession {
     /// Whether this child outlives parent exit or shutdown.
     #[serde(default)]
     pub outlive_parent: bool,
+    /// Per-session Windows ConPTY shim descriptor, populated on Windows
+    /// handovers in place of `SCM_RIGHTS` file descriptors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_shim: Option<WindowsShimHandover>,
+}
+
+/// Credentials and identity of a live Windows `triage-pty-shim.exe` process
+/// transferred across handover or persisted in `<log_dir>/live-shims.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowsShimHandover {
+    pub pipe_name: String,
+    pub auth_token: [u8; 32],
+    pub shim_pid: u32,
+    #[serde(default)]
+    pub shim_identity: Option<HandoverProcessIdentity>,
+    pub generation: u64,
+    pub last_output_offset: u64,
+}
+
+/// Final Phase-3 watermark snapshot sent after `HANDOVER_ADOPT_BYTE` and
+/// before `HANDOVER_DONE_BYTE` so Windows adoption replays zero duplicate bytes
+/// produced during the successor's Phase 1→2 warm-up window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Phase3SessionDelta {
+    pub id: SessionId,
+    pub output_seq: u64,
+    pub bytes_logged: u64,
+    pub logged_output_seq: u64,
+    pub logged_tail_bytes: u64,
+    pub last_output_offset: u64,
+    pub lease: InputLeaseState,
+    pub parked_input: Vec<(ClientId, Vec<u8>)>,
 }
 
 impl HandoverSession {
@@ -138,6 +170,10 @@ pub struct HandoverState {
     #[serde(default)]
     pub session_contexts:
         std::collections::HashMap<SessionId, triage_core::session::SessionContext>,
+    /// Serialized `WSAPROTOCOL_INFOW` bytes for zero-gap Windows TCP listener
+    /// transfer via `WSADuplicateSocketW` / `WSASocketW`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_tcp_protocol_info: Option<Vec<u8>>,
 }
 
 /// Result of asking a running daemon to hand over (Phase 1, before the successor
@@ -342,7 +378,10 @@ pub const DAEMON_MAX_OPEN_FILES: u64 = 10_240;
 #[cfg(unix)]
 pub use unix_impl::*;
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub use windows_impl::*;
+
+#[cfg(not(any(unix, windows)))]
 pub use fallback_impl::*;
 
 #[cfg(unix)]
@@ -371,6 +410,7 @@ mod unix_impl {
     // enough for predecessors that used Linux's 253-descriptor maximum.
     pub(crate) const MAX_FDS_PER_SEND: usize = 64;
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn handover_process_identity(pid: u32) -> Option<HandoverProcessIdentity> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -2734,7 +2774,300 @@ mod unix_impl {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use anyhow::{Context, Result, bail};
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+
+    pub(crate) const MAX_HANDOVER_STATE_BYTES: usize = 16 * 1024 * 1024;
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    static ACTIVE_TCP_SOCKET: AtomicU64 = AtomicU64::new(0);
+    static HAS_ACTIVE_TCP_SOCKET: AtomicBool = AtomicBool::new(false);
+
+    struct PendingWindowsHandover {
+        // Declare `pipe` before `rt` so the NamedPipeClient always drops while
+        // its Tokio runtime is still alive, letting mio drain IOCP on teardown.
+        pipe: NamedPipeClient,
+        rt: tokio::runtime::Runtime,
+        owner_token: Option<[u8; 16]>,
+        lineage_token: Option<[u8; 16]>,
+    }
+
+    pub static INHERITED_STATE: Mutex<Option<HandoverState>> = Mutex::new(None);
+    pub static INHERITED_TCP_LISTENER: Mutex<Option<TcpListener>> = Mutex::new(None);
+    static PENDING_HANDOVER: Mutex<Option<PendingWindowsHandover>> = Mutex::new(None);
+
+    pub fn set_active_tcp_listener_socket(raw_socket: u64) {
+        ACTIVE_TCP_SOCKET.store(raw_socket, Ordering::Release);
+        HAS_ACTIVE_TCP_SOCKET.store(true, Ordering::Release);
+    }
+
+    pub fn get_active_tcp_listener_socket() -> Option<u64> {
+        HAS_ACTIVE_TCP_SOCKET
+            .load(Ordering::Acquire)
+            .then(|| ACTIVE_TCP_SOCKET.load(Ordering::Acquire))
+    }
+
+    pub fn take_inherited_tcp_listener() -> Option<TcpListener> {
+        INHERITED_TCP_LISTENER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    pub fn take_inherited_state() -> Option<HandoverState> {
+        INHERITED_STATE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn handover_process_identity(pid: u32) -> Option<HandoverProcessIdentity> {
+        crate::windows_security::process_birth_identity(pid)
+            .map(|started_at| HandoverProcessIdentity { pid, started_at })
+    }
+
+    pub fn raise_fd_limit() {}
+
+    pub(crate) async fn write_data_frame_async(
+        pipe: &mut (impl AsyncWriteExt + Unpin),
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        if data.len() > MAX_HANDOVER_STATE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "handover frame exceeds protocol maximum",
+            ));
+        }
+        pipe.write_all(&(data.len() as u32).to_be_bytes()).await?;
+        pipe.write_all(data).await?;
+        pipe.flush().await
+    }
+
+    pub(crate) async fn read_data_frame_async(
+        pipe: &mut (impl AsyncReadExt + Unpin),
+    ) -> std::io::Result<Vec<u8>> {
+        let mut len_buf = [0u8; 4];
+        pipe.read_exact(&mut len_buf).await?;
+        let data_len = u32::from_be_bytes(len_buf) as usize;
+        if data_len > MAX_HANDOVER_STATE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "handover state frame exceeds protocol limit",
+            ));
+        }
+        let mut data = vec![0u8; data_len];
+        pipe.read_exact(&mut data).await?;
+        Ok(data)
+    }
+
+    async fn connect_handover_pipe(pipe_path: &Path, timeout: Duration) -> Result<NamedPipeClient> {
+        let endpoint = crate::ipc::display_endpoint(pipe_path);
+        let deadline = Instant::now() + timeout;
+        loop {
+            match ClientOptions::new().open(&endpoint) {
+                Ok(client) => return Ok(client),
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    if Instant::now() >= deadline {
+                        bail!("timed out waiting for handover pipe {endpoint}");
+                    }
+                    let wait_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .clamp(1, 200) as u32;
+                    let _ = crate::windows_security::wait_named_pipe(&endpoint, wait_ms);
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("connecting to handover pipe {endpoint}"));
+                }
+            }
+        }
+    }
+
+    pub fn perform_handover_client(pipe_path: &Path) -> Result<HandoverClientOutcome> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("building Windows handover client runtime")?;
+
+        let (pipe, state) = rt.block_on(async {
+            let mut pipe = connect_handover_pipe(pipe_path, HANDOVER_TRANSFER_TIMEOUT).await?;
+            let req = crate::ipc::handover_v2_request_line()?;
+            tokio::time::timeout(HANDOVER_TRANSFER_TIMEOUT, async {
+                pipe.write_all(req.as_bytes()).await?;
+                pipe.flush().await?;
+                Ok::<(), std::io::Error>(())
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out sending HandoverV2 request"))??;
+
+            let frame =
+                tokio::time::timeout(HANDOVER_TRANSFER_TIMEOUT, read_data_frame_async(&mut pipe))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out reading HandoverV2 state frame"))??;
+            Ok::<(NamedPipeClient, Vec<u8>), anyhow::Error>((pipe, frame))
+        })?;
+
+        match crate::ipc::decode_handover_response(&state) {
+            crate::ipc::DecodedHandoverResponse::Busy => Ok(HandoverClientOutcome::Busy),
+            crate::ipc::DecodedHandoverResponse::Err(msg) => {
+                bail!("handover server refused request: {msg}");
+            }
+            crate::ipc::DecodedHandoverResponse::Ok(handover_state) => {
+                let handover_state = *handover_state;
+                if let Some(ref proto_bytes) = handover_state.windows_tcp_protocol_info {
+                    match crate::windows_security::adopt_tcp_listener(proto_bytes) {
+                        Ok(listener) => {
+                            *INHERITED_TCP_LISTENER
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) = Some(listener);
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "failed to adopt duplicated Windows TCP listener; will fall back to bind"
+                            );
+                        }
+                    }
+                }
+                let owner_token = handover_state.handover_owner_token;
+                let lineage_token = handover_state.handover_lineage_token;
+                *INHERITED_STATE.lock().unwrap_or_else(|p| p.into_inner()) = Some(handover_state);
+                *PENDING_HANDOVER.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(PendingWindowsHandover {
+                        rt,
+                        pipe,
+                        owner_token,
+                        lineage_token,
+                    });
+                Ok(HandoverClientOutcome::Transferred)
+            }
+        }
+    }
+
+    pub fn complete_handover_adoption(
+        pipe_path: &Path,
+        peer_sends_commit: bool,
+    ) -> Result<(TeardownOutcome, Option<Vec<Phase3SessionDelta>>)> {
+        let Some(mut pending) = PENDING_HANDOVER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        else {
+            bail!("no pending Windows handover connection");
+        };
+
+        let signal_and_deltas = pending.rt.block_on(async {
+            if let Err(err) = tokio::time::timeout(HANDOVER_TEARDOWN_TIMEOUT, async {
+                pending.pipe.write_all(&[HANDOVER_ADOPT_BYTE]).await?;
+                pending.pipe.flush().await?;
+                Ok::<(), std::io::Error>(())
+            })
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write adopt timeout"))
+            .and_then(|r| r)
+            {
+                return (Err(err), None);
+            }
+
+            let mut byte = [0u8; 1];
+            match tokio::time::timeout(
+                HANDOVER_TEARDOWN_TIMEOUT,
+                pending.pipe.read_exact(&mut byte),
+            )
+            .await
+            {
+                Ok(Ok(_)) if byte[0] == HANDOVER_COMMIT_BYTE => {
+                    let deltas = match tokio::time::timeout(
+                        HANDOVER_TEARDOWN_TIMEOUT,
+                        read_data_frame_async(&mut pending.pipe),
+                    )
+                    .await
+                    {
+                        Ok(Ok(bytes)) => {
+                            match serde_json::from_slice::<Vec<Phase3SessionDelta>>(&bytes) {
+                                Ok(deltas) => Some(deltas),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        %error,
+                                        "failed decoding Phase-3 delta frame; will fall back to FromLastDelivered"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                %error,
+                                "failed reading Phase-3 delta frame; will fall back to FromLastDelivered"
+                            );
+                            None
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "timed out reading Phase-3 delta frame; will fall back to FromLastDelivered"
+                            );
+                            None
+                        }
+                    };
+                    // Wait for DONE byte or EOF so the outgoing daemon finishes detaching.
+                    let mut done = [0u8; 1];
+                    let _ = tokio::time::timeout(
+                        HANDOVER_TEARDOWN_TIMEOUT,
+                        pending.pipe.read_exact(&mut done),
+                    )
+                    .await;
+                    (Ok(Some(HANDOVER_COMMIT_BYTE)), deltas)
+                }
+                Ok(Ok(_)) => (Ok(Some(byte[0])), None),
+                Ok(Err(err)) => (Err(err), None),
+                Err(_) => (Ok(None), None),
+            }
+        });
+
+        drop(pending.pipe);
+        drop(pending.rt);
+
+        let (raw_signal, deltas) = signal_and_deltas;
+        let signal = match raw_signal {
+            Ok(Some(b)) => TeardownSignal::Byte(b),
+            Ok(None) => TeardownSignal::Timeout,
+            Err(_) => {
+                let peer_alive = match pending.owner_token {
+                    Some(token) => matches!(
+                        crate::ipc::probe_handover_peer(pipe_path, token),
+                        crate::ipc::HandoverPeerStatus::Original
+                    ),
+                    None => false,
+                };
+                TeardownSignal::Eof { peer_alive }
+            }
+        };
+
+        let outcome = teardown_outcome(peer_sends_commit, signal);
+        if outcome == TeardownOutcome::Adopt {
+            if let Some(lineage) = pending.lineage_token {
+                crate::ipc::inherit_daemon_lineage(lineage);
+            }
+        } else {
+            // Refused: discard any duplicated listener handle so we don't hold the port.
+            let _ = take_inherited_tcp_listener();
+        }
+        Ok((outcome, deltas))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod fallback_impl {
     use super::{HandoverClientOutcome, HandoverProcessIdentity, TeardownOutcome};
     use anyhow::{Result, bail};

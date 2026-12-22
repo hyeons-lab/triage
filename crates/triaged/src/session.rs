@@ -23,7 +23,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(any(not(windows), test))]
+use portable_pty::native_pty_system;
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use tattoy_wezterm_term::color::{ColorAttribute, ColorPalette, SrgbaTuple};
 use tattoy_wezterm_term::{
@@ -84,17 +86,17 @@ use crate::summarizer::{SnippetResult, SummarizeJob, Summarizer, build_prompt_te
 /// the swap would fail wholesale in exactly the case this bound exists to
 /// survive. Comfortably under both limits, and unreachable for a healthy
 /// daemon, where each answer is a descriptor dup and three counters.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const HANDOVER_ACTOR_BUDGET: Duration = Duration::from_secs(4);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const _: () = assert!(
     HANDOVER_ACTOR_BUDGET.as_secs() * 2 < crate::handover::HANDOVER_TRANSFER_TIMEOUT.as_secs(),
     "the handover actor budget must leave the successor's Phase-1 read deadline room for the \
      transfer itself, or a parked session turns into a failed swap"
 );
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const _: () = assert!(
     HANDOVER_ACTOR_BUDGET.as_secs() < crate::handover::HANDOVER_TEARDOWN_TIMEOUT.as_secs(),
     "the post-commit loss take must fit inside the successor's teardown wait, with room \
@@ -217,6 +219,8 @@ pub struct SessionActor {
     /// The rail's activity sort orders by this: output recency alone lets a
     /// noisy background job outrank sessions the user actually types in.
     last_input_ms: Arc<AtomicU64>,
+    #[cfg(windows)]
+    windows_shim: Option<Arc<crate::windows_shim::WindowsShimHandle>>,
     /// Shared lifecycle guards (unsubmitted human draft timestamp and pending
     /// approval flag) checked on wake and automated input paths.
     lifecycle: Arc<ActorLifecycleShared>,
@@ -3461,7 +3465,10 @@ impl SessionManager {
     fn persist_manifest(&self, sessions: &HashMap<SessionId, ManagedSession>) -> Result<()> {
         let pins = self.pins()?;
         let custom_labels = self.custom_labels()?;
-        self.persist_manifest_with_layout(sessions, &pins, &custom_labels)
+        self.persist_manifest_with_layout(sessions, &pins, &custom_labels)?;
+        #[cfg(windows)]
+        self.persist_live_shims_locked(sessions);
+        Ok(())
     }
 
     fn prepare_shutdown_manifest(
@@ -3976,6 +3983,7 @@ impl SessionManager {
                 terminal_modes: ext.terminal_modes,
                 parent_session_id: launch.parent_session_id,
                 outlive_parent: launch.outlive_parent,
+                windows_shim: None,
             });
         }
 
@@ -4027,12 +4035,13 @@ impl SessionManager {
             pins,
             custom_labels,
             session_contexts,
+            windows_tcp_protocol_info: None,
         };
 
         Ok(SerializedHandover { state, fds })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn parked_input_for_handover(
         parked: &HashMap<SessionId, Vec<ParkedInput>>,
         session_id: &SessionId,
@@ -4050,12 +4059,10 @@ impl SessionManager {
     /// the state goes on the wire, so denials parked or leases acquired during
     /// the extract window (after a session's own push already read the maps)
     /// are reflected too, and entries flushed or swept during the window are
-    /// cleared rather than replayed by the successor. Bytes parked after this
-    /// refresh (during the send and adoption wait) are the accepted residual:
-    /// the outgoing daemon detaches and exits on commit, and the wire protocol
-    /// has no later frame to carry them.
-    #[cfg(unix)]
+    /// cleared rather than replayed by the successor.
+    #[cfg(any(unix, windows))]
     pub(crate) fn refresh_parked_input(&self, state: &mut crate::handover::HandoverState) {
+        #[cfg(unix)]
         let retained_ids: std::collections::HashSet<SessionId> = self
             .pending_adoptions
             .lock()
@@ -4063,6 +4070,8 @@ impl SessionManager {
             .iter()
             .map(|(session, _)| session.id.clone())
             .collect();
+        #[cfg(not(unix))]
+        let retained_ids: std::collections::HashSet<SessionId> = std::collections::HashSet::new();
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let mut parked = self.parked_input.lock().unwrap_or_else(|p| p.into_inner());
         Self::sweep_parked_input(&mut parked);
@@ -4078,20 +4087,8 @@ impl SessionManager {
 
     /// Consumes the unrecovered log-loss count of each transferred live
     /// session. Called by the handover handler only after the transfer
-    /// commits: taking the counts there (rather than copying them at
-    /// extraction) keeps the report exactly-once, because an actor that
-    /// already reported at its own exit answers zero, and one that has not
-    /// yet reported finds its backstop count consumed.
-    ///
-    /// Only sessions in `transferred` (the set `serialize_active_sessions`
-    /// actually put on the wire) are taken from: a session skipped at
-    /// extraction keeps its count for its own backstop instead of being
-    /// reported here as handed over. Sessions whose actor does not answer
-    /// within the shared budget likewise keep their count for the backstop;
-    /// every non-answer is logged, because the handler detaches and exits
-    /// right after this call, so an unlogged miss would be a loss report
-    /// lost with no trace.
-    #[cfg(unix)]
+    /// commits.
+    #[cfg(any(unix, windows))]
     pub(crate) fn take_unrecovered_losses(
         &self,
         transferred: &[SessionId],
@@ -4239,7 +4236,731 @@ impl SessionManager {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    fn live_shims_path(&self) -> PathBuf {
+        self.config.log_dir.join("live-shims.json")
+    }
+
+    #[cfg(windows)]
+    fn persist_live_shims_locked(&self, sessions: &HashMap<SessionId, ManagedSession>) {
+        let entries: Vec<LiveShimEntry> = sessions
+            .iter()
+            .filter_map(|(id, managed)| {
+                let ManagedSession::Live { actor, launch, .. } = managed else {
+                    return None;
+                };
+                let shim = actor.windows_shim.as_ref()?;
+                if shim.is_detached() {
+                    return None;
+                }
+                Some(LiveShimEntry {
+                    session_id: id.clone(),
+                    command: launch.command.clone(),
+                    args: launch.args.clone(),
+                    cwd: launch.cwd.clone(),
+                    size: launch.size.clone(),
+                    log_path: launch.log_path.clone(),
+                    windows_shim: shim.snapshot_handover(),
+                })
+            })
+            .collect();
+        let path = self.live_shims_path();
+        if entries.is_empty() && !path.exists() {
+            return;
+        }
+        match serde_json::to_vec_pretty(&entries) {
+            Ok(bytes) => {
+                if let Err(error) =
+                    crate::windows_security::write_owner_only_atomic_file(&path, &bytes)
+                {
+                    tracing::warn!(%error, path = %path.display(), "failed persisting live-shims.json");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed serializing live-shims.json");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn clear_live_shims(&self) {
+        let _ = fs::remove_file(self.live_shims_path());
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn serialize_active_sessions_windows(
+        &self,
+    ) -> Result<crate::handover::HandoverState> {
+        let pending: Vec<_> = self
+            .sessions()?
+            .iter()
+            .filter_map(|(id, managed)| match managed {
+                ManagedSession::Live {
+                    actor,
+                    lease,
+                    launch,
+                    agent,
+                    ..
+                } => Some((
+                    id.clone(),
+                    actor.tx.clone(),
+                    launch.clone(),
+                    SessionStamps {
+                        activity_ms: actor.last_activity_ms(),
+                        input_ms: actor.last_input_ms(),
+                    },
+                    lease.clone(),
+                    agent.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+
+        let inflight: Vec<_> = pending
+            .into_iter()
+            .filter_map(|(id, cmd_tx, launch, stamps, lease, agent)| {
+                let (tx, rx) = mpsc::channel();
+                match cmd_tx.send(ActorCommand::ExtractWindowsHandover { response: tx }) {
+                    Ok(()) => Some((id, rx, launch, stamps, lease, agent)),
+                    Err(err) => {
+                        tracing::warn!(session_id = %id, ?err, "Failed to send Windows extract command");
+                        None
+                    }
+                }
+            })
+            .collect();
+
+        let mut handover_sessions = Vec::new();
+        let mut session_contexts = HashMap::new();
+        let extract_deadline = Instant::now() + HANDOVER_ACTOR_BUDGET;
+
+        for (id, rx, launch, stamps, lease, agent) in inflight {
+            let remaining = extract_deadline.saturating_duration_since(Instant::now());
+            let ext = match rx.recv_timeout(remaining) {
+                Ok(Ok(ext)) => ext,
+                Ok(Err(err)) => {
+                    tracing::warn!(session_id = %id, ?err, "Actor failed Windows handover extract");
+                    continue;
+                }
+                Err(err) => {
+                    tracing::error!(session_id = %id, ?err, "Timed out extracting Windows handover state");
+                    continue;
+                }
+            };
+            let judge_override = self
+                .judge_overrides
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&id)
+                .copied();
+            let parked_input = {
+                let mut parked = self.parked_input.lock().unwrap_or_else(|p| p.into_inner());
+                Self::sweep_parked_input(&mut parked);
+                Self::parked_input_for_handover(&parked, &id)
+            };
+            if let Some(context) = ext.context {
+                session_contexts.insert(id.clone(), context);
+            }
+            handover_sessions.push(crate::handover::HandoverSession {
+                id,
+                instance_id: launch.instance_id,
+                command: launch.command,
+                args: launch.args,
+                cwd: launch.cwd,
+                size: ext.size,
+                log_path: ext.log_path,
+                output_seq: ext.output_seq,
+                bytes_logged: ext.bytes_logged,
+                logged_output_seq: Some(ext.logged_output_seq),
+                logged_tail_bytes: Some(ext.logged_tail_bytes),
+                pid: ext.pid,
+                process_identity: ext.process_identity,
+                last_activity_ms: stamps.activity_ms,
+                last_input_ms: stamps.input_ms,
+                judge_override,
+                lease,
+                parked_input,
+                agent,
+                terminal_modes: None,
+                parent_session_id: launch.parent_session_id,
+                outlive_parent: launch.outlive_parent,
+                windows_shim: Some(ext.windows_shim),
+            });
+        }
+
+        let history_records = {
+            let history = self.judge_history.lock().unwrap_or_else(|p| p.into_inner());
+            history.iter().cloned().collect()
+        };
+        let pins = self.pins()?.clone();
+        let custom_labels = self.custom_labels()?.clone();
+
+        Ok(crate::handover::HandoverState {
+            sessions: handover_sessions,
+            has_tcp_listener: false,
+            sends_teardown_commit: false,
+            handover_owner_token: None,
+            handover_lineage_token: None,
+            judge_history: history_records,
+            pins,
+            custom_labels,
+            session_contexts,
+            windows_tcp_protocol_info: None,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn commit_detach_windows_sessions(
+        &self,
+        transferred: &[SessionId],
+    ) -> Vec<crate::handover::Phase3SessionDelta> {
+        let transferred_set: HashSet<SessionId> = transferred.iter().cloned().collect();
+        let senders: Vec<(SessionId, Sender<ActorCommand>, InputLeaseState)> = match self.sessions()
+        {
+            Ok(sessions) => sessions
+                .iter()
+                .filter_map(|(id, managed)| {
+                    let ManagedSession::Live { actor, lease, .. } = managed else {
+                        return None;
+                    };
+                    transferred_set
+                        .contains(id)
+                        .then(|| (id.clone(), actor.tx.clone(), lease.clone()))
+                })
+                .collect(),
+            Err(_) => return Vec::new(),
+        };
+
+        let mut pending = Vec::new();
+        for (id, cmd_tx, lease) in senders {
+            let (tx, rx) = mpsc::channel();
+            if cmd_tx
+                .send(ActorCommand::CommitDetachWindows { response: tx })
+                .is_ok()
+            {
+                pending.push((id, rx, lease));
+            }
+        }
+
+        let deadline = Instant::now() + HANDOVER_ACTOR_BUDGET;
+        let mut deltas = Vec::new();
+        for (id, rx, lease) in pending {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(Ok(mut delta)) => {
+                    let parked_input = {
+                        let mut parked =
+                            self.parked_input.lock().unwrap_or_else(|p| p.into_inner());
+                        Self::sweep_parked_input(&mut parked);
+                        Self::parked_input_for_handover(&parked, &id)
+                    };
+                    delta.lease = lease;
+                    delta.parked_input = parked_input;
+                    deltas.push(delta);
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(session_id = %id, ?err, "failed committing Windows detach");
+                }
+                Err(err) => {
+                    tracing::warn!(session_id = %id, ?err, "timed out committing Windows detach");
+                }
+            }
+        }
+
+        // Disarm actors without killing shims or child processes.
+        if let Ok(mut sessions) = self.sessions() {
+            for (_, managed) in sessions.drain() {
+                if let ManagedSession::Live { actor, .. } = managed {
+                    actor.detach();
+                }
+            }
+        }
+        deltas
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn revoke_aborted_handover(&self) {
+        let senders: Vec<(SessionId, Sender<ActorCommand>)> = match self.sessions() {
+            Ok(sessions) => sessions
+                .iter()
+                .filter_map(|(id, managed)| {
+                    let ManagedSession::Live { actor, .. } = managed else {
+                        return None;
+                    };
+                    Some((id.clone(), actor.tx.clone()))
+                })
+                .collect(),
+            Err(_) => return,
+        };
+        let mut pending = Vec::new();
+        for (id, cmd_tx) in senders {
+            let (tx, rx) = mpsc::channel();
+            if cmd_tx
+                .send(ActorCommand::RevokeWindowsHandover { response: tx })
+                .is_ok()
+            {
+                pending.push((id, rx));
+            }
+        }
+        let deadline = Instant::now() + HANDOVER_ACTOR_BUDGET;
+        for (id, rx) in pending {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(Ok(_)) => {
+                    tracing::info!(session_id = %id, "revoked aborted handover token on shim");
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(session_id = %id, ?err, "failed revoking aborted handover token");
+                }
+                Err(err) => {
+                    tracing::warn!(session_id = %id, ?err, "timed out revoking aborted handover token");
+                }
+            }
+        }
+        if let Ok(sessions) = self.sessions() {
+            self.persist_live_shims_locked(&sessions);
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn adopt_windows_sessions(
+        &self,
+        mut state: crate::handover::HandoverState,
+        deltas: Option<Vec<crate::handover::Phase3SessionDelta>>,
+    ) -> Result<()> {
+        if !state.judge_history.is_empty() {
+            self.merge_inherited_judge_history(std::mem::take(&mut state.judge_history));
+        }
+        self.adopt_inherited_layout(&mut state);
+
+        let mut delta_map: HashMap<SessionId, crate::handover::Phase3SessionDelta> = deltas
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.id.clone(), d))
+            .collect();
+
+        let mut sessions = self.sessions()?;
+        let mut errors = Vec::new();
+        for mut h_sess in state.sessions {
+            let Some(shim_info) = h_sess.windows_shim.clone() else {
+                errors.push(format!("{}: missing windows_shim descriptor", h_sess.id));
+                continue;
+            };
+            let resume = if let Some(delta) = delta_map.remove(&h_sess.id) {
+                h_sess.output_seq = delta.output_seq;
+                h_sess.bytes_logged = delta.bytes_logged;
+                h_sess.logged_output_seq = Some(delta.logged_output_seq);
+                h_sess.logged_tail_bytes = Some(delta.logged_tail_bytes);
+                h_sess.lease = delta.lease;
+                h_sess.parked_input = delta.parked_input;
+                crate::pty_shim_proto::ResumeMode::FromOffset(delta.last_output_offset)
+            } else {
+                crate::pty_shim_proto::ResumeMode::FromLastDelivered
+            };
+            let inherited_context = state.session_contexts.remove(&h_sess.id);
+            if let Err(error) = self.adopt_one_windows_session(
+                &mut sessions,
+                &mut h_sess,
+                &shim_info,
+                resume,
+                inherited_context,
+            ) {
+                errors.push(format!("{}: {error:#}", h_sess.id));
+            }
+        }
+        let _ = self.persist_manifest(&sessions);
+        drop(sessions);
+        if !errors.is_empty() {
+            tracing::warn!(errors = ?errors, "some Windows handover sessions failed to adopt");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn adopt_one_windows_session(
+        &self,
+        sessions: &mut HashMap<SessionId, ManagedSession>,
+        h_sess: &mut crate::handover::HandoverSession,
+        shim_info: &crate::handover::WindowsShimHandover,
+        resume: crate::pty_shim_proto::ResumeMode,
+        inherited_context: Option<SessionContext>,
+    ) -> Result<()> {
+        let spawned = crate::windows_shim::adopt_shim_pty(shim_info, resume)?;
+        if let Some(sequence) = generated_session_sequence(&h_sess.id) {
+            self.next_session
+                .fetch_max(sequence.saturating_add(1), Ordering::Relaxed);
+        }
+
+        let (target_log_path, active_segment_index, active_segment_bytes) =
+            if let Some(session_dir) = resolve_segment_session_dir(&h_sess.log_path) {
+                crate::storage::resolve_active_segment(&session_dir)?
+            } else {
+                let (idx, _) = h_sess
+                    .log_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(crate::storage::parse_segment_index)
+                    .unwrap_or((1, false));
+                let len = fs::metadata(&h_sess.log_path).map(|m| m.len()).unwrap_or(0);
+                (h_sess.log_path.clone(), idx, len)
+            };
+
+        if let Some(parent) = target_log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+            set_private_dir_permissions(parent);
+        }
+        let log = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&target_log_path)
+            .with_context(|| format!("opening session log {}", target_log_path.display()))?;
+
+        let (writer_gated, replay_gate) = replay_gated_pty_writer();
+        let terminal = terminal_with_writer(&spawned.size, writer_gated.clone());
+        let scrollback = crate::scrollback::open_journal_for_log(&target_log_path);
+        let mut output = OutputState {
+            log,
+            log_path: target_log_path.clone(),
+            trim_disabled: false,
+            max_log_bytes: MAX_SESSION_LOG_BYTES,
+            retain_log_bytes: SESSION_LOG_RETAIN_BYTES,
+            segment_size_bytes: crate::storage::DEFAULT_SEGMENT_SIZE_BYTES,
+            active_segment_index,
+            active_segment_bytes,
+            compression_tx: self.compression_tx(),
+            terminal,
+            mode_tracker: triage_term::TerminalModeTracker::new(),
+            cwd_sequence_buffer: Vec::new(),
+            bytes_logged: h_sess.bytes_logged,
+            output_seq: h_sess.output_seq,
+            logged_output_seq: h_sess.logged_output_seq(),
+            logged_tail_bytes: h_sess.logged_tail_bytes(),
+            log_write_failing: false,
+            stat_error_reported: false,
+            cache_reseed_pending: false,
+            cache_reseed_attempts: 0,
+            unlogged_bytes: 0,
+            log_cache: None,
+            pending_carriage_return: false,
+            pending_escape_buffer: Vec::new(),
+            scrollback: Some(scrollback),
+            scroll_seq_baseline: None,
+            journal_clear_floor: 0,
+            unjournaled_trimmed_top_rows: 0,
+            mirrored_journal_records: 0,
+            row_journal_counts: VecDeque::new(),
+            saved_alt_logical_journal_counts: None,
+            prev_top_stable: None,
+            pending_alt_resize_reanchor: false,
+        };
+
+        let (replay_len, replay) = read_replay_tail(&h_sess.log_path)?;
+        let replayed_cwd = if replay_len == 0 {
+            None
+        } else {
+            let cwd = output.replay_tail(replay_len, &replay)?;
+            output.output_seq = h_sess.output_seq;
+            output.logged_output_seq = h_sess.logged_output_seq();
+            output.logged_tail_bytes = h_sess.logged_tail_bytes().min(output.bytes_logged);
+            cwd
+        };
+        replay_gate.enable(spawned.writer)?;
+
+        let initial_working_directory = replayed_cwd
+            .or_else(|| h_sess.cwd.clone())
+            .or_else(|| std::env::current_dir().ok());
+        let last_known_cwd = initial_working_directory.clone();
+        let initial_context = inherited_context.or_else(|| match sessions.get(&h_sess.id) {
+            Some(ManagedSession::Historical { session, .. }) => session.context.clone(),
+            _ => None,
+        });
+
+        let launch = PersistedSessionLaunch {
+            instance_id: if h_sess.instance_id.is_empty() {
+                new_session_instance()
+            } else {
+                h_sess.instance_id.clone()
+            },
+            command: h_sess.command.clone(),
+            args: h_sess.args.clone(),
+            cwd: h_sess.cwd.clone(),
+            size: spawned.size.clone(),
+            log_path: target_log_path,
+            parent_session_id: h_sess.parent_session_id.clone(),
+            outlive_parent: h_sess.outlive_parent,
+        };
+        let (command_tx, command_rx) = mpsc::channel();
+        let (output_tx, output_rx) = mpsc::sync_channel(64);
+        let adopted_activity_ms = if h_sess.last_activity_ms == 0 {
+            now_unix_millis()
+        } else {
+            h_sess.last_activity_ms
+        };
+        let last_activity_ms = Arc::new(AtomicU64::new(adopted_activity_ms));
+        let actor_last_activity_ms = Arc::clone(&last_activity_ms);
+        let last_input_ms = Arc::new(AtomicU64::new(h_sess.last_input_ms));
+        let actor_last_input_ms = Arc::clone(&last_input_ms);
+
+        let reader_handle = spawned.reader;
+        let reader = thread::Builder::new()
+            .name("session-actor-reader".into())
+            .spawn(move || read_pty_output(reader_handle, output_tx))
+            .context("spawning adopted Windows session reader")?;
+        let (writer_tx, writer_handle) = spawn_pty_writer(writer_gated.clone())?;
+        let is_interactive_shell = is_interactive_shell_launch(&h_sess.command, &h_sess.args);
+        let inherited_agent = h_sess.agent.clone();
+        let event_session_id = Some(h_sess.id.clone());
+        let dirty_tx = self.dirty_tx();
+        let cwd_update_tx = self.cwd_update_tx();
+        let agent_update_tx = self.agent_update_tx();
+        let agent_tracking = agent_update_tx.is_some();
+        let global_senders = Some(self.global_senders());
+        let actor_shim = Some(Arc::clone(&spawned.handle));
+        let actor_size = spawned.size;
+        let child_exited = Arc::new(AtomicBool::new(false));
+        let actor_child_exited = Arc::clone(&child_exited);
+        let exited = Arc::new(AtomicBool::new(false));
+        let actor_exited = Arc::clone(&exited);
+        let clean_exit = Arc::new(AtomicBool::new(false));
+        let actor_clean_exit = Arc::clone(&clean_exit);
+        let lifecycle = Arc::new(ActorLifecycleShared::default());
+        let actor_lifecycle = Arc::clone(&lifecycle);
+
+        let worker = thread::Builder::new()
+            .name("session-actor-worker".into())
+            .spawn(move || {
+                let state = ActorState {
+                    child_exited: actor_child_exited,
+                    master: spawned.master,
+                    child: spawned.child,
+                    process_identity: spawned.process_identity,
+                    is_interactive_shell,
+                    _writer: writer_gated,
+                    writer_tx,
+                    output,
+                    size: actor_size,
+                    exited: false,
+                    exited_flag: actor_exited,
+                    output_closed: false,
+                    exit_broadcasted: false,
+                    current_working_directory: initial_working_directory,
+                    context: initial_context,
+                    event_session_id,
+                    dirty_tx,
+                    last_activity_ms: actor_last_activity_ms,
+                    last_input_ms: actor_last_input_ms,
+                    clean_exit: actor_clean_exit,
+                    cwd_update_tx,
+                    agent_update_tx,
+                    agent_tracker: crate::agent_detect::FgAgentTracker::seeded(inherited_agent),
+                    global_senders,
+                    context_resend_pending: false,
+                    last_context_broadcast: None,
+                    last_cwd_poll: Some(Instant::now()),
+                    subscribers: Vec::new(),
+                    event_log: VecDeque::new(),
+                    next_event_seq: 1,
+                    lifecycle: actor_lifecycle,
+                    exit_notify_tx: None,
+                    state_signal: None,
+                    windows_shim: actor_shim,
+                };
+                run_actor(state, command_rx, output_rx);
+            })
+            .context("spawning adopted Windows session worker")?;
+
+        let actor = SessionActor {
+            child_exited,
+            tx: command_tx,
+            worker: Some(worker),
+            reader: Some(reader),
+            writer: Some(writer_handle),
+            last_activity_ms,
+            last_input_ms,
+            lifecycle,
+            exited,
+            clean_exit,
+            windows_shim: Some(spawned.handle),
+        };
+        sessions.insert(
+            h_sess.id.clone(),
+            ManagedSession::Live {
+                actor,
+                lease: h_sess.lease.clone(),
+                launch,
+                last_known_cwd,
+                agent: h_sess.agent.clone(),
+                agent_tracking,
+                agent_observed: false,
+            },
+        );
+        for (client, bytes) in std::mem::take(&mut h_sess.parked_input) {
+            self.park_input_at(&h_sess.id, &client, bytes, Instant::now());
+        }
+        if let Some(explicit) = h_sess.judge_override {
+            self.judge_overrides
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(h_sess.id.clone(), explicit);
+        }
+        tracing::info!(
+            session_id = %h_sess.id,
+            pid = shim_info.shim_pid,
+            "adopted Windows shim session"
+        );
+        Ok(())
+    }
+
+    /// Cold-start crash-reattach: promotes surviving sessions listed in
+    /// `<log_dir>/live-shims.json` back to `Live`.
+    ///
+    /// MUST only be called when `!has_inherited_sessions` AND after this
+    /// daemon has atomically bound `first_pipe_instance(true)`.
+    #[cfg(windows)]
+    pub fn adopt_orphaned_windows_shims(&self) {
+        let path = self.live_shims_path();
+        let Ok(raw) = fs::read(&path) else {
+            return;
+        };
+        let Ok(entries) = serde_json::from_slice::<Vec<LiveShimEntry>>(&raw) else {
+            tracing::warn!(path = %path.display(), "invalid live-shims.json; clearing");
+            self.clear_live_shims();
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let Ok(mut sessions) = self.sessions() else {
+            return;
+        };
+        let mut recovered = 0usize;
+        for entry in entries {
+            let (last_activity_ms, last_input_ms, agent, lease) =
+                match sessions.get(&entry.session_id) {
+                    Some(ManagedSession::Historical { session, lease }) => (
+                        session.persisted.last_activity_ms,
+                        session.persisted.last_input_ms,
+                        session.persisted.agent.clone(),
+                        lease.clone(),
+                    ),
+                    Some(ManagedSession::Live { .. }) => continue,
+                    _ => (0, 0, None, InputLeaseState::default()),
+                };
+            let mut h_sess = crate::handover::HandoverSession {
+                id: entry.session_id.clone(),
+                instance_id: new_session_instance(),
+                command: entry.command,
+                args: entry.args,
+                cwd: entry.cwd,
+                size: entry.size,
+                log_path: entry.log_path,
+                output_seq: 0,
+                bytes_logged: 0,
+                logged_output_seq: None,
+                logged_tail_bytes: None,
+                pid: entry.windows_shim.shim_pid,
+                process_identity: entry.windows_shim.shim_identity,
+                last_activity_ms,
+                last_input_ms,
+                judge_override: None,
+                lease,
+                parked_input: Vec::new(),
+                agent,
+                terminal_modes: None,
+                parent_session_id: None,
+                outlive_parent: false,
+                windows_shim: Some(entry.windows_shim.clone()),
+            };
+            match self.adopt_one_windows_session(
+                &mut sessions,
+                &mut h_sess,
+                &entry.windows_shim,
+                crate::pty_shim_proto::ResumeMode::FromLastDelivered,
+                None,
+            ) {
+                Ok(()) => recovered += 1,
+                Err(error) => {
+                    tracing::info!(
+                        session_id = %entry.session_id,
+                        %error,
+                        "live shim entry is no longer reachable; pruning"
+                    );
+                }
+            }
+        }
+        let _ = self.persist_manifest(&sessions);
+        if recovered > 0 {
+            tracing::info!(recovered, "re-adopted orphaned Windows PTY shim sessions");
+        }
+    }
+
+    /// Synchronously shut down every live session (sending `ControlRequest::Kill`
+    /// to every Windows shim) within a bounded 2 s budget before daemon exit.
+    #[cfg(windows)]
+    pub(crate) fn terminate_all_live_sessions(&self) {
+        let mut drained = Vec::new();
+        if let Ok(mut sessions) = self.sessions() {
+            for (_, managed) in sessions.drain() {
+                if let ManagedSession::Live { actor, .. } = managed {
+                    let (tx, rx) = mpsc::channel();
+                    let _ = actor.tx.send(ActorCommand::Shutdown { response: tx });
+                    drained.push((actor, rx));
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for (actor, rx) in drained {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _ = rx.recv_timeout(remaining);
+            actor.detach();
+        }
+        self.clear_live_shims();
+    }
+
+    /// Best-effort flush + detach used by Windows console shutdown rescue so
+    /// live shims survive `CTRL_CLOSE_EVENT` and can be re-adopted immediately
+    /// by the detached replacement daemon.
+    #[cfg(windows)]
+    pub(crate) fn detach_windows_sessions_for_rescue(&self, budget: Duration) {
+        let senders: Vec<Sender<ActorCommand>> = match self.sessions.try_lock() {
+            Ok(sessions) => sessions
+                .values()
+                .filter_map(|managed| match managed {
+                    ManagedSession::Live { actor, .. } => Some(actor.tx.clone()),
+                    _ => None,
+                })
+                .collect(),
+            Err(_) => return,
+        };
+        let mut pending = Vec::new();
+        for tx in senders {
+            let (resp_tx, resp_rx) = mpsc::channel();
+            if tx
+                .send(ActorCommand::FlushDetachWindowsForRescue { response: resp_tx })
+                .is_ok()
+            {
+                pending.push(resp_rx);
+            }
+        }
+        let deadline = Instant::now() + budget;
+        for rx in pending {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = rx.recv_timeout(remaining);
+        }
+        if let Ok(mut sessions) = self.sessions.try_lock() {
+            for (_, managed) in sessions.drain() {
+                if let ManagedSession::Live { actor, .. } = managed {
+                    actor.detach();
+                }
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
     fn merge_inherited_judge_history(&self, incoming: Vec<triage_core::judge::JudgeRecord>) {
         if incoming.is_empty() {
             return;
@@ -4614,6 +5335,8 @@ impl SessionManager {
                     lifecycle: actor_lifecycle,
                     exit_notify_tx: lifecycle_hooks.exit_notify_tx,
                     state_signal: lifecycle_hooks.state_signal,
+                    #[cfg(windows)]
+                    windows_shim: None,
                 };
                 run_actor(state, command_rx, output_rx);
             })
@@ -5092,6 +5815,8 @@ fn spawn_adopted_pty_runtime(
         output,
         size: adopted_size,
         current_working_directory,
+        #[cfg(windows)]
+        windows_shim: None,
     })
 }
 
@@ -8628,7 +9353,11 @@ impl SessionActor {
             output,
             size,
             current_working_directory,
+            #[cfg(windows)]
+            windows_shim,
         } = runtime;
+        #[cfg(windows)]
+        let actor_windows_shim = windows_shim.clone();
         let initial_working_directory = current_working_directory.or(initial_working_directory);
         let initial_context = resolve_session_context(initial_working_directory.as_deref());
 
@@ -8702,6 +9431,8 @@ impl SessionActor {
                     lifecycle: actor_lifecycle,
                     exit_notify_tx: lifecycle_hooks.exit_notify_tx,
                     state_signal: lifecycle_hooks.state_signal,
+                    #[cfg(windows)]
+                    windows_shim: actor_windows_shim,
                 };
                 run_actor(state, command_rx, output_rx);
             })
@@ -8718,6 +9449,8 @@ impl SessionActor {
             lifecycle,
             exited,
             clean_exit,
+            #[cfg(windows)]
+            windows_shim,
         })
     }
 
@@ -8914,6 +9647,8 @@ struct ActorState {
     lifecycle: Arc<ActorLifecycleShared>,
     exit_notify_tx: Option<Sender<SessionId>>,
     state_signal: Option<Arc<SessionStateSignal>>,
+    #[cfg(windows)]
+    windows_shim: Option<Arc<crate::windows_shim::WindowsShimHandle>>,
 }
 
 struct EventSubscriber {
@@ -8930,6 +9665,8 @@ struct PtyRuntime {
     output: OutputState,
     size: SessionSize,
     current_working_directory: Option<PathBuf>,
+    #[cfg(windows)]
+    windows_shim: Option<Arc<crate::windows_shim::WindowsShimHandle>>,
 }
 
 // Test seam: when armed, `OutputState::log_metadata` fails as if the log's
@@ -9140,6 +9877,49 @@ enum ActorCommand {
         row_count: u32,
         response: Sender<ActorResult<FetchTerminalRowsResponse>>,
     },
+    #[cfg(windows)]
+    ExtractWindowsHandover {
+        response: Sender<ActorResult<ExtractedWindowsHandover>>,
+    },
+    #[cfg(windows)]
+    CommitDetachWindows {
+        response: Sender<ActorResult<crate::handover::Phase3SessionDelta>>,
+    },
+    #[cfg(windows)]
+    RevokeWindowsHandover {
+        response: Sender<ActorResult<crate::handover::WindowsShimHandover>>,
+    },
+    #[cfg(windows)]
+    FlushDetachWindowsForRescue {
+        response: Sender<Option<u64>>,
+    },
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LiveShimEntry {
+    session_id: SessionId,
+    command: String,
+    args: Vec<String>,
+    cwd: Option<PathBuf>,
+    size: SessionSize,
+    log_path: PathBuf,
+    windows_shim: crate::handover::WindowsShimHandover,
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct ExtractedWindowsHandover {
+    windows_shim: crate::handover::WindowsShimHandover,
+    pid: u32,
+    process_identity: Option<crate::handover::HandoverProcessIdentity>,
+    size: SessionSize,
+    log_path: PathBuf,
+    output_seq: u64,
+    bytes_logged: u64,
+    logged_output_seq: u64,
+    logged_tail_bytes: u64,
+    context: Option<SessionContext>,
 }
 
 #[cfg(unix)]
@@ -9309,6 +10089,67 @@ impl ActorState {
         {
             self.broadcast_context_update();
         }
+    }
+
+    #[cfg(windows)]
+    fn extract_windows_handover_state(&mut self) -> Result<ExtractedWindowsHandover> {
+        self.output.flush_pending_translated_bytes();
+        let shim = self
+            .windows_shim
+            .as_ref()
+            .ok_or_else(|| anyhow!("session has no Windows PTY shim handle"))?;
+        let pid = self
+            .process_identity
+            .map(|id| id.pid)
+            .or_else(|| self.child.process_id())
+            .unwrap_or_else(|| shim.child_pid());
+        Ok(ExtractedWindowsHandover {
+            windows_shim: shim.snapshot_handover(),
+            pid,
+            process_identity: self.process_identity,
+            size: self.size.clone(),
+            log_path: self.output.log_path.clone(),
+            output_seq: self.output.output_seq,
+            bytes_logged: self.output.bytes_logged,
+            logged_output_seq: self.output.logged_output_seq,
+            logged_tail_bytes: self.output.logged_tail_bytes,
+            context: self.context.clone(),
+        })
+    }
+
+    #[cfg(windows)]
+    fn commit_detach_windows(&mut self) -> Result<crate::handover::Phase3SessionDelta> {
+        self.output.flush_pending_translated_bytes();
+        let _ = self.output.log.flush();
+        let id = self
+            .event_session_id
+            .clone()
+            .ok_or_else(|| anyhow!("unmanaged actor cannot commit Windows detach"))?;
+        let shim = self
+            .windows_shim
+            .as_ref()
+            .ok_or_else(|| anyhow!("session has no Windows PTY shim handle"))?;
+        let last_output_offset = shim.last_output_offset();
+        shim.detach_and_ack(last_output_offset)?;
+        Ok(crate::handover::Phase3SessionDelta {
+            id,
+            output_seq: self.output.output_seq,
+            bytes_logged: self.output.bytes_logged,
+            logged_output_seq: self.output.logged_output_seq,
+            logged_tail_bytes: self.output.logged_tail_bytes,
+            last_output_offset,
+            lease: InputLeaseState::default(),
+            parked_input: Vec::new(),
+        })
+    }
+
+    #[cfg(windows)]
+    fn revoke_windows_handover(&mut self) -> Result<crate::handover::WindowsShimHandover> {
+        let shim = self
+            .windows_shim
+            .as_ref()
+            .ok_or_else(|| anyhow!("session has no Windows PTY shim handle"))?;
+        shim.revoke_handover()
     }
 
     /// Pushes the current working directory + git context to every connected
@@ -9784,6 +10625,33 @@ impl ActorState {
                 // (`HANDOVER_ACTOR_BUDGET`) and gives up on a parked actor. See
                 // `ExtractedHandover::fd`.
                 let _ = response.send(self.extract_handover_state());
+                false
+            }
+            #[cfg(windows)]
+            ActorCommand::ExtractWindowsHandover { response } => {
+                let _ = response.send(self.extract_windows_handover_state());
+                false
+            }
+            #[cfg(windows)]
+            ActorCommand::CommitDetachWindows { response } => {
+                let _ = response.send(self.commit_detach_windows());
+                false
+            }
+            #[cfg(windows)]
+            ActorCommand::RevokeWindowsHandover { response } => {
+                let _ = response.send(self.revoke_windows_handover());
+                false
+            }
+            #[cfg(windows)]
+            ActorCommand::FlushDetachWindowsForRescue { response } => {
+                self.output.flush_pending_translated_bytes();
+                let _ = self.output.log.flush();
+                let acked = self.windows_shim.as_ref().map(|shim| {
+                    let offset = shim.last_output_offset();
+                    let _ = shim.detach_and_ack(offset);
+                    offset
+                });
+                let _ = response.send(acked);
                 false
             }
             ActorCommand::TakeUnrecoveredLoss { response } => {
@@ -12119,6 +12987,29 @@ fn spawn_pty_runtime(
 ) -> Result<PtyRuntime> {
     config.validate()?;
 
+    #[cfg(all(windows, not(test)))]
+    {
+        return spawn_windows_shim_runtime(config, log_initialization);
+    }
+
+    #[cfg(all(windows, test))]
+    {
+        if crate::windows_shim::locate_shim_binary().is_some() {
+            return spawn_windows_shim_runtime(config, log_initialization);
+        }
+    }
+
+    #[cfg(any(not(windows), test))]
+    {
+        spawn_in_process_pty_runtime(config, log_initialization)
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn spawn_in_process_pty_runtime(
+    config: SessionConfig,
+    log_initialization: LogInitialization,
+) -> Result<PtyRuntime> {
     #[cfg(unix)]
     let needs_job_control_reset = PTY_CHILD_NEEDS_JOB_CONTROL_RESET.load(Ordering::Acquire);
     #[cfg(unix)]
@@ -12265,6 +13156,8 @@ fn spawn_pty_runtime(
                 },
                 size: config.size,
                 current_working_directory: None,
+                #[cfg(windows)]
+                windows_shim: None,
             })
         }
         LogInitialization::ReplayExisting => {
@@ -12351,6 +13244,200 @@ fn spawn_pty_runtime(
                 output,
                 size: config.size,
                 current_working_directory,
+                #[cfg(windows)]
+                windows_shim: None,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_windows_shim_runtime(
+    config: SessionConfig,
+    log_initialization: LogInitialization,
+) -> Result<PtyRuntime> {
+    let mut env_set = vec![
+        ("TERM".to_string(), "xterm-256color".to_string()),
+        ("COLORTERM".to_string(), "truecolor".to_string()),
+    ];
+    if let Some(session_id) = &config.session_id {
+        env_set.push((
+            "TRIAGE_SESSION_ID".to_string(),
+            session_id.as_str().to_string(),
+        ));
+    }
+    let env_remove: Vec<String> = INHERITED_AGENT_SESSION_ENV
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let log_dir = config.log_path.parent();
+    let spawned = crate::windows_shim::spawn_shim_pty(&config, log_dir, env_set, env_remove)?;
+
+    match log_initialization {
+        LogInitialization::Truncate => {
+            let writer = shared_pty_writer(spawned.writer);
+            let terminal = terminal_with_writer(&config.size, writer.clone());
+            if let Some(dir) = resolve_segment_session_dir(&config.log_path) {
+                if dir.is_dir() {
+                    if let Ok(segments) = crate::storage::list_session_segments(&dir) {
+                        for seg in segments {
+                            let _ = fs::remove_file(seg.path);
+                        }
+                    }
+                    crate::scrollback::purge_journal_files(&dir);
+                }
+                let _ = fs::create_dir_all(&dir);
+                set_private_dir_permissions(&dir);
+            } else if let Some(parent) = config.log_path.parent() {
+                let _ = fs::create_dir_all(parent);
+                set_private_dir_permissions(parent);
+            }
+            let log = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&config.log_path)
+                .with_context(|| format!("opening session log {}", config.log_path.display()))?;
+            set_private_file_permissions(&config.log_path);
+            let (active_segment_index, _) = config
+                .log_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(crate::storage::parse_segment_index)
+                .unwrap_or((1, false));
+            let active_segment_bytes = fs::metadata(&config.log_path).map(|m| m.len()).unwrap_or(0);
+            let scrollback = crate::scrollback::open_journal_for_log(&config.log_path);
+            Ok(PtyRuntime {
+                master: spawned.master,
+                child: spawned.child,
+                process_identity: spawned.process_identity,
+                reader: spawned.reader,
+                writer,
+                output: OutputState {
+                    log,
+                    log_path: config.log_path.clone(),
+                    trim_disabled: false,
+                    max_log_bytes: MAX_SESSION_LOG_BYTES,
+                    retain_log_bytes: SESSION_LOG_RETAIN_BYTES,
+                    segment_size_bytes: crate::storage::DEFAULT_SEGMENT_SIZE_BYTES,
+                    active_segment_index,
+                    active_segment_bytes,
+                    compression_tx: None,
+                    terminal,
+                    mode_tracker: triage_term::TerminalModeTracker::new(),
+                    cwd_sequence_buffer: Vec::new(),
+                    bytes_logged: 0,
+                    output_seq: 0,
+                    logged_output_seq: 0,
+                    log_write_failing: false,
+                    logged_tail_bytes: 0,
+                    stat_error_reported: false,
+                    cache_reseed_pending: false,
+                    cache_reseed_attempts: 0,
+                    unlogged_bytes: 0,
+                    log_cache: Some(Vec::new()),
+                    pending_carriage_return: false,
+                    pending_escape_buffer: Vec::new(),
+                    scrollback: Some(scrollback),
+                    scroll_seq_baseline: None,
+                    journal_clear_floor: 0,
+                    unjournaled_trimmed_top_rows: 0,
+                    mirrored_journal_records: 0,
+                    row_journal_counts: VecDeque::new(),
+                    saved_alt_logical_journal_counts: None,
+                    prev_top_stable: None,
+                    pending_alt_resize_reanchor: false,
+                },
+                size: spawned.size,
+                current_working_directory: None,
+                windows_shim: Some(spawned.handle),
+            })
+        }
+        LogInitialization::ReplayExisting => {
+            let (writer, replay_gate) = replay_gated_pty_writer();
+            let terminal = terminal_with_writer(&config.size, writer.clone());
+            if let Some(parent) = config.log_path.parent() {
+                let _ = fs::create_dir_all(parent);
+                set_private_dir_permissions(parent);
+            }
+            let log = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(&config.log_path)
+                .with_context(|| format!("opening session log {}", config.log_path.display()))?;
+            set_private_file_permissions(&config.log_path);
+            let (active_segment_index, _) = config
+                .log_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(crate::storage::parse_segment_index)
+                .unwrap_or((1, false));
+            let active_segment_bytes = fs::metadata(&config.log_path).map(|m| m.len()).unwrap_or(0);
+            let scrollback = crate::scrollback::open_journal_for_log(&config.log_path);
+            let mut output = OutputState {
+                log: log.try_clone().context("cloning restored session log")?,
+                log_path: config.log_path.clone(),
+                trim_disabled: false,
+                max_log_bytes: MAX_SESSION_LOG_BYTES,
+                retain_log_bytes: SESSION_LOG_RETAIN_BYTES,
+                segment_size_bytes: crate::storage::DEFAULT_SEGMENT_SIZE_BYTES,
+                active_segment_index,
+                active_segment_bytes,
+                compression_tx: None,
+                terminal,
+                mode_tracker: triage_term::TerminalModeTracker::new(),
+                cwd_sequence_buffer: Vec::new(),
+                bytes_logged: 0,
+                output_seq: 0,
+                logged_output_seq: 0,
+                log_write_failing: false,
+                logged_tail_bytes: 0,
+                stat_error_reported: false,
+                cache_reseed_pending: false,
+                cache_reseed_attempts: 0,
+                unlogged_bytes: 0,
+                log_cache: Some(Vec::new()),
+                pending_carriage_return: false,
+                pending_escape_buffer: Vec::new(),
+                scrollback: Some(scrollback),
+                scroll_seq_baseline: None,
+                journal_clear_floor: 0,
+                unjournaled_trimmed_top_rows: 0,
+                mirrored_journal_records: 0,
+                row_journal_counts: VecDeque::new(),
+                saved_alt_logical_journal_counts: None,
+                prev_top_stable: None,
+                pending_alt_resize_reanchor: false,
+            };
+            let (replay_len, replay) = read_replay_tail(&config.log_path)?;
+            let replayed_working_directory = if replay_len == 0 {
+                None
+            } else {
+                output.replay_tail(replay_len, &replay)?
+            };
+            if is_interactive_shell_launch(&config.command, &config.args)
+                && output.terminal.is_mouse_grabbed()
+            {
+                let _ = output.ingest(MOUSE_TRACKING_RESET_BYTES);
+            }
+            let current_working_directory =
+                restorable_cwd(replayed_working_directory, config.cwd.clone());
+            let replay_writes = replay_gate.dropped_write_count();
+            let replay_flushes = replay_gate.dropped_flush_count();
+            output.terminal.advance_bytes(b"\x1b[c");
+            replay_gate.wait_for_dropped_activity_quiet_after(replay_writes, replay_flushes)?;
+            replay_gate.enable(spawned.writer)?;
+            Ok(PtyRuntime {
+                master: spawned.master,
+                child: spawned.child,
+                process_identity: spawned.process_identity,
+                reader: spawned.reader,
+                writer,
+                output,
+                size: spawned.size,
+                current_working_directory,
+                windows_shim: Some(spawned.handle),
             })
         }
     }
@@ -13604,6 +14691,22 @@ fn reject_command_during_shutdown(command: ActorCommand) {
         }
         ActorCommand::FetchTerminalRows { response, .. } => {
             let _ = response.send(Err(error));
+        }
+        #[cfg(windows)]
+        ActorCommand::ExtractWindowsHandover { response } => {
+            let _ = response.send(Err(error));
+        }
+        #[cfg(windows)]
+        ActorCommand::CommitDetachWindows { response } => {
+            let _ = response.send(Err(error));
+        }
+        #[cfg(windows)]
+        ActorCommand::RevokeWindowsHandover { response } => {
+            let _ = response.send(Err(error));
+        }
+        #[cfg(windows)]
+        ActorCommand::FlushDetachWindowsForRescue { response } => {
+            let _ = response.send(None);
         }
     }
 }
@@ -15416,6 +16519,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
 
         let mut master: libc::c_int = 0;
@@ -15607,6 +16711,7 @@ mod tests {
                         terminal_modes: None,
                         parent_session_id: None,
                         outlive_parent: false,
+                        windows_shim: None,
                     }],
                     has_tcp_listener: false,
                     sends_teardown_commit: true,
@@ -16725,6 +17830,7 @@ mod tests {
                         terminal_modes: None,
                         parent_session_id: None,
                         outlive_parent: false,
+                        windows_shim: None,
                     }],
                     has_tcp_listener: false,
                     sends_teardown_commit: true,
@@ -18408,6 +19514,8 @@ mod tests {
                             lifecycle: Arc::default(),
                             exited: Arc::new(AtomicBool::new(false)),
                             clean_exit: Arc::new(AtomicBool::new(false)),
+                            #[cfg(windows)]
+                            windows_shim: None,
                         },
                         lease: InputLeaseState::default(),
                         launch: PersistedSessionLaunch {
@@ -18925,6 +20033,8 @@ mod tests {
             lifecycle: Arc::default(),
             exited: Arc::new(AtomicBool::new(false)),
             clean_exit: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            windows_shim: None,
         };
 
         // Age the entry first: the restore must keep the original stamp,
@@ -22803,6 +23913,8 @@ mod tests {
                     lifecycle: Arc::default(),
                     exited: Arc::new(AtomicBool::new(false)),
                     clean_exit: Arc::new(AtomicBool::new(false)),
+                    #[cfg(windows)]
+                    windows_shim: None,
                 },
                 lease,
                 launch: PersistedSessionLaunch {
@@ -23059,6 +24171,8 @@ mod tests {
                     lifecycle: Arc::default(),
                     exited: Arc::new(AtomicBool::new(false)),
                     clean_exit: Arc::new(AtomicBool::new(false)),
+                    #[cfg(windows)]
+                    windows_shim: None,
                 },
                 lease: InputLeaseState::default(),
                 launch: PersistedSessionLaunch {
@@ -24008,6 +25122,7 @@ mod tests {
                         terminal_modes: None,
                         parent_session_id: None,
                         outlive_parent: false,
+                        windows_shim: None,
                     }],
                     has_tcp_listener: false,
                     sends_teardown_commit: true,
@@ -24615,6 +25730,8 @@ mod tests {
             output,
             size,
             current_working_directory,
+            #[cfg(windows)]
+                windows_shim: _windows_shim,
         } = runtime;
 
         let (writer_tx, _writer_rx) = mpsc::sync_channel(1);
@@ -24653,6 +25770,8 @@ mod tests {
             lifecycle: Arc::default(),
             exit_notify_tx: None,
             state_signal: None,
+            #[cfg(windows)]
+            windows_shim: _windows_shim,
         };
 
         // Prime the tracker so a subsequent unguarded poll detaches immediately:
@@ -25575,6 +26694,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
 
         let mut master: libc::c_int = 0;
@@ -25706,6 +26826,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
 
         let mut master: libc::c_int = -1;
@@ -26855,6 +27976,8 @@ mod tests {
                             lifecycle: Arc::default(),
                             exited,
                             clean_exit: Arc::new(AtomicBool::new(false)),
+                            #[cfg(windows)]
+                            windows_shim: None,
                         },
                         lease: InputLeaseState::default(),
                         launch: PersistedSessionLaunch {
@@ -27322,6 +28445,8 @@ mod tests {
                             lifecycle: Arc::default(),
                             exited: Arc::new(AtomicBool::new(false)),
                             clean_exit: Arc::new(AtomicBool::new(false)),
+                            #[cfg(windows)]
+                            windows_shim: None,
                         },
                         lease: InputLeaseState::default(),
                         launch: PersistedSessionLaunch {

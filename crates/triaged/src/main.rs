@@ -42,14 +42,18 @@ fn main() -> anyhow::Result<()> {
     // terminating signal something we can answer rather than die on. Both are set up
     // here, ahead of the long startup, because from the moment this process adopts a
     // predecessor's sessions it owns PTYs that its death would destroy.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     ignore_terminal_job_control_signals();
     // Daemon invocations only. `triaged service <action>` is a short-lived CLI with
-    // no rescue thread to consume the pipe, so installing the handler there would
-    // turn Ctrl-C into a signal that is caught, queued, and never acted on.
-    #[cfg(unix)]
+    // no rescue thread to consume signals.
+    #[cfg(any(unix, windows))]
     if matches!(invocation, Invocation::Daemon { .. }) {
         triaged::shutdown::install_signal_handlers();
+    }
+
+    #[cfg(windows)]
+    if matches!(invocation, Invocation::Daemon { .. }) {
+        cleanup_stale_old_binaries();
     }
 
     // Keep this binding alive for the lifetime of the process: dropping the
@@ -89,6 +93,32 @@ fn main() -> anyhow::Result<()> {
 /// successor adopted through a handover must keep serving the sessions it
 /// inherited regardless of how it was launched. The goal is only that job
 /// control can never freeze the owner of live PTYs.
+#[cfg(windows)]
+fn ignore_terminal_job_control_signals() {}
+
+/// Best-effort deletion of `triaged.exe.old.*` and `triage-pty-shim.exe.old.*`
+/// left behind by live rename-before-replace upgrades. Failures (e.g. an older
+/// shim still executing) are ignored so the next startup retries.
+#[cfg(windows)]
+fn cleanup_stale_old_binaries() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("triaged.exe.old") || name.starts_with("triage-pty-shim.exe.old") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[cfg(unix)]
 fn ignore_terminal_job_control_signals() {
     // SAFETY: `signal` with SIG_IGN carries no handler to run, so there is no
@@ -129,7 +159,7 @@ fn exec_pty_child(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<()
 
 /// Whether a daemon already owns the IPC socket, used to decide adopt-vs-fresh
 /// at launch.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 enum DaemonSocketState {
     /// A process is accepting connections on the socket — adopt it via handover.
     Live,
@@ -147,29 +177,40 @@ enum DaemonSocketState {
 /// `bind_owner_socket`'s error-kind handling: a refused/missing socket is stale
 /// (not live), while an unexpected connect error is reported as `Unverifiable`
 /// rather than silently treated as "no daemon".
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn probe_daemon_socket(socket_path: &std::path::Path) -> DaemonSocketState {
-    use std::io::ErrorKind;
-    if !socket_path.exists() {
-        return DaemonSocketState::Absent;
-    }
-    match std::os::unix::net::UnixStream::connect(socket_path) {
-        Ok(_) => DaemonSocketState::Live,
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::ConnectionRefused | ErrorKind::NotFound
-            ) =>
-        {
-            DaemonSocketState::Absent
+    #[cfg(unix)]
+    {
+        use std::io::ErrorKind;
+        if !socket_path.exists() {
+            return DaemonSocketState::Absent;
         }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                socket_path = %socket_path.display(),
-                "could not probe daemon socket; assuming a daemon is present"
-            );
-            DaemonSocketState::Unverifiable
+        match std::os::unix::net::UnixStream::connect(socket_path) {
+            Ok(_) => DaemonSocketState::Live,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                ) =>
+            {
+                DaemonSocketState::Absent
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    socket_path = %socket_path.display(),
+                    "could not probe daemon socket; assuming a daemon is present"
+                );
+                DaemonSocketState::Unverifiable
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        match triaged::ipc::probe_windows_daemon(socket_path) {
+            Some(true) => DaemonSocketState::Live,
+            Some(false) => DaemonSocketState::Absent,
+            None => DaemonSocketState::Unverifiable,
         }
     }
 }
@@ -181,7 +222,7 @@ usage: triaged [--handover]
        triaged --help | --version
 
 Options:
-  reload            Gracefully reload a running daemon with zero downtime (on Unix)
+  reload            Gracefully reload a running daemon with zero downtime
   --handover, -U    Take over sessions from a running daemon. Optional: a live
                     daemon is always handed over from, flag or not.
   service <action>  Manage the per-user login service and exit
@@ -295,21 +336,10 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
         }
     };
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut has_inherited_sessions = false;
 
-    // Decide whether to adopt a running daemon. Handover is the right move
-    // whenever a *live* daemon already owns the socket — regardless of whether
-    // `--handover` was passed. Keying off "is one actually running?" rather than
-    // the flag is what makes the daemon safe to run under a KeepAlive supervisor
-    // (the launchd LaunchAgent / systemd unit):
-    //   - Cold start, nothing running: start fresh. `--handover` no longer bails
-    //     ("No running daemon socket found"), so a KeepAlive respawn after the
-    //     last daemon exits can't crash-loop.
-    //   - A live daemon already owns the socket: hand over (zero session loss)
-    //     instead of bailing "already in use", so a supervised respawn doesn't
-    //     fight an in-flight manual deploy.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         use triaged::handover::HandoverClientOutcome;
 
@@ -404,12 +434,10 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         if is_handover {
-            anyhow::bail!(
-                "Zero-downtime process handover is only supported on Unix-like operating systems (including Linux and WSL). Please use Session Restore on Windows."
-            );
+            anyhow::bail!("Zero-downtime process handover is not supported on this platform.");
         }
     }
 
@@ -453,7 +481,7 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
     // Arming here costs nothing before adoption: a manager holding only restored
     // `Historical` entries reports zero live sessions, so a signal is skipped and
     // exits cleanly, exactly as an unarmed one would.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     triaged::shutdown::arm_rescue(Arc::clone(&manager));
 
     // Load configuration
@@ -537,8 +565,21 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
         None
     };
 
-    #[cfg(not(unix))]
-    let tcp_listener = std::net::TcpListener::bind(bind_addr)?;
+    #[cfg(windows)]
+    let inherited_tcp_listener = if has_inherited_sessions {
+        let listener = triaged::handover::take_inherited_tcp_listener();
+        if let Some(listener) = listener.as_ref() {
+            use std::os::windows::io::AsRawSocket;
+            tracing::info!("Successfully adopted duplicated Windows TCP listener socket");
+            triaged::handover::set_active_tcp_listener_socket(listener.as_raw_socket());
+        }
+        listener
+    } else {
+        None
+    };
+
+    #[cfg(not(any(unix, windows)))]
+    let tcp_listener = Some(std::net::TcpListener::bind(bind_addr)?);
 
     // If we have inherited sessions, adopt them!
     #[cfg(unix)]
@@ -616,15 +657,43 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    if has_inherited_sessions && let Some(state) = triaged::handover::take_inherited_state() {
+        let (outcome, deltas) = triaged::handover::complete_handover_adoption(
+            &default_socket_path(),
+            state.sends_teardown_commit,
+        )?;
+        if outcome == triaged::handover::TeardownOutcome::Refuse {
+            tracing::warn!("outgoing Windows daemon aborted handover; exiting successor cleanly");
+            return Ok(());
+        }
+        tracing::info!(
+            "Adopting {} inherited Windows live sessions",
+            state.sessions.len()
+        );
+        manager.adopt_windows_sessions(state, deltas)?;
+        let snippet_manager = Arc::clone(&manager);
+        if let Err(error) = std::thread::Builder::new()
+            .name("triage-snippet-seed".into())
+            .spawn(move || snippet_manager.seed_session_snippets())
+        {
+            tracing::warn!(%error, "could not spawn session snippet seeding");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
     let tcp_listener = match inherited_tcp_listener {
         Some(listener) => Some(listener),
-        // Only a handover can have a live predecessor still holding the address
-        // after Phase 1 omitted its listener. Preserve the background bind retry
-        // for that availability gap; a cold start must report configuration or
-        // address errors synchronously.
         None if has_inherited_sessions => None,
-        None => Some(std::net::TcpListener::bind(bind_addr)?),
+        None => {
+            let listener = std::net::TcpListener::bind(bind_addr)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawSocket;
+                triaged::handover::set_active_tcp_listener_socket(listener.as_raw_socket());
+            }
+            Some(listener)
+        }
     };
 
     // Startup has settled: whichever path got us here (cold start, session
@@ -702,12 +771,64 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
                     }
                 },
             };
-            if let Err(error) = ws::start_websocket_server(
-                ws_manager,
-                tcp_listener,
-                ws_cache,
-            ) {
-                tracing::error!(error = ?error, "Multiplexed HTTP + WebSocket server failed");
+            #[cfg(windows)]
+            {
+                let mut current_listener = tcp_listener;
+                let mut tried_inherited = has_inherited_sessions && current_listener.is_some();
+                loop {
+                    let listener = match current_listener.take() {
+                        Some(listener) => listener,
+                        None => loop {
+                            match std::net::TcpListener::bind(bind_addr) {
+                                Ok(listener) => {
+                                    use std::os::windows::io::AsRawSocket;
+                                    triaged::handover::set_active_tcp_listener_socket(
+                                        listener.as_raw_socket(),
+                                    );
+                                    break listener;
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        %error,
+                                        %bind_addr,
+                                        "TCP listener is still occupied after handover; retrying"
+                                    );
+                                    std::thread::sleep(std::time::Duration::from_millis(25));
+                                }
+                            }
+                        },
+                    };
+                    match ws::start_websocket_server(
+                        Arc::clone(&ws_manager),
+                        listener,
+                        Arc::clone(&ws_cache),
+                    ) {
+                        Ok(()) => break,
+                        Err(error) if tried_inherited => {
+                            tried_inherited = false;
+                            tracing::warn!(
+                                ?error,
+                                "adopted Windows TCP listener failed to start; falling back to bind retry"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::error!(?error, "Multiplexed HTTP + WebSocket server failed");
+                            break;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let tcp_listener = tcp_listener
+                    .expect("non-Unix listener was bound before spawn");
+                if let Err(error) = ws::start_websocket_server(
+                    ws_manager,
+                    tcp_listener,
+                    ws_cache,
+                ) {
+                    tracing::error!(error = ?error, "Multiplexed HTTP + WebSocket server failed");
+                }
             }
         })
     {
@@ -743,13 +864,24 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
 
     #[cfg(windows)]
     {
-        // Record our PID so `triaged service stop` can target this exact daemon
-        // rather than every triaged.exe the user owns.
+        // Record our PID so `triaged service stop` can fall back to targeting
+        // this exact daemon if IPC is unresponsive.
         triaged::service::record_running_pid();
         let pipe_name = default_socket_path();
         let endpoint = triaged::ipc::display_endpoint(&pipe_name);
         tracing::info!(pipe = %endpoint, "triaged starting named pipe server");
-        IpcServer::new(manager, web_cache, IpcConfig::new(pipe_name)).serve()?;
+        let ipc_config = if has_inherited_sessions {
+            IpcConfig::new(pipe_name).with_bind_grace(triaged::handover::HANDOVER_TEARDOWN_TIMEOUT)
+        } else {
+            IpcConfig::new(pipe_name)
+        };
+        let reattach_manager = Arc::clone(&manager);
+        let should_reattach = !has_inherited_sessions;
+        IpcServer::new(manager, web_cache, ipc_config).serve_with_on_bound(move || {
+            if should_reattach {
+                reattach_manager.adopt_orphaned_windows_shims();
+            }
+        })?;
         Ok(())
     }
 
