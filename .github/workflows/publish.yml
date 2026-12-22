@@ -621,7 +621,7 @@ jobs:
         run: |
           $version = "${{ needs.publish.outputs.version }}"
           Compress-Archive `
-            -Path target/release/triaged.exe, target/release/triage.exe, target/release/triage-mcp.exe `
+            -Path target/release/triaged.exe, target/release/triage-pty-shim.exe, target/release/triage.exe, target/release/triage-mcp.exe `
             -DestinationPath "Triage-cli-windows-v$version.zip"
 
       - name: Upload CLI artifact

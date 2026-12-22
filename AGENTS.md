@@ -155,6 +155,16 @@ When upgrading or restarting the `triaged` daemon on Unix/macOS:
 6. **Supervision Resumption**: Because the macOS LaunchAgent (`com.hyeons-lab.triaged`) uses `KeepAlive: true`, `launchd` automatically respawns the newly installed `triaged` binary as a background LaunchAgent process upon the clean exit of the old daemon. The respawned process adopts the sessions and runs detached under `launchd` supervision.
 7. **Browser Client Web Cache**: The Flutter web client uses a Service Worker (`flutter_service_worker.js`) that aggressively caches `main.dart.js` in browser `CacheStorage`. After a daemon upgrade, perform a hard reload (`Cmd + Shift + R` or DevTools -> Clear Site Data) in the browser to load the freshly embedded web bundle.
 
+### Windows zero-downtime handover
+
+On Windows, ConPTY (`HPCON`) ownership lives in per-session `triage-pty-shim.exe` helper processes (installed alongside `triaged.exe` as a second `[[bin]]` in `crates/triaged`). Handover transfers session shim descriptors over the owner-only control named pipe (`\\.\pipe\triage-<user>`), flushes logs and detaches at Phase 3, and duplicates the HTTP/WS TCP listener via `WSADuplicateSocketW` (falling back to a 25 ms bind retry if unavailable).
+
+Because Windows locks running `.exe` files against overwrite or deletion but allows renaming them, upgrade live Windows binaries by renaming first:
+
+1. `Move-Item triaged.exe triaged.exe.old.<timestamp>` (and optionally `triage-pty-shim.exe`).
+2. Copy the new `triaged.exe` and `triage-pty-shim.exe` into place.
+3. Run `triaged reload` (or `triaged --handover`). The new daemon adopts every live shim and cleans up stale `*.exe.old*` files on startup.
+
 ## Versioning and releases
 
 - The repo version is a single source of truth in the top-level `VERSION` file.

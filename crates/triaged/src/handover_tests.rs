@@ -140,6 +140,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
         let original = session.clone();
 
@@ -186,6 +187,7 @@ mod tests {
                 terminal_modes: None,
                 parent_session_id: None,
                 outlive_parent: false,
+                windows_shim: None,
             })
             .collect();
         let state = crate::handover::HandoverState {
@@ -270,6 +272,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
         let state = crate::handover::HandoverState {
             sessions: vec![session],
@@ -364,6 +367,7 @@ mod tests {
                 terminal_modes: None,
                 parent_session_id: None,
                 outlive_parent: false,
+                windows_shim: None,
             }],
             has_tcp_listener: false,
             sends_teardown_commit: true,
@@ -715,6 +719,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
         let mut value = serde_json::to_value(crate::handover::HandoverState {
             sessions: vec![session],
@@ -885,6 +890,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
         let state = crate::handover::HandoverState {
             sessions: vec![session.clone(), session],
@@ -989,6 +995,7 @@ mod tests {
                 terminal_modes: None,
                 parent_session_id: None,
                 outlive_parent: false,
+                windows_shim: None,
             })
         };
 
@@ -1127,6 +1134,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
         crate::handover::remember_recovered_handover_for_test(
             crate::handover::HandoverState {
@@ -1191,6 +1199,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
         crate::handover::remember_recovered_handover_for_test(
             crate::handover::HandoverState {
@@ -1261,6 +1270,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
         crate::handover::remember_tokenless_recovered_handover_for_test(
             socket_identity,
@@ -1340,6 +1350,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
         let snapshot = |owner_token, fd| {
             crate::handover::remember_recovered_handover_for_test(
@@ -1399,6 +1410,7 @@ mod tests {
             },
             custom_labels,
             session_contexts: std::collections::HashMap::new(),
+            windows_tcp_protocol_info: None,
         };
         crate::handover::remember_recovered_handover_for_test(recovered, Vec::new());
 
@@ -1847,6 +1859,7 @@ mod tests {
             terminal_modes: None,
             parent_session_id: None,
             outlive_parent: false,
+            windows_shim: None,
         };
         assert_eq!(session.logged_output_seq(), 42);
         assert_eq!(session.logged_tail_bytes(), 16);
