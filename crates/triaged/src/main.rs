@@ -749,28 +749,33 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
         .name("triage-websocket-server".to_string())
         .spawn(move || {
             #[cfg(unix)]
-            let tcp_listener = match tcp_listener {
-                Some(listener) => listener,
-                None => loop {
-                    match std::net::TcpListener::bind(bind_addr) {
-                        Ok(listener) => {
-                            use std::os::unix::io::AsRawFd;
-                            triaged::handover::set_active_tcp_listener_fd(
-                                listener.as_raw_fd(),
-                            );
-                            break listener;
+            {
+                let tcp_listener = match tcp_listener {
+                    Some(listener) => listener,
+                    None => loop {
+                        match std::net::TcpListener::bind(bind_addr) {
+                            Ok(listener) => {
+                                use std::os::unix::io::AsRawFd;
+                                triaged::handover::set_active_tcp_listener_fd(
+                                    listener.as_raw_fd(),
+                                );
+                                break listener;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    %bind_addr,
+                                    "TCP listener is still occupied after handover; retrying while IPC remains available."
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            }
                         }
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                %bind_addr,
-                                "TCP listener is still occupied after handover; retrying while IPC remains available."
-                            );
-                            std::thread::sleep(std::time::Duration::from_millis(250));
-                        }
-                    }
-                },
-            };
+                    },
+                };
+                if let Err(error) = ws::start_websocket_server(ws_manager, tcp_listener, ws_cache) {
+                    tracing::error!(error = ?error, "Multiplexed HTTP + WebSocket server failed");
+                }
+            }
             #[cfg(windows)]
             {
                 let mut current_listener = tcp_listener;

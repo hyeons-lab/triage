@@ -186,7 +186,7 @@ mod transport {
 
     #[cfg(unix)]
     pub fn set_read_timeout(
-        stream: &ClientStream,
+        stream: &mut ClientStream,
         timeout: Option<Duration>,
     ) -> std::io::Result<()> {
         stream.set_read_timeout(timeout)

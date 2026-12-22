@@ -43,7 +43,9 @@ Implement zero-downtime daemon handover on Windows so `triaged reload` and daemo
 
 - 2026-12-21T12:50-0800 — Created worktree `worktrees/windows-zero-downtime-handover` on branch `feat/windows-zero-downtime-handover` (no upstream tracking). Created devlog and plan file.
 - 2026-12-21T18:05-08:00 — Completed implementation, verified `windows_pty_shim` (5/5), `windows_handover` (6/6), `triage-pty-shim` (9/9), `triaged` lib (400 passed, 19 ignored, 3 pre-existing `sh -c` skipped), `triaged` bin (12/12), remaining workspace crates and doc-tests, `cargo fmt --all -- --check`, and `cargo clippy --offline --workspace --all-targets --all-features -- -D warnings`.
+- 2026-12-21T22:53-08:00 — Rebased onto PR #231 (`3675bda`), added `windows_shim: None` in `handover_preserves_sideband_terminal_modes` (`#[cfg(unix)]`), matched `set_read_timeout` signature (`&mut ClientStream`) on Unix, and restored the `#[cfg(unix)]` `ws::start_websocket_server` call in `crates/triaged/src/main.rs` to clear Linux CI `Format and Lint`.
 
 ## Commits
 
-- HEAD — feat(triaged): add zero-downtime handover on Windows via ConPTY shim
+- e615a01 — feat(triaged): add zero-downtime handover on Windows via ConPTY shim
+- HEAD — fix(triaged): fix unix build, ws startup, and clippy lints

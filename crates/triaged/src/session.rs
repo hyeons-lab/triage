@@ -27070,6 +27070,7 @@ mod tests {
                 title: "Adopted TUI".into(),
                 ..Default::default()
             }),
+            windows_shim: None,
             parent_session_id: None,
             outlive_parent: false,
         };
