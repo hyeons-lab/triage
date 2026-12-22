@@ -3314,7 +3314,8 @@ impl SessionManager {
         inject_active_terminal_modes(
             &mut overlaid,
             coords.is_alt_screen_active,
-            coords.is_mouse_grabbed,
+            coords.mouse_mode,
+            coords.mouse_report_mode,
         );
         let raw_output_end = overlaid.raw_output_start + overlaid.raw_output.len() as u64;
         Ok(build_response(
@@ -9158,7 +9159,7 @@ impl HistoricalSession {
 
     fn history_coordinates(&self) -> SessionHistoryCoordinates {
         let is_alt_screen_active = self.output.terminal.is_alt_screen_active();
-        let is_mouse_grabbed = self.output.is_mouse_grabbed();
+        let (mouse_mode, mouse_report_mode) = self.output.active_mouse_modes();
         let total_rows = self.output.terminal.screen().scrollback_rows();
         let styled_rows_start = total_rows.saturating_sub(self.size.rows);
         let styled_rows =
@@ -9176,7 +9177,8 @@ impl HistoricalSession {
             exited_live: false,
             bracketed_paste_enabled: self.output.terminal.bracketed_paste_enabled(),
             is_alt_screen_active,
-            is_mouse_grabbed,
+            mouse_mode,
+            mouse_report_mode,
             current_working_directory: self.current_working_directory.clone(),
             context: self.context.clone(),
             journal: (!is_alt_screen_active)
@@ -10723,10 +10725,11 @@ impl ActorState {
         }
         let mut is_hover_motion = false;
         if is_mouse_report_sequence(&bytes) {
+            if !self.output.is_mouse_grabbed() {
+                return;
+            }
             if self.is_root_shell_in_foreground() {
-                if self.output.is_mouse_grabbed() {
-                    self.emit_mouse_tracking_reset();
-                }
+                self.emit_mouse_tracking_reset();
                 return;
             }
             is_hover_motion = is_mouse_motion_only_sequence(&bytes);
@@ -10902,7 +10905,7 @@ impl ActorState {
 
     fn history_coordinates(&self) -> SessionHistoryCoordinates {
         let is_alt_screen_active = self.output.terminal.is_alt_screen_active();
-        let is_mouse_grabbed = self.output.is_mouse_grabbed();
+        let (mouse_mode, mouse_report_mode) = self.output.active_mouse_modes();
         let total_rows = self.output.terminal.screen().scrollback_rows();
         let styled_rows_start = total_rows.saturating_sub(self.size.rows);
         let styled_rows =
@@ -10920,7 +10923,8 @@ impl ActorState {
             exited_live: self.exited,
             bracketed_paste_enabled: self.output.terminal.bracketed_paste_enabled(),
             is_alt_screen_active,
-            is_mouse_grabbed,
+            mouse_mode,
+            mouse_report_mode,
             current_working_directory: self.current_working_directory.clone(),
             context: self.context.clone(),
             journal: (!is_alt_screen_active)
@@ -11452,6 +11456,18 @@ const ROW_JOURNAL_COUNT_MASK: u32 = !(1 << 31);
 impl OutputState {
     fn is_mouse_grabbed(&self) -> bool {
         self.terminal.is_mouse_grabbed() || self.mode_tracker.mouse_mode() != 0
+    }
+
+    fn active_mouse_modes(&self) -> (u32, u32) {
+        let mode = self.mode_tracker.mouse_mode();
+        let report = self.mode_tracker.mouse_report_mode();
+        if mode != 0 {
+            (mode, report)
+        } else if self.terminal.is_mouse_grabbed() {
+            (2, if report != 0 { report } else { 2 })
+        } else {
+            (0, 0)
+        }
     }
 
     fn feed_terminal_bytes(&mut self, bytes: &[u8], live_ingest: bool) {
@@ -13768,7 +13784,8 @@ struct SessionHistoryCoordinates {
     exited_live: bool,
     bracketed_paste_enabled: bool,
     is_alt_screen_active: bool,
-    is_mouse_grabbed: bool,
+    mouse_mode: u32,
+    mouse_report_mode: u32,
     current_working_directory: Option<PathBuf>,
     context: Option<SessionContext>,
     journal: Option<crate::scrollback::ScrollbackJournal>,
@@ -13935,16 +13952,35 @@ fn overlay_raw_output_history(
     snapshot
 }
 
-fn inject_active_terminal_modes(snapshot: &mut SessionSnapshot, is_alt: bool, is_mouse: bool) {
-    if !is_alt && !is_mouse {
+fn inject_active_terminal_modes(
+    snapshot: &mut SessionSnapshot,
+    is_alt: bool,
+    mouse_mode: u32,
+    mouse_report_mode: u32,
+) {
+    let has_mouse = mouse_mode != 0;
+    if !is_alt && !has_mouse {
         return;
     }
     let mut mode_bytes = Vec::new();
     if is_alt {
         mode_bytes.extend_from_slice(b"\x1b[?1049h");
     }
-    if is_mouse {
-        mode_bytes.extend_from_slice(b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
+    match mouse_mode {
+        1 => mode_bytes.extend_from_slice(b"\x1b[?9h"),
+        2 => mode_bytes.extend_from_slice(b"\x1b[?1000h"),
+        3 => mode_bytes.extend_from_slice(b"\x1b[?1002h"),
+        4 => mode_bytes.extend_from_slice(b"\x1b[?1003h"),
+        _ => {}
+    }
+    if has_mouse {
+        match mouse_report_mode {
+            1 => mode_bytes.extend_from_slice(b"\x1b[?1005h"),
+            2 => mode_bytes.extend_from_slice(b"\x1b[?1006h"),
+            3 => mode_bytes.extend_from_slice(b"\x1b[?1015h"),
+            4 => mode_bytes.extend_from_slice(b"\x1b[?1016h"),
+            _ => {}
+        }
     }
     if snapshot.raw_output_prefix.is_empty() {
         if is_alt || !snapshot.raw_output.contains(&b'\n') {
@@ -13967,7 +14003,7 @@ fn output_snapshot_with_history(
     history_cap: u64,
 ) -> SessionSnapshot {
     let is_alt = output.terminal.is_alt_screen_active();
-    let is_mouse = output.is_mouse_grabbed();
+    let (mouse_mode, mouse_report_mode) = output.active_mouse_modes();
     let scrollback = (!is_alt).then_some(output.scrollback.as_ref()).flatten();
     let mut snapshot = overlay_raw_output_history(
         snapshot,
@@ -13977,7 +14013,7 @@ fn output_snapshot_with_history(
         history_cap,
         scrollback,
     );
-    inject_active_terminal_modes(&mut snapshot, is_alt, is_mouse);
+    inject_active_terminal_modes(&mut snapshot, is_alt, mouse_mode, mouse_report_mode);
     snapshot
 }
 
@@ -26888,10 +26924,7 @@ mod tests {
         // dropping the startup `\x1b[?1049h\x1b[?1000h\x1b[?1006h` from `raw_output`.
         let snap = output_snapshot_with_history(&output, base, &path, 16);
         assert!(snap.raw_output_start > 0);
-        assert_eq!(
-            snap.raw_output_prefix,
-            b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"
-        );
+        assert_eq!(snap.raw_output_prefix, b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -28971,5 +29004,78 @@ mod tests {
 
         manager.shutdown_session(live_id).expect("shutdown live");
         let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn write_input_drops_mouse_reports_when_mouse_tracking_is_inactive() {
+        let log_dir = unique_log_dir();
+        std::fs::create_dir_all(&log_dir).expect("create log dir");
+        let actor = SessionActor::spawn(long_running_shell(log_dir.join("mouse-drop.log")))
+            .expect("spawn session actor");
+
+        request_write_input(&actor.tx, b"\x1b[<0;12;34M\x1b[<0;12;34m".to_vec())
+            .expect("send sgr mouse report while mouse tracking inactive");
+        let _ = request_snapshot(&actor.tx).expect("sync actor after mouse report");
+        assert_eq!(
+            actor.last_input_ms(),
+            0,
+            "mouse report while mouse tracking is inactive must be dropped before stamping input"
+        );
+
+        request_write_input(&actor.tx, b"echo ok\r\n".to_vec()).expect("send normal input");
+        let _ = request_snapshot(&actor.tx).expect("sync actor after normal input");
+        assert_ne!(actor.last_input_ms(), 0);
+
+        let _ = actor.shutdown();
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn inject_active_terminal_modes_emits_only_active_mouse_modes() {
+        let empty = || SessionSnapshot {
+            output_seq: 0,
+            bytes_logged: 0,
+            size: SessionSize::default(),
+            styled_rows: Vec::new(),
+            styled_rows_start: 0,
+            visible_rows: Vec::new(),
+            cursor: TerminalCursor {
+                row: 0,
+                col: 0,
+                visible: true,
+            },
+            current_working_directory: None,
+            context: None,
+            bracketed_paste_enabled: false,
+            exited: false,
+            exited_live: false,
+            raw_output: Vec::new(),
+            raw_output_start: 0,
+            raw_output_prefix: Vec::new(),
+            snippet: None,
+            snippet_detail: None,
+            agent: None,
+            parent_session_id: None,
+            outlive_parent: false,
+            pending_approval: false,
+            pending_approval_reason: None,
+        };
+
+        let mut s = empty();
+        inject_active_terminal_modes(&mut s, false, 2, 2);
+        assert_eq!(s.raw_output_prefix, b"\x1b[?1000h\x1b[?1006h");
+
+        let mut s = empty();
+        inject_active_terminal_modes(&mut s, true, 3, 2);
+        assert_eq!(s.raw_output_prefix, b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+
+        let mut s = empty();
+        s.raw_output_prefix = b"line1\r\n".to_vec();
+        inject_active_terminal_modes(&mut s, false, 4, 3);
+        assert_eq!(s.raw_output_prefix, b"line1\x1b[?1003h\x1b[?1015h\r\n");
+
+        let mut s = empty();
+        inject_active_terminal_modes(&mut s, false, 0, 2);
+        assert!(s.raw_output_prefix.is_empty());
     }
 }
