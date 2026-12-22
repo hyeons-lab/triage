@@ -10,5 +10,10 @@ glam = "0.34"
 gltf = { version = "1", default-features = false, features = ["utils", "names"] }
 hecs = "0.10"
 png = "0.17"
-pollster = "0.4"
 wgpu = "31"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "31", features = ["webgpu", "webgl"] }

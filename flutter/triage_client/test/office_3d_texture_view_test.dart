@@ -521,18 +521,60 @@ void main() {
     },
   );
 
-  test('isPlatformOffice3dSupported enables macOS and Android only', () {
+  test('isPlatformOffice3dSupported enables web, macOS, and Android only', () {
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
+    expect(
+      isPlatformOffice3dSupported(isWeb: true, platform: TargetPlatform.linux),
+      isTrue,
+    );
+
     debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-    expect(isPlatformOffice3dSupported(), isTrue);
+    expect(isPlatformOffice3dSupported(isWeb: false), isTrue);
 
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
-    expect(isPlatformOffice3dSupported(), isTrue);
+    expect(isPlatformOffice3dSupported(isWeb: false), isTrue);
 
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
-    expect(isPlatformOffice3dSupported(), isFalse);
+    expect(isPlatformOffice3dSupported(isWeb: false), isFalse);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    expect(isPlatformOffice3dSupported(isWeb: false), isFalse);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    expect(isPlatformOffice3dSupported(isWeb: false), isFalse);
   });
+
+  testWidgets(
+    'Office3DTextureView renders custom controller surface and forwards onUnavailable',
+    (tester) async {
+      final controller = _FakeSurfaceController();
+
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+              enable3d: true,
+              controller3d: controller,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(const Key('fake-3d-surface')), findsOneWidget);
+
+      controller.onUnavailable?.call();
+      await tester.pump();
+      expect(find.byKey(const Key('fake-3d-surface')), findsNothing);
+    },
+  );
 
   test(
     'clampOffice3dDimensions preserves aspect ratio within 1600 edge cap',
@@ -965,4 +1007,28 @@ void main() {
       );
     },
   );
+}
+
+class _FakeSurfaceController extends Office3DTextureController {
+  @override
+  Future<int?> create({required int width, required int height}) async => 1;
+
+  @override
+  Widget buildSurface(int surfaceId) =>
+      const SizedBox.expand(key: Key('fake-3d-surface'));
+
+  @override
+  Future<void> pullLatestLabels() async {}
+
+  @override
+  Future<void> updateSceneJson(String json) async {}
+
+  @override
+  Future<void> resize(int width, int height) async {}
+
+  @override
+  Future<void> setPaused(bool paused) async {}
+
+  @override
+  Future<void> disposeTexture() async {}
 }

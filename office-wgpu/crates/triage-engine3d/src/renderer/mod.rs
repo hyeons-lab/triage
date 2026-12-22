@@ -10,11 +10,12 @@ use crate::renderer::gpu_scene::{
 };
 
 pub const MAX_OFFSCREEN_EDGE: u32 = 1600;
+#[cfg(not(target_arch = "wasm32"))]
 const MSAA_SAMPLE_COUNT: u32 = 4;
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
 const SHADOW_MAP_SIZE: u32 = 1024;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 const SHADOW_MAP_SIZE: u32 = 2048;
 
 #[repr(C)]
@@ -55,6 +56,7 @@ pub struct EngineRenderer {
     pbr_pipeline: wgpu::RenderPipeline,
     scene_uniform_buffer: wgpu::Buffer,
     scene_bind_group: wgpu::BindGroup,
+    color_is_srgb: bool,
 
     gpu_scene: GpuScene,
 }
@@ -329,6 +331,7 @@ impl EngineRenderer {
             pbr_pipeline,
             scene_uniform_buffer,
             scene_bind_group,
+            color_is_srgb: color_format.has_srgb_suffix(),
             gpu_scene,
         }
     }
@@ -379,7 +382,7 @@ impl EngineRenderer {
                 rig.sun.color[0],
                 rig.sun.color[1],
                 rig.sun.color[2],
-                if cfg!(target_os = "android") {
+                if cfg!(any(target_os = "android", target_arch = "wasm32")) {
                     0.0035
                 } else {
                     0.0025
@@ -397,7 +400,12 @@ impl EngineRenderer {
                 rig.ambient.ground_color[2],
                 1.0 / SHADOW_MAP_SIZE as f32,
             ],
-            counts: [pt_count as u32, u32::from(rig.sun.cast_shadows), 0, 0],
+            counts: [
+                pt_count as u32,
+                u32::from(rig.sun.cast_shadows),
+                u32::from(!self.color_is_srgb),
+                0,
+            ],
             point_lights: packed_points,
         };
         queue.write_buffer(
@@ -510,6 +518,7 @@ impl EngineRenderer {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct OffscreenTargets {
     width: u32,
     height: u32,
@@ -523,6 +532,7 @@ struct OffscreenTargets {
     staging_buffer: wgpu::Buffer,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct OffscreenEngineRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -530,6 +540,7 @@ pub struct OffscreenEngineRenderer {
     targets: OffscreenTargets,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl OffscreenEngineRenderer {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         let (safe_w, safe_h) = clamp_dimensions(width, height);
@@ -769,6 +780,7 @@ fn instance_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn create_offscreen_targets(device: &wgpu::Device, width: u32, height: u32) -> OffscreenTargets {
     let extent = wgpu::Extent3d {
         width,
