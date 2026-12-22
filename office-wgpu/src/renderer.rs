@@ -5,7 +5,7 @@ use triage_engine3d::renderer::{EnginePassTargets, EngineRenderer};
 use crate::camera::OrbitCamera;
 use crate::office_scene::OfficeSceneGraph;
 
-pub const MAX_OFFSCREEN_EDGE: u32 = 1280;
+pub const MAX_OFFSCREEN_EDGE: u32 = 1600;
 const MSAA_SAMPLE_COUNT: u32 = 4;
 
 struct RenderTargets {
@@ -320,8 +320,8 @@ mod tests {
     #[test]
     fn clamp_dimensions_caps_max_edge_and_enforces_floor() {
         assert_eq!(clamp_dimensions(10, 20), (64, 64));
-        let (w, h) = clamp_dimensions(2560, 1280);
-        assert_eq!(w, 1280);
-        assert_eq!(h, 640);
+        let (w, h) = clamp_dimensions(3200, 1600);
+        assert_eq!(w, 1600);
+        assert_eq!(h, 800);
     }
 }

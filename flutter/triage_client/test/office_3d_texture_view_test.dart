@@ -172,7 +172,9 @@ void main() {
       expect(store.value.selectedOfficeSessionId, 's1');
       expect(find.text('Jump to Terminal'), findsOneWidget);
 
-      // Toggle 3D -> 2D switches to 2D canvas and disposes native texture.
+      // Toggle 3D -> 2D inside Scene popover switches to 2D canvas and disposes native texture.
+      await tester.tap(find.text('Scene'));
+      await tester.pump();
       await tester.tap(find.text('3D'));
       await tester.pump();
       expect(store.value.officeRenderMode, OfficeRenderMode.mode2d);
@@ -328,15 +330,17 @@ void main() {
 
       expect(updateJsons.last['weather'], 'clear');
 
-      await tester.tap(find.text('Sunny'));
+      await tester.tap(find.text('Scene'));
       await tester.pump();
-      expect(find.text('Cloudy'), findsOneWidget);
-      expect(updateJsons.last['weather'], 'clouds');
-
       await tester.tap(find.text('Cloudy'));
       await tester.pump();
-      expect(find.text('Rain'), findsOneWidget);
+      expect(updateJsons.last['weather'], 'clouds');
+
+      await tester.tap(find.text('Rain'));
+      await tester.pump();
       expect(updateJsons.last['weather'], 'rain');
+      await tester.tap(find.byTooltip('Close scene settings'));
+      await tester.pump();
 
       // Tap texture -> hitTest returns __whiteboard__ -> opens Office Whiteboard card.
       await tester.tap(find.byType(Texture));
@@ -531,10 +535,10 @@ void main() {
   });
 
   test(
-    'clampOffice3dDimensions preserves aspect ratio within 1280 edge cap',
+    'clampOffice3dDimensions preserves aspect ratio within 1600 edge cap',
     () {
-      expect(clampOffice3dDimensions(1800, 900), (1280, 640));
-      expect(clampOffice3dDimensions(600, 1600), (480, 1280));
+      expect(clampOffice3dDimensions(2400, 1200), (1600, 800));
+      expect(clampOffice3dDimensions(600, 2000), (480, 1600));
       expect(clampOffice3dDimensions(20, 30), (64, 64));
     },
   );
@@ -653,6 +657,7 @@ void main() {
           (p) => p.label.sessionId == 's-quiet' && p.label.kind == 'session',
         );
         expect(quietItem.mode, Office3DLabelRenderMode.compact);
+        expect(quietItem.displayTitle, 'quiet-agent');
         expect(quietItem.displaySubtext, isNull);
         expect(quietItem.displayBubble, isNull);
 
@@ -800,6 +805,7 @@ void main() {
       expect(minimalWait.mode, Office3DLabelRenderMode.full);
       expect(minimalQuiet.mode, Office3DLabelRenderMode.dot);
       expect(minimal.any((p) => p.label.kind == 'resident'), isFalse);
+      expect(minimal.any((p) => p.label.kind == 'host'), isFalse);
 
       final all = planOffice3dLabelLayout(
         labels: labels,
@@ -811,57 +817,152 @@ void main() {
       expect(all.length, labels.length);
       expect(all.every((p) => p.mode == Office3DLabelRenderMode.full), isTrue);
     });
+
+    test(
+      'Smart mode collapses idle desks to dots, enables mobile close LOD, and suppresses host wait bubble',
+      () {
+        final labels = [
+          const Office3DProjectedLabel(
+            kind: 'host',
+            text: 'You (Review)',
+            bubble: 'Review 2 waiting!',
+            mood: 'host',
+            x: 150,
+            y: 340,
+            waiting: true,
+            selected: false,
+            error: false,
+            camDist: 14.8,
+          ),
+          const Office3DProjectedLabel(
+            kind: 'session',
+            sessionId: 's-idle',
+            text: 'triage / sleeping-task',
+            mood: 'napping',
+            x: 500,
+            y: 300,
+            waiting: false,
+            selected: false,
+            error: false,
+            camDist: 14.8,
+          ),
+          const Office3DProjectedLabel(
+            kind: 'session',
+            sessionId: 's-active',
+            text: 'triage / active-branch',
+            subtext: 'Claude · 50% ctx',
+            bubble: 'Editing camera.rs',
+            mood: 'typing',
+            x: 700,
+            y: 300,
+            waiting: false,
+            selected: false,
+            error: false,
+            camDist: 9.0,
+          ),
+        ];
+
+        final overview = planOffice3dLabelLayout(
+          labels: labels,
+          frameWidth: 1000,
+          frameHeight: 600,
+          viewportSize: const Size(390, 780),
+          density: OfficeLabelDensity.smart,
+        );
+        expect(overview.any((p) => p.label.kind == 'host'), isFalse);
+        final idleOverview = overview.firstWhere(
+          (p) => p.label.sessionId == 's-idle',
+        );
+        expect(idleOverview.mode, Office3DLabelRenderMode.dot);
+
+        final mobileZoomed = planOffice3dLabelLayout(
+          labels: [labels[2]],
+          frameWidth: 1000,
+          frameHeight: 600,
+          viewportSize: const Size(390, 780),
+          density: OfficeLabelDensity.smart,
+        );
+        final activeZoomed = mobileZoomed.single;
+        expect(activeZoomed.mode, Office3DLabelRenderMode.full);
+        expect(activeZoomed.displayTitle, 'active-branch');
+        expect(activeZoomed.displaySubtext, 'Claude · 50% ctx');
+        expect(activeZoomed.displayBubble, 'Editing camera.rs');
+      },
+    );
   });
 
-  testWidgets('Labels density chip cycles Smart -> Minimal -> All in 3D view', (
-    tester,
-  ) async {
-    const channel = MethodChannel('triage/office_3d_density_chip_test');
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
-      call,
-    ) async {
-      if (call.method == 'create') {
-        return <String, dynamic>{'available': true, 'textureId': 31};
-      }
-      return null;
-    });
-    addTearDown(
-      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        channel,
-        null,
-      ),
-    );
+  testWidgets(
+    'Labels density chips cycle Smart -> Minimal -> All inside Scene popover',
+    (tester) async {
+      const channel = MethodChannel('triage/office_3d_density_chip_test');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        if (call.method == 'create') {
+          return <String, dynamic>{'available': true, 'textureId': 31};
+        }
+        return null;
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
 
-    final store = AgentActivityStore();
-    addTearDown(store.dispose);
-    final controller = Office3DTextureController(channel: channel);
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+      final controller = Office3DTextureController(channel: channel);
 
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: ThemeData.dark(),
-        home: Scaffold(
-          body: VirtualOfficeView(
-            store: store,
-            sessionLabelsById: const {},
-            clock: () => DateTime(2026, 12, 16, 14, 0),
-            enableAnimations: false,
-            enable3d: true,
-            controller3d: controller,
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+              enable3d: true,
+              controller3d: controller,
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pump();
+      );
+      await tester.pump();
 
-    expect(find.text('Labels: Smart'), findsOneWidget);
-    await tester.tap(find.text('Labels: Smart'));
-    await tester.pump();
-    expect(find.text('Labels: Minimal'), findsOneWidget);
-    await tester.tap(find.text('Labels: Minimal'));
-    await tester.pump();
-    expect(find.text('Labels: All'), findsOneWidget);
-    await tester.tap(find.text('Labels: All'));
-    await tester.pump();
-    expect(find.text('Labels: Smart'), findsOneWidget);
-  });
+      await tester.tap(find.text('Scene'));
+      await tester.pump();
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Smart'))
+            .selected,
+        isTrue,
+      );
+      await tester.tap(find.text('Minimal'));
+      await tester.pump();
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Minimal'))
+            .selected,
+        isTrue,
+      );
+      await tester.tap(find.text('All'));
+      await tester.pump();
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All'))
+            .selected,
+        isTrue,
+      );
+      await tester.tap(find.text('Smart'));
+      await tester.pump();
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Smart'))
+            .selected,
+        isTrue,
+      );
+    },
+  );
 }
