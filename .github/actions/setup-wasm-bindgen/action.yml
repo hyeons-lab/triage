@@ -1,0 +1,44 @@
+name: Setup wasm-bindgen
+description: >-
+  Download a pinned wasm-bindgen CLI release and add it to PATH. Implemented as
+  a composite action (matching setup-flatc) so local and CI runs use the exact
+  same binding generator version.
+
+inputs:
+  version:
+    description: wasm-bindgen release version (e.g. "0.2.130").
+    required: false
+    default: "0.2.130"
+
+runs:
+  using: composite
+  steps:
+    - name: Install wasm-bindgen ${{ inputs.version }}
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $version = '${{ inputs.version }}'
+        $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+        $target = switch ('${{ runner.os }}') {
+          'Linux' {
+            if ($arch -eq 'Arm64') { 'aarch64-unknown-linux-musl' } else { 'x86_64-unknown-linux-musl' }
+          }
+          'macOS' {
+            if ($arch -eq 'Arm64') { 'aarch64-apple-darwin' } else { 'x86_64-apple-darwin' }
+          }
+          'Windows' { 'x86_64-pc-windows-msvc' }
+          default { throw "Unsupported runner OS: ${{ runner.os }}" }
+        }
+        $archiveName = "wasm-bindgen-$version-$target.tar.gz"
+        $url = "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$archiveName"
+        $dest = Join-Path $env:RUNNER_TEMP 'wasm-bindgen'
+        $tarball = Join-Path $env:RUNNER_TEMP $archiveName
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        Write-Host "Downloading $url"
+        Invoke-WebRequest -Uri $url -OutFile $tarball
+        tar -xzf $tarball -C $dest --strip-components=1
+        $binName = if ($IsWindows) { 'wasm-bindgen.exe' } else { 'wasm-bindgen' }
+        $binPath = Join-Path $dest $binName
+        if ($IsLinux -or $IsMacOS) { chmod +x $binPath }
+        Add-Content -Path $env:GITHUB_PATH -Value $dest
+        & $binPath --version

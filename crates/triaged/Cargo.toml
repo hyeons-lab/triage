@@ -20,6 +20,7 @@ include = [
     "dist/*.png",
     "dist/assets/**/*",
     "dist/icons/**/*",
+    "dist/office_wgpu/**/*",
     "Cargo.toml",
     "README.md",
     "build.rs",
