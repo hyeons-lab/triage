@@ -27420,6 +27420,7 @@ mod tests {
             &log_dir,
             PersistedSession {
                 id: session_id.clone(),
+                instance_id: crate::session::new_session_instance(),
                 command: long_running_shell_command().to_string(),
                 args: Vec::new(),
                 cwd: None,
@@ -27429,6 +27430,8 @@ mod tests {
                 last_known_cwd: None,
                 last_activity_ms: 0,
                 last_input_ms: 0,
+                parent_session_id: None,
+                outlive_parent: false,
                 agent: Some(AgentAttachment {
                     kind: triage_core::agent::AgentKind::Codex,
                     conversation_id: Some("clean-exit-conv".to_string()),
@@ -27756,6 +27759,7 @@ mod tests {
             &log_dir,
             PersistedSession {
                 id: hist_id.clone(),
+                instance_id: crate::session::new_session_instance(),
                 command: long_running_shell_command().to_string(),
                 args: Vec::new(),
                 cwd: None,
@@ -27765,6 +27769,8 @@ mod tests {
                 last_known_cwd: None,
                 last_activity_ms: 0,
                 last_input_ms: 0,
+                parent_session_id: None,
+                outlive_parent: false,
                 agent: None,
             },
         );
