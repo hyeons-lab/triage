@@ -95,4 +95,13 @@ void main() {
     ]);
     expect(prompt.choices.first.label, '1. Yes, grant permission');
   });
+
+  test('ignores unjudged-tool fallback approval reasons without visible prompt', () {
+    final prompt = parseApprovalPrompt(
+      pendingApproval: true,
+      pendingApprovalReason: 'tool exit_plan_mode is not judged',
+      visibleRows: const ['working on plan...'],
+    );
+    expect(prompt, isNull);
+  });
 }
