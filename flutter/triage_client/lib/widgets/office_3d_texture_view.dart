@@ -265,7 +265,7 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
 
   final isNarrow = viewportSize.width < 520.0;
   final isClose = camDist < (isNarrow ? 10.5 : 11.5);
-  final isMid = camDist < (isNarrow ? 13.0 : 14.5);
+  final isMid = camDist < (isNarrow ? 15.2 : 15.5);
 
   final focusedSessionIds = <String>{};
   for (final l in labels) {
@@ -386,19 +386,20 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
               displayBubble = bubble;
             }
           case 'whiteboard':
-            if (hovered) {
+            if (hovered || (!isNarrow && (label.waiting || isMid))) {
               requestedMode = Office3DLabelRenderMode.full;
               displayTitle = _clipLabelText(label.text, 36);
               displaySubtext = subtext;
             } else if (label.waiting || isMid) {
               requestedMode = Office3DLabelRenderMode.compact;
               displayTitle = _clipLabelText(label.text, 26);
+              displaySubtext = subtext;
             }
           case 'subagent':
             final parentFocused =
                 label.sessionId != null &&
                 focusedSessionIds.contains(label.sessionId);
-            if (hovered || parentFocused || isClose) {
+            if (hovered || parentFocused || isClose || (isMid && !isNarrow)) {
               requestedMode = Office3DLabelRenderMode.compact;
               displayTitle = _clipLabelText(label.text, 16);
               if (hovered || isClose) {
@@ -413,7 +414,7 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
             if (label.waiting || label.error || label.selected || hovered) {
               requestedMode = Office3DLabelRenderMode.full;
               displayTitle = _formatCompactSessionLabel(label.text, 24);
-              if (label.selected || hovered || isClose) {
+              if (label.selected || hovered || isClose || !isNarrow) {
                 displaySubtext = subtext;
               }
               displayBubble = bubble;
@@ -429,6 +430,9 @@ List<PlannedOffice3DLabel> planOffice3dLabelLayout({
               displayTitle = _formatCompactSessionLabel(label.text, 18);
               if (label.mood == 'typing' || label.mood == 'thinking') {
                 displayBubble = bubble;
+                if (!isNarrow) {
+                  displaySubtext = subtext;
+                }
               }
             } else {
               requestedMode = Office3DLabelRenderMode.compact;

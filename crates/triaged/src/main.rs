@@ -643,6 +643,7 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
                 triaged::handover::finish_handover_adoption();
             }
             if adopted_sessions {
+                manager.seed_activity_from_live_sessions();
                 // Snippet extraction can block on a parked actor. It is optional
                 // warm-up, so never delay the IPC accept loop after publishing
                 // the prebound owner socket.

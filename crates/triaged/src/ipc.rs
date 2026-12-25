@@ -555,7 +555,11 @@ impl IpcClient {
     /// so callers can distinguish between an authoritative policy verdict (even if `Ask`)
     /// and an IPC transport failure.
     pub fn judge_tool_call_result(&self, request: JudgeRequest) -> Result<JudgeVerdict> {
-        match self.round_trip(WireRequest::JudgeToolCall(request))? {
+        let wire = triage_core::judge::JudgeToolCallWire {
+            request,
+            context: triage_core::judge::JudgeHookContext::default(),
+        };
+        match self.round_trip(WireRequest::JudgeToolCall(wire))? {
             WireSuccess::JudgeVerdict(verdict) => Ok(verdict),
             other => bail!("unexpected judge response: {other:?}"),
         }
@@ -1166,7 +1170,7 @@ enum WireRequest {
     /// successor (see [`crate::shutdown`]). Without this, `uninstall` would leave a
     /// daemon running.
     DisableShutdownRescue,
-    JudgeToolCall(JudgeRequest),
+    JudgeToolCall(triage_core::judge::JudgeToolCallWire),
     SessionJudgePolicy {
         session_id: SessionId,
     },
@@ -2795,9 +2799,9 @@ fn handle_session_rpc_request(
         // `ask`, so the shim never has to interpret an error string to stay
         // safe. An `Err` here would reach the hook as a message it would have to
         // guess the meaning of.
-        WireRequest::JudgeToolCall(request) => {
-            Ok(WireSuccess::JudgeVerdict(manager.judge_tool_call(request)))
-        }
+        WireRequest::JudgeToolCall(wire) => Ok(WireSuccess::JudgeVerdict(
+            manager.judge_tool_call_with_context(wire.request, wire.context),
+        )),
         WireRequest::SessionJudgePolicy { session_id } => manager
             .session_judge_policy(session_id)
             .map(WireSuccess::SessionJudgePolicy),
