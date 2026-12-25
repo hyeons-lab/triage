@@ -26,7 +26,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use triage_core::activity::{AgentHookEventReport, sanitize_activity_text};
-use triage_core::judge::{JudgeRequest, JudgeVerdict};
+use triage_core::judge::{JudgeHookContext, JudgeRequest, JudgeToolCallWire, JudgeVerdict};
 use triage_core::session::SessionId;
 
 /// Environment variable naming the Triage session this agent runs inside. Set by
@@ -1390,6 +1390,36 @@ fn extract_hook_message(val: &serde_json::Value) -> Option<String> {
     None
 }
 
+fn extract_payload_conversation_id(val: &serde_json::Value) -> Option<String> {
+    for key in [
+        "conversation_id",
+        "conversationId",
+        "session_id",
+        "sessionId",
+        "session",
+    ] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_transcript_path(val: &serde_json::Value) -> Option<String> {
+    for key in ["transcript_path", "transcriptPath", "transcript"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn build_hook_event_report(
     val: &serde_json::Value,
     event_name: &str,
@@ -1411,22 +1441,7 @@ fn build_hook_event_report(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| {
-            for key in [
-                "session_id",
-                "sessionId",
-                "session",
-                "conversationId",
-                "conversation_id",
-            ] {
-                if let Some(s) = val.get(key).and_then(|v| v.as_str())
-                    && !s.trim().is_empty()
-                {
-                    return Some(s.trim().to_string());
-                }
-            }
-            None
-        });
+        .or_else(|| extract_payload_conversation_id(val));
     AgentHookEventReport {
         session_id,
         hook_event: event_name.trim().to_string(),
@@ -1437,6 +1452,8 @@ fn build_hook_event_report(
         cwd: extract_cwd(val),
         subagent_name: extract_agent_name(val),
         message: extract_hook_message(val),
+        conversation_id: extract_payload_conversation_id(val),
+        transcript_path: extract_transcript_path(val),
     }
 }
 
@@ -1674,6 +1691,11 @@ fn decide_with_value(
         }
     }
 
+    let context = JudgeHookContext {
+        agent_format: Some(agent_format_wire_name(format).to_string()),
+        conversation_id: extract_payload_conversation_id(&val),
+        transcript_path: extract_transcript_path(&val),
+    };
     let request = JudgeRequest {
         session_id,
         tool_name: effective_tool,
@@ -1682,7 +1704,7 @@ fn decide_with_value(
         cwd,
     };
     let remaining_timeout = JUDGE_TIMEOUT.saturating_sub(start_time.elapsed());
-    let verdict = ask_daemon(request.clone(), remaining_timeout);
+    let verdict = ask_daemon_with_context(request.clone(), context, remaining_timeout);
     (verdict, format, Some(request), agent_name, explicit_args)
 }
 
@@ -1705,20 +1727,20 @@ fn evaluate_in_process(request: &JudgeRequest) -> Option<JudgeVerdict> {
 
 use triage_core::ipc::default_socket_path;
 
-fn round_trip_judge_stream<S: std::io::Read + std::io::Write>(
+fn round_trip_judge_wire_stream<S: std::io::Read + std::io::Write>(
     mut stream: S,
-    request: &JudgeRequest,
+    wire: &JudgeToolCallWire,
 ) -> Result<JudgeVerdict, String> {
     use std::io::{BufRead, BufReader};
 
     #[derive(serde::Serialize)]
     enum WireReq<'a> {
-        JudgeToolCall(&'a JudgeRequest),
+        JudgeToolCall(&'a JudgeToolCallWire),
     }
-    let wire =
-        serde_json::to_string(&WireReq::JudgeToolCall(request)).map_err(|e| e.to_string())?;
+    let payload =
+        serde_json::to_string(&WireReq::JudgeToolCall(wire)).map_err(|e| e.to_string())?;
     stream
-        .write_all(wire.as_bytes())
+        .write_all(payload.as_bytes())
         .map_err(|e| e.to_string())?;
     stream.write_all(b"\n").map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
@@ -1752,9 +1774,39 @@ fn round_trip_judge_stream<S: std::io::Read + std::io::Write>(
     }
 }
 
+#[cfg(test)]
+fn round_trip_judge_stream<S: std::io::Read + std::io::Write>(
+    stream: S,
+    request: &JudgeRequest,
+) -> Result<JudgeVerdict, String> {
+    round_trip_judge_wire_stream(
+        stream,
+        &JudgeToolCallWire {
+            request: request.clone(),
+            context: JudgeHookContext::default(),
+        },
+    )
+}
+
+#[cfg(test)]
 fn send_ipc_judge_request(
     socket_path: &std::path::Path,
     request: &JudgeRequest,
+    timeout: std::time::Duration,
+) -> Result<JudgeVerdict, String> {
+    send_ipc_judge_wire_request(
+        socket_path,
+        &JudgeToolCallWire {
+            request: request.clone(),
+            context: JudgeHookContext::default(),
+        },
+        timeout,
+    )
+}
+
+fn send_ipc_judge_wire_request(
+    socket_path: &std::path::Path,
+    wire: &JudgeToolCallWire,
     timeout: std::time::Duration,
 ) -> Result<JudgeVerdict, String> {
     #[cfg(unix)]
@@ -1764,7 +1816,7 @@ fn send_ipc_judge_request(
         let stream = UnixStream::connect(socket_path).map_err(|e| e.to_string())?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
-        round_trip_judge_stream(stream, request)
+        round_trip_judge_wire_stream(stream, wire)
     }
     #[cfg(windows)]
     {
@@ -1790,11 +1842,11 @@ fn send_ipc_judge_request(
                 Err(err) => return Err(err.to_string()),
             }
         };
-        round_trip_judge_stream(stream, request)
+        round_trip_judge_wire_stream(stream, wire)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (socket_path, request, timeout);
+        let _ = (socket_path, wire, timeout);
         Err("IPC socket evaluation unavailable on this platform".to_string())
     }
 }
@@ -1802,13 +1854,25 @@ fn send_ipc_judge_request(
 /// Runs the round trip on a worker thread so a wedged daemon cannot hold us past
 /// the remaining timeout budget. If the daemon is unreachable or does not answer in time,
 /// deterministic Layer 1/2 rules are evaluated in-process as a resilient fallback.
+#[cfg(test)]
 fn ask_daemon(request: JudgeRequest, timeout: std::time::Duration) -> JudgeVerdict {
+    ask_daemon_with_context(request, JudgeHookContext::default(), timeout)
+}
+
+fn ask_daemon_with_context(
+    request: JudgeRequest,
+    context: JudgeHookContext,
+    timeout: std::time::Duration,
+) -> JudgeVerdict {
     if timeout.is_zero() {
         return evaluate_in_process(&request)
             .unwrap_or_else(|| JudgeVerdict::fallback("hook timeout budget exceeded"));
     }
     let (tx, rx) = mpsc::channel();
-    let req_clone = request.clone();
+    let wire = JudgeToolCallWire {
+        request: request.clone(),
+        context,
+    };
     let thread_timeout = timeout;
     let spawned = std::thread::Builder::new()
         .name("triage-hook-judge".to_string())
@@ -1816,9 +1880,9 @@ fn ask_daemon(request: JudgeRequest, timeout: std::time::Duration) -> JudgeVerdi
             let socket_path = std::env::var_os("TRIAGE_IPC_SOCKET")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(default_socket_path);
-            let _ = tx.send(send_ipc_judge_request(
+            let _ = tx.send(send_ipc_judge_wire_request(
                 &socket_path,
-                &req_clone,
+                &wire,
                 thread_timeout,
             ));
         });
@@ -3389,11 +3453,35 @@ mod tests {
             Some("triage-sess-2"),
         );
         assert_eq!(agy_report.agent_format, "antigravity");
+        assert_eq!(agy_report.session_id.as_deref(), Some("triage-sess-2"));
+        assert_eq!(agy_report.conversation_id.as_deref(), Some("conv-9"));
         assert_eq!(agy_report.tool_name.as_deref(), Some("run_command"));
         assert_eq!(agy_report.command_line.as_deref(), Some("cargo test"));
         assert_eq!(
             agy_report.subagent_name.as_deref(),
             Some("Codebase Researcher")
+        );
+
+        let claude_with_tx: serde_json::Value = serde_json::from_str(
+            r#"{
+                "session_id": "claude-uuid-99",
+                "transcript_path": "/Users/dev/.claude/projects/repo/claude-uuid-99.jsonl",
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read"
+            }"#,
+        )
+        .unwrap();
+        let tx_report = build_hook_event_report(
+            &claude_with_tx,
+            "PostToolUse",
+            &FormatEnv::default(),
+            Some("session-77"),
+        );
+        assert_eq!(tx_report.session_id.as_deref(), Some("session-77"));
+        assert_eq!(tx_report.conversation_id.as_deref(), Some("claude-uuid-99"));
+        assert_eq!(
+            tx_report.transcript_path.as_deref(),
+            Some("/Users/dev/.claude/projects/repo/claude-uuid-99.jsonl")
         );
     }
 

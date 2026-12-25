@@ -44,6 +44,29 @@ pub struct JudgeRequest {
     pub cwd: Option<String>,
 }
 
+/// Optional hook metadata sent alongside a [`JudgeRequest`] over local IPC.
+/// Carried via `#[serde(flatten)]` in [`JudgeToolCallWire`] so both older
+/// daemons and older hooks remain wire-compatible.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeHookContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+}
+
+/// Wire payload for `WireRequest::JudgeToolCall`. Flattens [`JudgeRequest`]
+/// and [`JudgeHookContext`] into one JSON object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeToolCallWire {
+    #[serde(flatten)]
+    pub request: JudgeRequest,
+    #[serde(flatten)]
+    pub context: JudgeHookContext,
+}
+
 /// The verdict for one tool call. Mirrors the subset of `agy`'s `PreToolUse`
 /// decision vocabulary that Triage produces; `force_ask` is deliberately not
 /// modeled, since bypassing the user's own "always allow" cache is the user's
@@ -294,5 +317,40 @@ mod tests {
             .is_unjudged_tool()
         );
         assert!(!JudgeVerdict::deny_rule("rm -rf /").is_unjudged_tool());
+    }
+
+    #[test]
+    fn judge_tool_call_wire_flattens_and_accepts_legacy_request_json() {
+        let req = JudgeRequest {
+            session_id: SessionId::new("session-42").expect("sid"),
+            tool_name: "run_command".to_string(),
+            command_line: Some("cargo test".to_string()),
+            path: None,
+            cwd: Some("/repo".to_string()),
+        };
+        let wire = JudgeToolCallWire {
+            request: req.clone(),
+            context: JudgeHookContext {
+                agent_format: Some("antigravity".to_string()),
+                conversation_id: Some("conv-123".to_string()),
+                transcript_path: Some("/tmp/transcript.jsonl".to_string()),
+            },
+        };
+        let serialized = serde_json::to_string(&wire).expect("serialize wire");
+        let parsed_val: serde_json::Value = serde_json::from_str(&serialized).expect("json value");
+        assert_eq!(parsed_val["session_id"], "session-42");
+        assert_eq!(parsed_val["conversation_id"], "conv-123");
+        assert_eq!(parsed_val["transcript_path"], "/tmp/transcript.jsonl");
+
+        // Legacy daemon deserializing into plain JudgeRequest succeeds.
+        let as_legacy_req: JudgeRequest = serde_json::from_str(&serialized).expect("legacy req");
+        assert_eq!(as_legacy_req, req);
+
+        // New daemon receiving legacy JudgeRequest JSON gets empty context.
+        let legacy_json = serde_json::to_string(&req).expect("serialize legacy req");
+        let decoded_wire: JudgeToolCallWire =
+            serde_json::from_str(&legacy_json).expect("decode legacy into wire");
+        assert_eq!(decoded_wire.request, req);
+        assert_eq!(decoded_wire.context, JudgeHookContext::default());
     }
 }

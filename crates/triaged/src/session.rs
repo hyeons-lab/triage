@@ -2239,7 +2239,18 @@ impl SessionManager {
     /// Emits one structured event per decision. That log is the audit trail for
     /// everything auto-approved on the user's behalf, so it is deliberately at
     /// `info` and carries the command verbatim.
-    pub fn judge_tool_call(&self, mut request: triage_core::judge::JudgeRequest) -> JudgeVerdict {
+    pub fn judge_tool_call(&self, request: triage_core::judge::JudgeRequest) -> JudgeVerdict {
+        self.judge_tool_call_with_context(request, triage_core::judge::JudgeHookContext::default())
+    }
+
+    /// Evaluates one tool call along with optional hook metadata (`conversation_id`,
+    /// `transcript_path`, `agent_format`) so `ActivityHub` can bind and tail the
+    /// live agent transcript even when multiple contenders block `agent_detect`.
+    pub fn judge_tool_call_with_context(
+        &self,
+        mut request: triage_core::judge::JudgeRequest,
+        context: triage_core::judge::JudgeHookContext,
+    ) -> JudgeVerdict {
         let (resolved_session_id, resolved_agent_kind) = match self
             .resolve_session_for_hook(Some(request.session_id.as_str()), request.cwd.as_deref())
         {
@@ -2247,6 +2258,18 @@ impl SessionManager {
             None => (request.session_id.clone(), None),
         };
         request.session_id = resolved_session_id;
+        let effective_kind = resolved_agent_kind.or_else(|| {
+            context
+                .agent_format
+                .as_deref()
+                .and_then(AgentKind::parse_str)
+        });
+        let resolved_transcript = resolve_hook_transcript_path(
+            effective_kind,
+            context.transcript_path.as_deref(),
+            context.conversation_id.as_deref(),
+            request.cwd.as_deref(),
+        );
 
         let verdict = self.decide_tool_call(&request);
         let record = triage_core::judge::JudgeRecord {
@@ -2293,16 +2316,27 @@ impl SessionManager {
             }
         }
 
-        let (ev, tel) = {
+        let (registered_new, (ev, tel)) = {
             let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
-            hub.record_judge_verdict(
+            let mut registered_new = false;
+            let mut hub_kind = effective_kind;
+            if let Some((tx_kind, tx_path)) = resolved_transcript {
+                registered_new =
+                    hub.register_transcript_target(request.session_id.clone(), tx_kind, tx_path);
+                hub_kind = hub_kind.or(Some(tx_kind));
+            }
+            let recorded = hub.record_judge_verdict(
                 request.session_id.clone(),
-                resolved_agent_kind,
+                hub_kind,
                 &request,
                 &verdict,
                 now_unix_millis(),
-            )
+            );
+            (registered_new, recorded)
         };
+        if registered_new {
+            self.state_signal.notify();
+        }
         self.broadcast_activity_and_telemetry(vec![ev], vec![tel]);
 
         verdict
@@ -2413,18 +2447,38 @@ impl SessionManager {
         else {
             return;
         };
+        let effective_kind = agent_kind.or_else(|| AgentKind::parse_str(&report.agent_format));
+        let resolved_transcript = resolve_hook_transcript_path(
+            effective_kind,
+            report.transcript_path.as_deref(),
+            report.conversation_id.as_deref(),
+            report.cwd.as_deref(),
+        );
         let now_ms = now_unix_millis();
-        let recorded = {
+        let (registered_new, recorded) = {
             let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
-            hub.record_hook_event(session_id, agent_kind, &report, now_ms)
+            let mut registered_new = false;
+            let mut hub_kind = agent_kind;
+            if let Some((tx_kind, tx_path)) = resolved_transcript {
+                registered_new =
+                    hub.register_transcript_target(session_id.clone(), tx_kind, tx_path);
+                hub_kind = hub_kind.or(Some(tx_kind));
+            }
+            let recorded = hub.record_hook_event(session_id, hub_kind, &report, now_ms);
+            (registered_new, recorded)
         };
+        if registered_new {
+            self.state_signal.notify();
+        }
         if let Some((ev, tel)) = recorded {
             self.broadcast_activity_and_telemetry(vec![ev], vec![tel]);
         }
     }
 
-    fn poll_activity_transcripts_once(&self) {
-        let targets: Vec<(SessionId, AgentKind, PathBuf)> = {
+    /// Seeds `ActivityHub` from currently live sessions carrying an attached
+    /// foreground agent (e.g. immediately after daemon handover adoption).
+    pub fn seed_activity_from_live_sessions(&self) {
+        let attached: Vec<(SessionId, AgentAttachment)> = {
             let Ok(sessions) = self.sessions() else {
                 return;
             };
@@ -2433,22 +2487,79 @@ impl SessionManager {
                 .filter_map(|(sid, managed)| match managed {
                     ManagedSession::Live {
                         agent: Some(att), ..
-                    } => att
-                        .transcript_path
-                        .as_ref()
-                        .map(|path| (sid.clone(), att.kind, path.clone())),
+                    } => Some((sid.clone(), att.clone())),
                     _ => None,
                 })
                 .collect()
         };
-        if targets.is_empty() {
+        if attached.is_empty() {
             return;
         }
+        let has_transcript = attached
+            .iter()
+            .any(|(_, att)| att.transcript_path.is_some());
         let now_ms = now_unix_millis();
         let (events, telemetry) = {
             let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
-            hub.poll_transcripts(&targets, now_ms)
+            let mut evs = Vec::new();
+            let mut tels = Vec::new();
+            for (sid, att) in attached {
+                if !hub.has_session_telemetry(&sid)
+                    && let Some((ev, tel)) =
+                        hub.on_agent_attachment_changed(sid, Some(&att), now_ms)
+                {
+                    evs.push(ev);
+                    tels.push(tel);
+                }
+            }
+            (evs, tels)
         };
+        self.broadcast_activity_and_telemetry(events, telemetry);
+        if has_transcript {
+            self.state_signal.notify();
+        }
+    }
+
+    fn poll_activity_transcripts_once(&self) {
+        let mut by_session: HashMap<SessionId, (AgentKind, PathBuf)> = HashMap::new();
+        {
+            let Ok(sessions) = self.sessions() else {
+                return;
+            };
+            for (sid, managed) in sessions.iter() {
+                if let ManagedSession::Live {
+                    agent: Some(att), ..
+                } = managed
+                    && let Some(path) = &att.transcript_path
+                {
+                    by_session.insert(sid.clone(), (att.kind, path.clone()));
+                }
+            }
+        }
+        let now_ms = now_unix_millis();
+        let (events, mut telemetry) = {
+            let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
+            for (sid, kind, path) in hub.registered_transcript_targets() {
+                by_session.entry(sid).or_insert((kind, path));
+            }
+            let targets: Vec<(SessionId, AgentKind, PathBuf)> = by_session
+                .into_iter()
+                .map(|(sid, (kind, path))| (sid, kind, path))
+                .collect();
+            let (evs, mut tels) = if targets.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                hub.poll_transcripts(&targets, now_ms)
+            };
+            let decayed = hub.decay_stale_active_states(now_ms, 300_000);
+            for item in decayed {
+                if !tels.iter().any(|t| t.session_id == item.session_id) {
+                    tels.push(item);
+                }
+            }
+            (evs, tels)
+        };
+        telemetry.retain(|t| !t.session_id.as_str().is_empty());
         self.broadcast_activity_and_telemetry(events, telemetry);
     }
 
@@ -7700,6 +7811,57 @@ fn first_active_repository_root(manager: &SessionManager) -> Option<String> {
                 .and_then(|c| c.repository_root)
                 .map(|r| r.to_string_lossy().into_owned())
         })
+}
+
+fn resolve_hook_transcript_path(
+    agent_kind: Option<AgentKind>,
+    raw_transcript_path: Option<&str>,
+    conversation_id: Option<&str>,
+    cwd: Option<&str>,
+) -> Option<(AgentKind, PathBuf)> {
+    if let Some(raw) = raw_transcript_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(raw);
+        if path.is_file() {
+            let norm = raw.replace('\\', "/").to_ascii_lowercase();
+            let kind = agent_kind.unwrap_or_else(|| {
+                if norm.contains(".gemini/antigravity") {
+                    AgentKind::Antigravity
+                } else if norm.contains(".codex") {
+                    AgentKind::Codex
+                } else {
+                    AgentKind::Claude
+                }
+            });
+            return Some((kind, path));
+        }
+    }
+
+    let id = conversation_id
+        .map(str::trim)
+        .filter(|s| crate::agent_detect::is_path_safe_id(s))?;
+
+    let probe_antigravity = || -> Option<(AgentKind, PathBuf)> {
+        let root = crate::agent_detect::transcript_store_root(AgentKind::Antigravity)?;
+        let path = root
+            .join(id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        path.is_file().then_some((AgentKind::Antigravity, path))
+    };
+
+    let probe_claude = || -> Option<(AgentKind, PathBuf)> {
+        let cwd_str = cwd.map(str::trim).filter(|s| !s.is_empty())?;
+        let root = crate::agent_detect::transcript_store_root(AgentKind::Claude)?;
+        let project_dir = crate::agent_detect::claude_project_dir(&root, Path::new(cwd_str))?;
+        let path = project_dir.join(format!("{id}.jsonl"));
+        path.is_file().then_some((AgentKind::Claude, path))
+    };
+
+    match agent_kind {
+        Some(AgentKind::Claude) => probe_claude().or_else(probe_antigravity),
+        _ => probe_antigravity().or_else(probe_claude),
+    }
 }
 
 fn current_iso8601_timestamp() -> String {
@@ -18611,6 +18773,8 @@ mod tests {
             cwd: None,
             subagent_name: None,
             message: Some("Done".to_string()),
+            conversation_id: None,
+            transcript_path: None,
         });
 
         let telemetry = manager.list_agent_telemetry().expect("list telemetry");
@@ -18623,6 +18787,84 @@ mod tests {
             triage_core::activity::AgentWorkState::Completed
         );
         assert_eq!(ext.agent_kind, Some(triage_core::agent::AgentKind::Claude));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn judge_tool_call_with_context_binds_transcript_for_poller() {
+        let (manager, session_id) = manager_with_judge(true);
+        let dir = unique_log_dir();
+        std::fs::create_dir_all(&dir).expect("create transcript dir");
+        let transcript = dir.join("hook-bound.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-hydrogen-high\",\"input_tokens\":5000,\"cache_read_tokens\":15000,\"output_tokens\":400}\n",
+        )
+        .expect("write transcript");
+
+        let verdict = manager.judge_tool_call_with_context(
+            triage_core::judge::JudgeRequest {
+                session_id: session_id.clone(),
+                tool_name: "run_command".to_string(),
+                command_line: Some("ls".to_string()),
+                path: None,
+                cwd: None,
+            },
+            triage_core::judge::JudgeHookContext {
+                agent_format: Some("antigravity".to_string()),
+                conversation_id: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+            },
+        );
+        assert_eq!(verdict.decision, triage_core::judge::JudgeDecision::Allow);
+
+        manager.poll_activity_transcripts_once();
+        let telemetry = manager.list_agent_telemetry().expect("list telemetry");
+        let row = telemetry
+            .iter()
+            .find(|t| t.session_id == session_id)
+            .expect("bound telemetry row");
+        assert_eq!(row.model.as_deref(), Some("gemini-4-hydrogen-high"));
+        assert_eq!(row.input_tokens, 5000);
+        assert_eq!(row.cache_read_tokens, 15000);
+        assert_eq!(row.output_tokens, 400);
+        assert_eq!(row.context_used_tokens, 20_000);
+        assert!(row.estimated_cost_usd_micros > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn seed_activity_from_live_sessions_populates_telemetry() {
+        let (manager, session_id) = manager_with_judge(true);
+        let mut updates = HashMap::new();
+        updates.insert(
+            session_id.clone(),
+            Some(AgentAttachment {
+                kind: AgentKind::Claude,
+                exe_path: Some(PathBuf::from("/usr/local/bin/claude")),
+                conversation_id: Some("conv-seed-1".to_string()),
+                transcript_path: None,
+                last_seen_ms: 1234,
+            }),
+        );
+        manager.flush_agent_updates(updates);
+        {
+            let mut hub = manager
+                .activity_hub
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            hub.on_session_removed(&session_id);
+        }
+        assert!(manager.list_agent_telemetry().unwrap().is_empty());
+
+        manager.seed_activity_from_live_sessions();
+        let telemetry = manager.list_agent_telemetry().expect("seeded telemetry");
+        let row = telemetry
+            .iter()
+            .find(|t| t.session_id == session_id)
+            .expect("seeded row");
+        assert_eq!(row.agent_kind, Some(AgentKind::Claude));
     }
 
     #[test]
