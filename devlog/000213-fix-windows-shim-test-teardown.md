@@ -21,6 +21,11 @@ Prevent `triage-pty-shim.exe` and `conhost.exe` child processes spawned during `
 - 2026-12-26T11:30-0800 `crates/triaged/src/session.rs`: Bounded `SessionActor::drop` under `#[cfg(windows)]` with `rx.recv_timeout(Duration::from_secs(2))` after sending `ActorCommand::Shutdown`, and added `#[cfg(windows)]` regression test `dropping_session_manager_terminates_windows_pty_shim`.
 - 2026-12-26T11:30-0800 `crates/triaged/src/bin/triage_pty_shim.rs`: Added `active_control_id` tracking on `ShimState` so abrupt `handle_control` exit for the active generation/control connection clears `output_attached`, sets `detached_since` and `last_detached_at`, and wakes `output_notify`.
 - 2026-12-26T11:30-0800 `crates/triaged/src/windows_shim.rs`, `crates/triaged/tests/windows_pty_shim.rs`: Added `DEFAULT_TEST_ORPHAN_TIMEOUT_MS` (`Some(5_000)` under `#[cfg(test)]`), parameterized `spawn_test_shim`, and added `shim_orphan_timeout_exits_when_idle_after_abrupt_control_disconnect`. Verified `cargo fmt --all -- --check`, `cargo clippy -p triaged --all-targets --all-features --locked -- -D warnings`, `pty_child_exec` (2 passed), and `inject_active_terminal_modes_emits_only_active_mouse_modes` (1 passed).
+- 2026-12-26T11:45-0800 `crates/triaged/tests/windows_pty_shim.rs`: Drained cancelled pipe completions and dropped the `current_thread` Tokio runtime before polling `guard.child.try_wait()`, and added `triage-pty-shim.log` context on timeout panic.
+
+## Issues
+- 2026-12-26T11:45-0800 Issue: On PR #245 `Test (windows-latest)`, `dropping_session_manager_terminates_windows_pty_shim` passed and orphaned `triage-pty-shim` / `conhost` processes dropped from 6 to 0, while `shim_orphan_timeout_exits_when_idle_after_abrupt_control_disconnect` timed out because `tokio::runtime::Runtime` was kept alive during the synchronous `try_wait()` poll loop, deferring OS `CloseHandle` on `NamedPipeClient`. Resolution: Wait 50ms for mio completions inside `block_on` and `drop(rt)` before polling `try_wait()`.
 
 ## Commits
-- HEAD: fix(windows): tear down orphaned pty shims on actor drop and control disconnect
+- 4c31136: fix(windows): tear down orphaned pty shims on actor drop and control disconnect
+- HEAD: test(windows): drop tokio runtime before polling shim orphan exit

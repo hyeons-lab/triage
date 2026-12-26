@@ -408,7 +408,9 @@ fn shim_orphan_timeout_exits_when_idle_after_abrupt_control_disconnect() {
 
         drop(ctrl);
         drop(out);
+        tokio::time::sleep(Duration::from_millis(50)).await;
     });
+    drop(rt);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -417,7 +419,11 @@ fn shim_orphan_timeout_exits_when_idle_after_abrupt_control_disconnect() {
             break;
         }
         if Instant::now() >= deadline {
-            panic!("shim did not exit after orphan timeout on abrupt control disconnect");
+            let log =
+                std::fs::read_to_string(log_dir.join("triage-pty-shim.log")).unwrap_or_default();
+            panic!(
+                "shim did not exit after orphan timeout on abrupt control disconnect; log:\n{log}"
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     }
