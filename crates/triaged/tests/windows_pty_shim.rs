@@ -47,6 +47,7 @@ fn spawn_test_shim(
     pipe_name: &str,
     auth_token: [u8; 32],
     log_dir: &std::path::Path,
+    orphan_timeout_ms: Option<u64>,
 ) -> (ShimProcessGuard, ShimReady) {
     let exe = env!("CARGO_BIN_EXE_triage-pty-shim");
     let mut child = Command::new(exe)
@@ -71,7 +72,7 @@ fn spawn_test_shim(
         env_set: vec![],
         env_remove: vec![],
         log_dir: Some(log_dir.to_path_buf()),
-        test_orphan_timeout_ms: Some(30_000),
+        test_orphan_timeout_ms: orphan_timeout_ms,
     };
 
     {
@@ -195,7 +196,7 @@ fn shim_detach_replay_revoke_and_kill_lifecycle() {
     let mut token = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut token);
 
-    let (mut guard, ready) = spawn_test_shim(&pipe_name, token, &log_dir);
+    let (mut guard, ready) = spawn_test_shim(&pipe_name, token, &log_dir, Some(30_000));
     let ShimReady::Ok { shim_pid, .. } = ready else {
         panic!("expected ShimReady::Ok, got {ready:?}");
     };
@@ -342,6 +343,81 @@ fn shim_detach_replay_revoke_and_kill_lifecycle() {
         }
         if Instant::now() >= deadline {
             panic!("shim did not exit promptly after Kill");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(&log_dir);
+}
+
+#[test]
+fn shim_orphan_timeout_exits_when_idle_after_abrupt_control_disconnect() {
+    let log_dir = std::env::temp_dir().join(format!(
+        "triage-shim-orphan-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&log_dir);
+    let pipe_name = unique_pipe_name("orphan");
+    let mut token = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut token);
+
+    let (mut guard, ready) = spawn_test_shim(&pipe_name, token, &log_dir, Some(1_000));
+    let ShimReady::Ok { .. } = ready else {
+        panic!("expected ShimReady::Ok, got {ready:?}");
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (mut ctrl, ack) = connect_role(&pipe_name, token, 1, AttachRole::Control).await;
+        assert!(matches!(ack, AttachAck::Ok { .. }));
+        let (mut out, ack_out) = connect_role(
+            &pipe_name,
+            token,
+            1,
+            AttachRole::Output {
+                resume: ResumeMode::FromOffset(0),
+            },
+        )
+        .await;
+        assert!(matches!(ack_out, AttachAck::Ok { .. }));
+
+        assert_eq!(
+            send_ctrl(
+                &mut ctrl,
+                &ControlRequest::Input(b"echo IDLE_READY\r\n".to_vec())
+            )
+            .await,
+            ControlResponse::Ok
+        );
+        let mut cursor = 0u64;
+        let mut buf = Vec::new();
+        read_until_contains(
+            &mut ctrl,
+            &mut out,
+            "IDLE_READY",
+            Duration::from_secs(10),
+            &mut cursor,
+            &mut buf,
+        )
+        .await;
+
+        drop(ctrl);
+        drop(out);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = guard.child.try_wait().unwrap() {
+            assert!(status.success(), "shim exited with {status}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("shim did not exit after orphan timeout on abrupt control disconnect");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
