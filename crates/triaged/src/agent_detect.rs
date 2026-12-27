@@ -1339,7 +1339,7 @@ fn is_clean_id(id: &str) -> bool {
 /// transcript path: a single non-flag file stem with no separators, so a
 /// hostile or display-name id can never escape the project directory or
 /// inject CLI flags.
-fn is_path_safe_id(id: &str) -> bool {
+pub(crate) fn is_path_safe_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('-')
         && id != "."

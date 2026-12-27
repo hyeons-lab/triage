@@ -931,6 +931,47 @@ void main() {
         expect(activeZoomed.displayBubble, 'Editing camera.rs');
       },
     );
+
+    test(
+      'Smart mode at default distance 14.8 shows whiteboard metrics, active desktop subtext, and subagents',
+      () {
+        final planned = planOffice3dLabelLayout(
+          labels: [
+            const Office3DProjectedLabel(
+              kind: 'whiteboard',
+              text: 'WHITEBOARD · 2 Active · 1 Wait',
+              subtext: '44k tok · \$0.14 · Tap',
+              mood: 'whiteboard',
+              x: 520,
+              y: 120,
+              waiting: true,
+              selected: false,
+              error: false,
+              camDist: 14.8,
+            ),
+            ...sampleLabels(camDist: 14.8),
+          ],
+          frameWidth: 1200,
+          frameHeight: 720,
+          viewportSize: const Size(1200, 720),
+          density: OfficeLabelDensity.smart,
+        );
+
+        final wb = planned.firstWhere((p) => p.label.kind == 'whiteboard');
+        expect(wb.mode, Office3DLabelRenderMode.full);
+        expect(wb.displaySubtext, '44k tok · \$0.14 · Tap');
+
+        final quiet = planned.firstWhere(
+          (p) => p.label.sessionId == 's-quiet' && p.label.kind == 'session',
+        );
+        expect(quiet.displaySubtext, 'Codex · 12% ctx');
+        expect(quiet.displayBubble, 'Reading README');
+
+        final sub = planned.firstWhere((p) => p.label.kind == 'subagent');
+        expect(sub.mode, Office3DLabelRenderMode.compact);
+        expect(sub.displayTitle, 'researcher');
+      },
+    );
   });
 
   testWidgets(

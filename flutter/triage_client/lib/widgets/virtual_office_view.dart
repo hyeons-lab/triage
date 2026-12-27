@@ -54,6 +54,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
   int? _clockOverrideMinutes;
   String? _interactionToast;
   Timer? _toastTimer;
+  Timer? _clockRefreshTimer;
   int _cameraResetToken = 0;
   String? _focusTargetId;
   int _focusToken = 0;
@@ -77,6 +78,13 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
       vsync: this,
       duration: const Duration(seconds: 12),
     );
+    if (widget.clock == null) {
+      _clockRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+        if (mounted) {
+          setState(() {});
+        }
+      });
+    }
   }
 
   @override
@@ -106,6 +114,8 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
 
   @override
   void dispose() {
+    _clockRefreshTimer?.cancel();
+    _clockRefreshTimer = null;
     _toastTimer?.cancel();
     _toastTimer = null;
     _controller.dispose();
@@ -757,6 +767,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                             maxHeight: math.max(220.0, box.maxHeight - 72.0),
                           ),
                           child: _DeskInspectorCard(
+                            key: ValueKey<String>(selectedDesk.sessionId),
                             desk: selectedDesk,
                             now: now,
                             onClose: () => widget.store.dispatch(
@@ -1076,6 +1087,7 @@ class _WaitingApprovalBanner extends StatelessWidget {
 
 class _DeskInspectorCard extends StatefulWidget {
   const _DeskInspectorCard({
+    super.key,
     required this.desk,
     required this.now,
     required this.onClose,
@@ -1113,6 +1125,18 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
 
   List<_ContextBucket> _buildBuckets(OfficeDeskNode desk) {
     const totalCells = 200;
+    if (desk.model == null &&
+        desk.totalTokens == 0 &&
+        desk.contextUsedTokens == 0) {
+      return const <_ContextBucket>[
+        _ContextBucket(
+          label: 'Awaiting transcript',
+          tokens: 0,
+          cells: totalCells,
+          color: Color(0xff1e292d),
+        ),
+      ];
+    }
     final win = desk.contextWindowTokens;
     final fillCells = win > 0
         ? (desk.contextFillFraction * totalCells).round().clamp(0, totalCells)
@@ -1213,6 +1237,10 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
     final inspected = _inspectedCell != null
         ? _bucketForCell(buckets, _inspectedCell!.clamp(0, 199))
         : null;
+    final awaitingTranscript =
+        desk.model == null &&
+        desk.totalTokens == 0 &&
+        desk.contextUsedTokens == 0;
     final lastAgo = formatRelativeAge(desk.lastEventMs, widget.now);
 
     return Material(
@@ -1303,7 +1331,9 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                     ),
                   ),
                   Text(
-                    '${desk.model ?? 'model pending'} | ${formatCompactTokens(desk.totalTokens)} tok | ${formatUsdMicros(desk.estimatedCostUsdMicros)} | $lastAgo',
+                    awaitingTranscript
+                        ? 'awaiting transcript | $lastAgo'
+                        : '${desk.model ?? 'unknown model'} | ${formatCompactTokens(desk.totalTokens)} tok | ${formatUsdMicros(desk.estimatedCostUsdMicros)} | $lastAgo',
                     style: const TextStyle(
                       fontSize: 12,
                       color: Color(0xffc2d2d5),
@@ -1447,7 +1477,9 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
                 children: [
                   Expanded(
                     child: Text(
-                      desk.contextWindowTokens > 0
+                      awaitingTranscript
+                          ? 'Transcript pending (${desk.monitorCount} monitor${desk.monitorCount == 1 ? '' : 's'})'
+                          : desk.contextWindowTokens > 0
                           ? 'Context ${formatCompactTokens(desk.contextUsedTokens)} / ${formatCompactTokens(desk.contextWindowTokens)} (${desk.monitorCount} monitors)'
                           : '${desk.monitorCount} monitor${desk.monitorCount == 1 ? '' : 's'}',
                       style: const TextStyle(

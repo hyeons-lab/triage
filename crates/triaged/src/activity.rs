@@ -16,6 +16,7 @@ use triage_core::session::SessionId;
 
 pub const MAX_ACTIVITY_EVENTS: usize = 500;
 const MAX_POLL_BYTES_PER_SESSION: usize = 512 * 1024;
+const MAX_INITIAL_CATCHUP_BYTES: u64 = 16 * 1024 * 1024;
 const INITIAL_BACKFILL_EVENTS: usize = 10;
 const DEDUP_WINDOW_MS: u64 = 2_000;
 const MAX_PENDING_FRAGMENT_BYTES: usize = 1024 * 1024;
@@ -26,6 +27,7 @@ pub struct ActivityHub {
     events: VecDeque<AgentActivityEvent>,
     telemetry: HashMap<SessionId, SessionAgentTelemetry>,
     tailers: HashMap<SessionId, TranscriptTailer>,
+    transcript_targets: HashMap<SessionId, (AgentKind, PathBuf)>,
 }
 
 #[derive(Debug)]
@@ -86,13 +88,24 @@ impl TranscriptTailer {
             self.initialized = true;
             return (was_initial, Vec::new());
         }
+        let mut skipped_leading_partial = false;
+        if was_initial && self.byte_offset == 0 && len > MAX_INITIAL_CATCHUP_BYTES {
+            self.byte_offset = len - MAX_INITIAL_CATCHUP_BYTES;
+            skipped_leading_partial = true;
+        }
         let Ok(mut file) = std::fs::File::open(&self.path) else {
             return (was_initial, Vec::new());
         };
         if file.seek(SeekFrom::Start(self.byte_offset)).is_err() {
             return (was_initial, Vec::new());
         }
-        let to_read = (len - self.byte_offset).min(MAX_POLL_BYTES_PER_SESSION as u64) as usize;
+        let remaining = len - self.byte_offset;
+        let max_chunk = if was_initial {
+            MAX_INITIAL_CATCHUP_BYTES
+        } else {
+            MAX_POLL_BYTES_PER_SESSION as u64
+        };
+        let to_read = remaining.min(max_chunk) as usize;
         let mut buf = vec![0u8; to_read];
         let mut read_total = 0;
         while read_total < to_read {
@@ -110,7 +123,15 @@ impl TranscriptTailer {
         if self.byte_offset >= len {
             self.initialized = true;
         }
-        let chunk = String::from_utf8_lossy(&buf[..read_total]);
+        let raw_chunk = String::from_utf8_lossy(&buf[..read_total]);
+        let chunk: std::borrow::Cow<'_, str> = if skipped_leading_partial {
+            match raw_chunk.find('\n') {
+                Some(nl) => std::borrow::Cow::Borrowed(&raw_chunk[nl + 1..]),
+                None => std::borrow::Cow::Borrowed(""),
+            }
+        } else {
+            raw_chunk
+        };
         let combined = if self.pending_fragment.is_empty() {
             chunk.into_owned()
         } else {
@@ -527,9 +548,59 @@ impl ActivityHub {
         }
     }
 
+    pub fn has_session_telemetry(&self, session_id: &SessionId) -> bool {
+        self.telemetry.contains_key(session_id)
+    }
+
+    pub fn register_transcript_target(
+        &mut self,
+        session_id: SessionId,
+        kind: AgentKind,
+        path: PathBuf,
+    ) -> bool {
+        let changed = self
+            .transcript_targets
+            .get(&session_id)
+            .is_none_or(|(k, p)| *k != kind || p != &path);
+        if self.tailers.get(&session_id).is_none_or(|t| t.path != path) {
+            self.tailers
+                .insert(session_id.clone(), TranscriptTailer::new(path.clone()));
+        }
+        self.transcript_targets.insert(session_id, (kind, path));
+        changed
+    }
+
+    pub fn registered_transcript_targets(&self) -> Vec<(SessionId, AgentKind, PathBuf)> {
+        self.transcript_targets
+            .iter()
+            .map(|(sid, (kind, path))| (sid.clone(), *kind, path.clone()))
+            .collect()
+    }
+
+    pub fn decay_stale_active_states(
+        &mut self,
+        now_ms: u64,
+        stale_after_ms: u64,
+    ) -> Vec<SessionAgentTelemetry> {
+        let mut updated = Vec::new();
+        for entry in self.telemetry.values_mut() {
+            if matches!(
+                entry.work_state,
+                AgentWorkState::RunningTool | AgentWorkState::Thinking
+            ) && now_ms.saturating_sub(entry.last_event_ms) >= stale_after_ms
+            {
+                entry.work_state = AgentWorkState::Idle;
+                entry.current_tool = None;
+                updated.push(entry.clone());
+            }
+        }
+        updated
+    }
+
     pub fn on_session_removed(&mut self, session_id: &SessionId) {
         self.tailers.remove(session_id);
         self.telemetry.remove(session_id);
+        self.transcript_targets.remove(session_id);
     }
 
     pub fn poll_transcripts(
@@ -601,6 +672,7 @@ impl ActivityHub {
                 pending_events.drain(..drop_count);
             }
 
+            let mut subagent_updates: Vec<(AgentActivityKind, Option<String>)> = Vec::new();
             let mut pushed_for_session = Vec::new();
             for item in pending_events {
                 if item.kind == AgentActivityKind::ToolUse
@@ -617,6 +689,14 @@ impl ActivityHub {
                     && let Some(tailer) = self.tailers.get_mut(session_id)
                 {
                     tailer.last_tool_sig = Some((tool_name, now_ms));
+                }
+                if matches!(
+                    item.kind,
+                    AgentActivityKind::SubagentStarted
+                        | AgentActivityKind::ToolUse
+                        | AgentActivityKind::TurnCompleted
+                ) {
+                    subagent_updates.push((item.kind, item.subagent_name.clone()));
                 }
                 let ev = self.push_event(AgentActivityEvent {
                     id: 0,
@@ -646,9 +726,9 @@ impl ActivityHub {
                 )
             };
 
-            let last_ev_kind = pushed_for_session
+            let last_ev_info = pushed_for_session
                 .last()
-                .map(|e| (e.kind, e.tool_name.clone()));
+                .map(|e| (e.kind, e.tool_name.clone(), e.summary.clone()));
             let entry = self.telemetry_entry_mut(session_id, Some(*kind), now_ms);
             if tailer_snapshot.0.is_some() {
                 entry.model = tailer_snapshot.0;
@@ -660,17 +740,45 @@ impl ActivityHub {
             entry.context_used_tokens = tailer_snapshot.5;
             recompute_telemetry_costs(entry, tailer_snapshot.6);
 
+            for (ev_kind, sub_opt) in subagent_updates {
+                match ev_kind {
+                    AgentActivityKind::TurnCompleted => {
+                        entry.active_subagents.clear();
+                    }
+                    AgentActivityKind::SubagentStarted | AgentActivityKind::ToolUse => {
+                        if let Some(sub) = sub_opt
+                            && !entry.active_subagents.contains(&sub)
+                            && entry.active_subagents.len() < 8
+                        {
+                            entry.active_subagents.push(sub);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             if entry.work_state != AgentWorkState::WaitingApproval {
-                match last_ev_kind {
-                    Some((AgentActivityKind::TurnCompleted, _)) => {
+                match last_ev_info {
+                    Some((AgentActivityKind::TurnCompleted, _, _)) => {
                         entry.work_state = AgentWorkState::Completed;
                         entry.current_tool = None;
                     }
-                    Some((AgentActivityKind::ToolUse, Some(t))) => {
+                    Some((AgentActivityKind::ToolUse, Some(t), _)) => {
                         entry.work_state = AgentWorkState::RunningTool;
                         entry.current_tool = Some(t);
                     }
-                    Some((AgentActivityKind::PromptSubmitted, _)) => {
+                    Some((AgentActivityKind::SubagentStarted, tool, _)) => {
+                        entry.work_state = AgentWorkState::RunningTool;
+                        entry.current_tool = tool;
+                    }
+                    Some((AgentActivityKind::PromptSubmitted, _, _))
+                    | Some((AgentActivityKind::ToolResult, _, _)) => {
+                        entry.work_state = AgentWorkState::Thinking;
+                        entry.current_tool = None;
+                    }
+                    Some((AgentActivityKind::Notification, _, ref sum))
+                        if sum.starts_with("Thinking:") =>
+                    {
                         entry.work_state = AgentWorkState::Thinking;
                         entry.current_tool = None;
                     }
@@ -713,6 +821,7 @@ fn u64_at(val: &Value, key: &str) -> u64 {
 fn summarize_tool_args(args: Option<&Value>) -> Option<String> {
     let obj = args?.as_object()?;
     for key in [
+        "toolSummary",
         "command",
         "CommandLine",
         "cmd",
@@ -726,6 +835,14 @@ fn summarize_tool_args(args: Option<&Value>) -> Option<String> {
         "Query",
         "url",
         "Url",
+        "Role",
+        "role",
+        "Description",
+        "description",
+        "Message",
+        "message",
+        "Prompt",
+        "prompt",
     ] {
         if let Some(s) = obj.get(key).and_then(Value::as_str) {
             let clean = sanitize_activity_text(s, 120);
@@ -735,6 +852,14 @@ fn summarize_tool_args(args: Option<&Value>) -> Option<String> {
         }
     }
     None
+}
+
+fn clean_prompt_text(raw: &str) -> String {
+    let without_meta = raw.split("<ADDITIONAL_METADATA>").next().unwrap_or(raw);
+    let trimmed = without_meta
+        .replace("<USER_REQUEST>", " ")
+        .replace("</USER_REQUEST>", " ");
+    sanitize_activity_text(&trimmed, 140)
 }
 
 fn parse_transcript_line(kind: AgentKind, line: &str) -> Option<ParsedLine> {
@@ -779,8 +904,12 @@ fn parse_claude_line(val: &Value) -> Option<ParsedLine> {
     if row_type == "assistant"
         && let Some(content) = msg.and_then(|m| m.get("content")).and_then(Value::as_array)
     {
+        let mut emitted_tool = false;
+        let mut text_snippet: Option<String> = None;
+        let mut thinking_snippet: Option<String> = None;
         for block in content {
-            if block.get("type").and_then(Value::as_str) == Some("tool_use")
+            let btype = block.get("type").and_then(Value::as_str);
+            if btype == Some("tool_use")
                 && let Some(raw_name) = block.get("name").and_then(Value::as_str)
             {
                 let tool = sanitize_activity_text(raw_name, 64);
@@ -801,14 +930,56 @@ fn parse_claude_line(val: &Value) -> Option<ParsedLine> {
                         })
                         .and_then(Value::as_str)
                         .map(|s| sanitize_activity_text(s, 64))
+                        .filter(|s| !s.is_empty())
                 })
                 .flatten();
+                let kind = if subagent_name.is_some() {
+                    AgentActivityKind::SubagentStarted
+                } else {
+                    AgentActivityKind::ToolUse
+                };
                 events.push(PendingParsedEvent {
-                    kind: AgentActivityKind::ToolUse,
+                    kind,
                     tool_name: Some(tool),
                     summary,
                     detail: None,
                     subagent_name,
+                });
+                emitted_tool = true;
+            } else if btype == Some("text")
+                && text_snippet.is_none()
+                && let Some(raw) = block.get("text").and_then(Value::as_str)
+            {
+                let clean = sanitize_activity_text(raw, 120);
+                if !clean.is_empty() {
+                    text_snippet = Some(clean);
+                }
+            } else if btype == Some("thinking")
+                && thinking_snippet.is_none()
+                && let Some(raw) = block.get("thinking").and_then(Value::as_str)
+            {
+                let clean = sanitize_activity_text(raw, 120);
+                if !clean.is_empty() {
+                    thinking_snippet = Some(clean);
+                }
+            }
+        }
+        if !emitted_tool {
+            if let Some(snippet) = text_snippet {
+                events.push(PendingParsedEvent {
+                    kind: AgentActivityKind::TurnCompleted,
+                    tool_name: None,
+                    summary: snippet,
+                    detail: None,
+                    subagent_name: None,
+                });
+            } else if let Some(thought) = thinking_snippet {
+                events.push(PendingParsedEvent {
+                    kind: AgentActivityKind::Notification,
+                    tool_name: None,
+                    summary: format!("Thinking: {thought}"),
+                    detail: None,
+                    subagent_name: None,
                 });
             }
         }
@@ -816,27 +987,57 @@ fn parse_claude_line(val: &Value) -> Option<ParsedLine> {
         && !val.get("isMeta").and_then(Value::as_bool).unwrap_or(false)
         && let Some(content) = msg.and_then(|m| m.get("content"))
     {
-        let text = match content {
-            Value::String(s) => Some(sanitize_activity_text(s, 140)),
-            Value::Array(arr) => arr.iter().find_map(|item| {
-                if item.get("type").and_then(Value::as_str) == Some("text") {
-                    item.get("text")
-                        .and_then(Value::as_str)
-                        .map(|s| sanitize_activity_text(s, 140))
-                } else {
-                    None
+        let mut emitted_error = false;
+        if let Value::Array(arr) = content {
+            for item in arr {
+                if item.get("type").and_then(Value::as_str) == Some("tool_result")
+                    && item.get("is_error").and_then(Value::as_bool) == Some(true)
+                {
+                    let err_raw = match item.get("content") {
+                        Some(Value::String(s)) => Some(s.as_str()),
+                        Some(Value::Array(inner)) => inner
+                            .iter()
+                            .find_map(|sub| sub.get("text").and_then(Value::as_str)),
+                        _ => None,
+                    };
+                    let snippet = err_raw
+                        .map(|s| sanitize_activity_text(s, 110))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Tool returned an error".to_string());
+                    events.push(PendingParsedEvent {
+                        kind: AgentActivityKind::ToolResult,
+                        tool_name: None,
+                        summary: format!("Tool error: {snippet}"),
+                        detail: None,
+                        subagent_name: None,
+                    });
+                    emitted_error = true;
                 }
-            }),
-            _ => None,
-        };
-        if let Some(prompt) = text.filter(|s| !s.is_empty()) {
-            events.push(PendingParsedEvent {
-                kind: AgentActivityKind::PromptSubmitted,
-                tool_name: None,
-                summary: prompt,
-                detail: None,
-                subagent_name: None,
-            });
+            }
+        }
+        if !emitted_error {
+            let text = match content {
+                Value::String(s) => Some(clean_prompt_text(s)),
+                Value::Array(arr) => arr.iter().find_map(|item| {
+                    if item.get("type").and_then(Value::as_str) == Some("text") {
+                        item.get("text")
+                            .and_then(Value::as_str)
+                            .map(clean_prompt_text)
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            };
+            if let Some(prompt) = text.filter(|s| !s.is_empty()) {
+                events.push(PendingParsedEvent {
+                    kind: AgentActivityKind::PromptSubmitted,
+                    tool_name: None,
+                    summary: prompt,
+                    detail: None,
+                    subagent_name: None,
+                });
+            }
         }
     }
 
@@ -874,6 +1075,7 @@ fn parse_antigravity_line(val: &Value) -> Option<ParsedLine> {
             if ctx > 0 {
                 context_used = Some(ctx);
             }
+            let mut emitted_tools = false;
             if let Some(calls) = val.get("tool_calls").and_then(Value::as_array) {
                 for call in calls {
                     let raw_name = call
@@ -883,23 +1085,79 @@ fn parse_antigravity_line(val: &Value) -> Option<ParsedLine> {
                         .and_then(Value::as_str);
                     if let Some(raw_name) = raw_name {
                         let tool = sanitize_activity_text(raw_name, 64);
-                        let arg = summarize_tool_args(
-                            call.get("args")
-                                .or_else(|| call.get("arguments"))
-                                .or_else(|| call.get("input")),
-                        );
-                        let summary = match &arg {
-                            Some(a) => format!("{tool}: {a}"),
-                            None => tool.clone(),
+                        let call_args = call
+                            .get("args")
+                            .or_else(|| call.get("arguments"))
+                            .or_else(|| call.get("input"));
+                        let arg = summarize_tool_args(call_args);
+                        let is_subagent = tool.eq_ignore_ascii_case("invoke_subagent")
+                            || tool.eq_ignore_ascii_case("swarm");
+                        let subagent_name = is_subagent
+                            .then(|| {
+                                call_args
+                                    .and_then(|a| {
+                                        a.get("Role")
+                                            .or_else(|| a.get("role"))
+                                            .or_else(|| a.get("TypeName"))
+                                            .or_else(|| a.get("name"))
+                                            .or_else(|| a.get("subagent_type"))
+                                    })
+                                    .and_then(Value::as_str)
+                                    .map(|s| sanitize_activity_text(s, 64))
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .flatten();
+                        let kind = if subagent_name.is_some() {
+                            AgentActivityKind::SubagentStarted
+                        } else {
+                            AgentActivityKind::ToolUse
+                        };
+                        let summary = if let Some(ref sub) = subagent_name {
+                            format!("Subagent: {sub}")
+                        } else {
+                            match &arg {
+                                Some(a) => format!("{tool}: {a}"),
+                                None => tool.clone(),
+                            }
                         };
                         events.push(PendingParsedEvent {
-                            kind: AgentActivityKind::ToolUse,
+                            kind,
                             tool_name: Some(tool),
                             summary,
                             detail: None,
-                            subagent_name: None,
+                            subagent_name,
                         });
+                        emitted_tools = true;
                     }
+                }
+            }
+            if !emitted_tools && row_type == "PLANNER_RESPONSE" {
+                if let Some(snippet) = val
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(|s| sanitize_activity_text(s, 120))
+                    .filter(|s| !s.is_empty())
+                {
+                    events.push(PendingParsedEvent {
+                        kind: AgentActivityKind::TurnCompleted,
+                        tool_name: None,
+                        summary: snippet,
+                        detail: None,
+                        subagent_name: None,
+                    });
+                } else if let Some(thought) = val
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .map(|s| sanitize_activity_text(s, 120))
+                    .filter(|s| !s.is_empty())
+                {
+                    events.push(PendingParsedEvent {
+                        kind: AgentActivityKind::Notification,
+                        tool_name: None,
+                        summary: format!("Thinking: {thought}"),
+                        detail: None,
+                        subagent_name: None,
+                    });
                 }
             }
         }
@@ -910,10 +1168,7 @@ fn parse_antigravity_line(val: &Value) -> Option<ParsedLine> {
                 .or_else(|| val.get("prompt"))
                 .or_else(|| val.get("message"))
                 .and_then(Value::as_str);
-            if let Some(prompt) = raw
-                .map(|s| sanitize_activity_text(s, 140))
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(prompt) = raw.map(clean_prompt_text).filter(|s| !s.is_empty()) {
                 events.push(PendingParsedEvent {
                     kind: AgentActivityKind::PromptSubmitted,
                     tool_name: None,
@@ -921,6 +1176,29 @@ fn parse_antigravity_line(val: &Value) -> Option<ParsedLine> {
                     detail: None,
                     subagent_name: None,
                 });
+            }
+        }
+        "GENERIC" => {
+            if let Some(raw_content) = val.get("content").and_then(Value::as_str) {
+                let is_exit_err = raw_content
+                    .split("Command exited with code ")
+                    .nth(1)
+                    .and_then(|rest| rest.split(['.', '\n', '\r', ' ']).next())
+                    .and_then(|code| code.parse::<i32>().ok())
+                    .is_some_and(|code| code != 0);
+                let is_tool_err = raw_content.contains("Encountered error in tool execution");
+                if is_exit_err || is_tool_err {
+                    let snippet = sanitize_activity_text(raw_content, 110);
+                    if !snippet.is_empty() {
+                        events.push(PendingParsedEvent {
+                            kind: AgentActivityKind::ToolResult,
+                            tool_name: None,
+                            summary: format!("Tool error: {snippet}"),
+                            detail: None,
+                            subagent_name: None,
+                        });
+                    }
+                }
             }
         }
         "ERROR_MESSAGE" => {
@@ -1289,5 +1567,124 @@ mod tests {
         assert_eq!(ev.kind, AgentActivityKind::ToolUse);
         assert_eq!(tel.work_state, AgentWorkState::RunningTool);
         assert_eq!(tel.pending_approval_reason, None);
+    }
+
+    #[test]
+    fn enriched_antigravity_and_claude_parsing_handles_subagents_completions_and_errors() {
+        let agy_path = unique_tmp_file("agy-rich.jsonl");
+        std::fs::write(
+            &agy_path,
+            concat!(
+                "{\"type\":\"USER_INPUT\",\"text\":\"<USER_REQUEST>\\nbuild fix\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>secret</ADDITIONAL_METADATA>\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-hydrogen-high\",\"input_tokens\":1000,\"cache_read_tokens\":2000,\"output_tokens\":150,\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{\"Role\":\"Codebase Researcher\"}}]}\n",
+                "{\"type\":\"GENERIC\",\"content\":\"Command exited with code 1.\\nCommand output:\\nbuild failed\"}\n",
+                "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-hydrogen-high\",\"input_tokens\":500,\"cache_read_tokens\":3000,\"output_tokens\":200,\"content\":\"All checks green.\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let mut hub = ActivityHub::default();
+        let s_agy = sid("s-agy-rich");
+        assert!(hub.register_transcript_target(
+            s_agy.clone(),
+            AgentKind::Antigravity,
+            agy_path.clone(),
+        ));
+        assert!(!hub.register_transcript_target(
+            s_agy.clone(),
+            AgentKind::Antigravity,
+            agy_path.clone(),
+        ));
+        let targets = hub.registered_transcript_targets();
+        assert_eq!(targets.len(), 1);
+
+        let (evs, tels) = hub.poll_transcripts(&targets, 10_000);
+        assert_eq!(evs[0].kind, AgentActivityKind::PromptSubmitted);
+        assert_eq!(evs[0].summary, "build fix");
+        assert_eq!(evs[1].kind, AgentActivityKind::SubagentStarted);
+        assert_eq!(evs[1].subagent_name.as_deref(), Some("Codebase Researcher"));
+        assert_eq!(evs[2].kind, AgentActivityKind::ToolResult);
+        assert!(evs[2].summary.contains("error"));
+        assert_eq!(evs[3].kind, AgentActivityKind::TurnCompleted);
+        assert_eq!(tels[0].work_state, AgentWorkState::Completed);
+        assert!(tels[0].active_subagents.is_empty());
+        let _ = std::fs::remove_file(&agy_path);
+
+        let claude_path = unique_tmp_file("claude-rich.jsonl");
+        std::fs::write(
+            &claude_path,
+            concat!(
+                "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":400,\"output_tokens\":80},\"content\":[{\"type\":\"thinking\",\"thinking\":\"Inspecting error output\"}]}}\n",
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"is_error\":true,\"content\":\"test assertion failed\"}]}}\n"
+            ),
+        )
+        .unwrap();
+        let s_claude = sid("s-claude-rich");
+        let (cevs, ctels) = hub.poll_transcripts(
+            &[(s_claude, AgentKind::Claude, claude_path.clone())],
+            20_000,
+        );
+        assert_eq!(cevs[0].kind, AgentActivityKind::Notification);
+        assert!(cevs[0].summary.starts_with("Thinking:"));
+        assert_eq!(cevs[1].kind, AgentActivityKind::ToolResult);
+        assert!(cevs[1].summary.contains("Tool error:"));
+        assert_eq!(ctels[0].work_state, AgentWorkState::Thinking);
+        let _ = std::fs::remove_file(&claude_path);
+    }
+
+    #[test]
+    fn initial_catchup_reads_past_512kb_and_decays_stale_active_states() {
+        let large_path = unique_tmp_file("large-catchup.jsonl");
+        let pad_line = format!(
+            "{{\"type\":\"USER_INPUT\",\"text\":\"{}\"}}\n",
+            "x".repeat(200)
+        );
+        let mut content = pad_line.repeat(3200);
+        content.push_str(
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-hydrogen-high\",\"input_tokens\":12000,\"cache_read_tokens\":48000,\"output_tokens\":900,\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"/repo/main.rs\"}}]}\n",
+        );
+        assert!(content.len() > MAX_POLL_BYTES_PER_SESSION);
+        std::fs::write(&large_path, &content).unwrap();
+
+        let mut hub = ActivityHub::default();
+        let s = sid("s-large");
+        let (_evs, tels) = hub.poll_transcripts(
+            &[(s.clone(), AgentKind::Antigravity, large_path.clone())],
+            1_000,
+        );
+        assert_eq!(tels.len(), 1);
+        assert_eq!(tels[0].model.as_deref(), Some("gemini-4-hydrogen-high"));
+        assert_eq!(tels[0].input_tokens, 12_000);
+        assert_eq!(tels[0].output_tokens, 900);
+        assert_eq!(tels[0].work_state, AgentWorkState::RunningTool);
+        let _ = std::fs::remove_file(&large_path);
+
+        // WaitingApproval never decays; RunningTool decays after stale_after_ms.
+        let s_wait = sid("s-wait");
+        let req = JudgeRequest {
+            session_id: s_wait.clone(),
+            tool_name: "run_command".to_string(),
+            command_line: Some("rm -rf /tmp/z".to_string()),
+            path: None,
+            cwd: None,
+        };
+        let ask = JudgeVerdict {
+            decision: JudgeDecision::Ask,
+            source: JudgeSource::Fallback,
+            reason: "confirm delete".to_string(),
+        };
+        hub.record_judge_verdict(s_wait.clone(), Some(AgentKind::Claude), &req, &ask, 1_000);
+
+        assert!(hub.decay_stale_active_states(200_000, 300_000).is_empty());
+        let decayed = hub.decay_stale_active_states(302_000, 300_000);
+        assert_eq!(decayed.len(), 1);
+        assert_eq!(decayed[0].session_id, s);
+        assert_eq!(decayed[0].work_state, AgentWorkState::Idle);
+        let wait_entry = hub
+            .list_telemetry()
+            .into_iter()
+            .find(|t| t.session_id == s_wait)
+            .unwrap();
+        assert_eq!(wait_entry.work_state, AgentWorkState::WaitingApproval);
     }
 }

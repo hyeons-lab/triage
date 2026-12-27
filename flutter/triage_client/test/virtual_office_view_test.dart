@@ -558,4 +558,78 @@ void main() {
       expect(find.byIcon(Icons.link_off), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'DeskInspectorCard resets grid state across sessions and distinguishes awaiting transcript from real stats',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+      store.dispatch(
+        const AgentActivitySeeded(
+          events: [],
+          telemetry: [
+            SessionAgentTelemetryVm(
+              sessionId: 's-pending',
+              agentKind: 'antigravity',
+              workState: 'thinking',
+              lastEventMs: 1000,
+            ),
+            SessionAgentTelemetryVm(
+              sessionId: 's-live',
+              agentKind: 'claude',
+              model: 'claude-sonnet-4-6',
+              workState: 'running_tool',
+              currentTool: 'Edit',
+              inputTokens: 12000,
+              outputTokens: 3000,
+              contextUsedTokens: 12000,
+              contextWindowTokens: 200000,
+              estimatedCostUsdMicros: 81000,
+              lastEventMs: 2000,
+            ),
+          ],
+        ),
+      );
+      store.dispatch(const AgentOfficeSessionSelected('s-pending'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {
+                's-pending': 'triage / pending',
+                's-live': 'triage / live',
+              },
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(find.textContaining('awaiting transcript'), findsOneWidget);
+      expect(find.text('Transcript pending (1 monitor)'), findsOneWidget);
+      expect(find.text('Awaiting transcript'), findsOneWidget);
+
+      await tester.tap(find.text('Grid ▾'));
+      await tester.pump();
+      expect(find.text('Grid ▴'), findsOneWidget);
+
+      store.dispatch(const AgentOfficeSessionSelected('s-live'));
+      await tester.pump();
+
+      // Switching desks resets inspector state via ValueKey and renders live stats.
+      expect(find.text('Grid ▾'), findsOneWidget);
+      expect(find.textContaining('claude-sonnet-4-6'), findsOneWidget);
+      expect(find.text('Context 12k / 200k (1 monitors)'), findsOneWidget);
+    },
+  );
 }
