@@ -1594,7 +1594,7 @@ impl SessionManager {
         );
     }
 
-    fn clear_pending_approval(&self, session_id: &SessionId) {
+    fn clear_pending_approval_state_only(&self, session_id: &SessionId) -> bool {
         let removed = self
             .pending_approvals
             .lock()
@@ -1608,6 +1608,12 @@ impl SessionManager {
         }
         if removed {
             self.state_signal.notify();
+        }
+        removed
+    }
+
+    fn clear_pending_approval(&self, session_id: &SessionId) {
+        if self.clear_pending_approval_state_only(session_id) {
             let cleared = {
                 let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
                 hub.record_approval_cleared(session_id, now_unix_millis())
@@ -2454,6 +2460,20 @@ impl SessionManager {
             report.conversation_id.as_deref(),
             report.cwd.as_deref(),
         );
+        let hook = report.hook_event.trim().to_ascii_lowercase();
+        if matches!(
+            hook.as_str(),
+            "posttooluse"
+                | "post_tool_use"
+                | "posttoolusefailure"
+                | "post_tool_use_failure"
+                | "userpromptsubmit"
+                | "user_prompt_submit"
+                | "stop"
+                | "turn_completed"
+        ) {
+            self.clear_pending_approval_state_only(&session_id);
+        }
         let now_ms = now_unix_millis();
         let (registered_new, recorded) = {
             let mut hub = self.activity_hub.lock().unwrap_or_else(|p| p.into_inner());
@@ -18790,6 +18810,44 @@ mod tests {
             triage_core::activity::AgentWorkState::Completed
         );
         assert_eq!(ext.agent_kind, Some(triage_core::agent::AgentKind::Claude));
+    }
+
+    #[test]
+    fn lifecycle_hook_events_clear_pending_approval() {
+        let (manager, session_id) = manager_with_judge(true);
+        for hook_event in ["PostToolUse", "PostToolUseFailure", "Stop"] {
+            manager.record_pending_approval(
+                &session_id,
+                "unmatched shell command substitution".to_string(),
+            );
+            let before = manager
+                .snapshot_session(session_id.clone())
+                .expect("snapshot before hook");
+            assert!(before.pending_approval);
+
+            manager.report_agent_hook_event(triage_core::activity::AgentHookEventReport {
+                session_id: Some(session_id.as_str().to_string()),
+                hook_event: hook_event.to_string(),
+                agent_format: "claude".to_string(),
+                tool_name: Some("run_command".to_string()),
+                command_line: None,
+                path: None,
+                cwd: None,
+                subagent_name: None,
+                message: None,
+                conversation_id: None,
+                transcript_path: None,
+            });
+
+            let after = manager
+                .snapshot_session(session_id.clone())
+                .expect("snapshot after hook");
+            assert!(
+                !after.pending_approval,
+                "expected {hook_event} to clear pending_approval"
+            );
+            assert_eq!(after.pending_approval_reason, None);
+        }
     }
 
     #[test]

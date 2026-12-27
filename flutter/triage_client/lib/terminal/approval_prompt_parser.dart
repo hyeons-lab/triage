@@ -25,7 +25,7 @@ class ApprovalPromptState {
 }
 
 final RegExp _numberedOptionPattern = RegExp(
-  r'^(?:[❯›>*•-]\s*)?([1-9])[.)]\s+(.+)$',
+  r'^(?:[│┃|]\s*)?(?:[❯›>*•-]\s*)?([1-9])[.)]\s+(.+)$',
 );
 
 const List<String> _approvalPhrases = <String>[
@@ -74,9 +74,9 @@ bool _isDestructiveOption(String body) {
 }
 
 String? _detectApprovalPhrase(List<String> tailRows) {
-  final recent = tailRows.length <= 18
+  final recent = tailRows.length <= 28
       ? tailRows
-      : tailRows.sublist(tailRows.length - 18);
+      : tailRows.sublist(tailRows.length - 28);
   for (final line in recent.reversed) {
     final lower = line.toLowerCase();
     for (final token in _yesNoTokens) {
@@ -149,9 +149,9 @@ ApprovalPromptState? parseApprovalPrompt({
       .map((row) => row.trim())
       .where((row) => row.isNotEmpty)
       .toList();
-  final slice = tailRows.length <= 18
+  final slice = tailRows.length <= 28
       ? tailRows
-      : tailRows.sublist(tailRows.length - 18);
+      : tailRows.sublist(tailRows.length - 28);
 
   final trimmedReason = pendingApprovalReason?.trim();
   final detectedLine = _detectApprovalPhrase(slice);
@@ -191,13 +191,13 @@ ApprovalPromptState? parseApprovalPrompt({
       ApprovalChoice(label: 'No (n)', bytes: 'n\r', isDestructive: true),
       ApprovalChoice(label: 'Esc', bytes: '\x1b'),
     ];
-  } else {
+  } else if (detectedLine != null) {
     choices = const <ApprovalChoice>[
-      ApprovalChoice(label: 'Yes (y)', bytes: 'y\r', isPrimary: true),
-      ApprovalChoice(label: 'Always (a)', bytes: 'a\r'),
-      ApprovalChoice(label: 'No (n)', bytes: 'n\r', isDestructive: true),
-      ApprovalChoice(label: 'Esc', bytes: '\x1b'),
+      ApprovalChoice(label: 'Confirm', bytes: '\r', isPrimary: true),
+      ApprovalChoice(label: 'Esc', bytes: '\x1b', isDestructive: true),
     ];
+  } else {
+    return null;
   }
 
   final signature =

@@ -1775,12 +1775,10 @@ class _TerminalPaneState extends State<TerminalPane>
   void _launchTerminalLink(TerminalLink link) {
     final handler = widget.onOpenUrl ?? openExternalUri;
     unawaited(
-      Future<void>.sync(() => handler(link.uri)).catchError((
-        Object error,
-        StackTrace stack,
-      ) {
-        tdbg('link', 'openExternalUri failed for ${link.uri}: $error');
-      }),
+      Future<void>.sync(() => handler(link.uri))
+          .catchError((Object error, StackTrace stack) {
+            tdbg('link', 'openExternalUri failed for ${link.uri}: $error');
+          }),
     );
   }
 
@@ -3985,7 +3983,9 @@ class _TerminalPaneState extends State<TerminalPane>
     _approvalClearDebounceTimer = null;
     _retainedApprovalPrompt = null;
     _dismissedApprovalSignature = prompt.signature;
-    _sendAccessory(choice.bytes);
+    if (choice.bytes.isNotEmpty) {
+      _sendAccessory(choice.bytes);
+    }
     setState(() {});
   }
 

@@ -377,11 +377,16 @@ impl ActivityHub {
             .filter(|s| !s.is_empty());
 
         let (kind, summary, detail) = match hook.as_str() {
-            "posttooluse" | "post_tool_use" => {
+            "posttooluse" | "post_tool_use" | "posttoolusefailure" | "post_tool_use_failure" => {
+                let verb = if hook.contains("failure") {
+                    "Failed"
+                } else {
+                    "Finished"
+                };
                 let name = tool.clone().unwrap_or_else(|| "tool".to_string());
                 let sum = match &arg {
-                    Some(a) => format!("Finished {name}: {a}"),
-                    None => format!("Finished {name}"),
+                    Some(a) => format!("{verb} {name}: {a}"),
+                    None => format!("{verb} {name}"),
                 };
                 if let Some(tailer) = self.tailers.get_mut(&session_id) {
                     tailer.last_tool_sig = Some((name, now_ms));

@@ -1930,80 +1930,318 @@ pub fn strip_null_redirections(command: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(result)
 }
 
-pub fn extract_command_substitutions(command: &str) -> Option<Vec<&str>> {
-    let mut substitutions = Vec::new();
+const MAX_SUBST_RECURSION_DEPTH: usize = 32;
+
+struct HeredocSpec {
+    delimiter: String,
+    quoted: bool,
+    strip_tabs: bool,
+}
+
+fn parse_heredoc_start(command: &str, i: usize) -> Option<(HeredocSpec, usize)> {
+    let bytes = command.as_bytes();
+    if i + 1 >= bytes.len()
+        || bytes[i] != b'<'
+        || bytes[i + 1] != b'<'
+        || bytes.get(i + 2) == Some(&b'<')
+    {
+        return None;
+    }
+    let mut d_start = i + 2;
+    let strip_tabs = d_start < bytes.len() && bytes[d_start] == b'-';
+    if strip_tabs {
+        d_start += 1;
+    }
+    while d_start < bytes.len() && (bytes[d_start] == b' ' || bytes[d_start] == b'\t') {
+        d_start += 1;
+    }
+    if d_start >= bytes.len() {
+        return None;
+    }
+    let first = bytes[d_start];
+    if first == b'\'' || first == b'"' {
+        let q_start = d_start + 1;
+        let mut d_end = q_start;
+        while d_end < bytes.len() && bytes[d_end] != first {
+            d_end += 1;
+        }
+        if d_end >= bytes.len() || d_end == q_start {
+            return None;
+        }
+        return Some((
+            HeredocSpec {
+                delimiter: command[q_start..d_end].to_string(),
+                quoted: true,
+                strip_tabs,
+            },
+            d_end + 1,
+        ));
+    }
+
+    let quoted = first == b'\\';
+    let word_start = if quoted { d_start + 1 } else { d_start };
+    let mut d_end = word_start;
+    while d_end < bytes.len()
+        && (bytes[d_end].is_ascii_alphanumeric() || bytes[d_end] == b'_' || bytes[d_end] == b'-')
+    {
+        d_end += 1;
+    }
+    if d_end == word_start {
+        return None;
+    }
+    Some((
+        HeredocSpec {
+            delimiter: command[word_start..d_end].to_string(),
+            quoted,
+            strip_tabs,
+        },
+        d_end,
+    ))
+}
+
+fn advance_past_newline(bytes: &[u8], pos: usize) -> usize {
+    if bytes[pos] == b'\r' && pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
+        pos + 2
+    } else {
+        pos + 1
+    }
+}
+
+fn match_heredoc_delimiter_line(
+    command: &str,
+    newline_pos: usize,
+    spec: &HeredocSpec,
+) -> Option<usize> {
+    let bytes = command.as_bytes();
+    let next_line_start = advance_past_newline(bytes, newline_pos);
+    let line_rest = &command[next_line_start..];
+    let line_end = line_rest.find(['\n', '\r']).unwrap_or(line_rest.len());
+    let raw_line = &line_rest[..line_end];
+    let candidate = if spec.strip_tabs {
+        raw_line.trim_start_matches('\t')
+    } else {
+        raw_line
+    };
+    if candidate == spec.delimiter.as_str() {
+        Some(next_line_start + line_end)
+    } else {
+        None
+    }
+}
+
+fn find_command_substitution_end(command: &str, start: usize, recursion: usize) -> Option<usize> {
+    if recursion >= MAX_SUBST_RECURSION_DEPTH {
+        return None;
+    }
+    let bytes = command.as_bytes();
+    let mut j = start;
+    let mut depth = 1usize;
+    let mut inner_in_single = false;
+    let mut inner_in_double = false;
+    let mut inner_escaped = false;
+    let mut pending_heredoc: Option<HeredocSpec> = None;
+    let mut in_heredoc_body = false;
+
+    while j < bytes.len() {
+        let b = bytes[j];
+        if in_heredoc_body {
+            if let Some(ref spec) = pending_heredoc {
+                if b == b'\n' || b == b'\r' {
+                    inner_escaped = false;
+                    if let Some(end_pos) = match_heredoc_delimiter_line(command, j, spec) {
+                        pending_heredoc = None;
+                        in_heredoc_body = false;
+                        j = end_pos;
+                        continue;
+                    }
+                    j = advance_past_newline(bytes, j);
+                    continue;
+                }
+                if !spec.quoted {
+                    if inner_escaped {
+                        inner_escaped = false;
+                        j += 1;
+                        continue;
+                    }
+                    if b == b'\\' {
+                        inner_escaped = true;
+                        j += 1;
+                        continue;
+                    }
+                    if b == b'$' && j + 1 < bytes.len() && bytes[j + 1] == b'(' {
+                        let nested_close =
+                            find_command_substitution_end(command, j + 2, recursion + 1)?;
+                        j = nested_close + 1;
+                        continue;
+                    }
+                }
+            }
+            j += 1;
+            continue;
+        }
+
+        if inner_escaped {
+            inner_escaped = false;
+            j += 1;
+            continue;
+        }
+        if b == b'\\' && !inner_in_single {
+            inner_escaped = true;
+            j += 1;
+            continue;
+        }
+        if b == b'\'' && !inner_in_double {
+            inner_in_single = !inner_in_single;
+            j += 1;
+            continue;
+        }
+        if b == b'"' && !inner_in_single {
+            inner_in_double = !inner_in_double;
+            j += 1;
+            continue;
+        }
+        if !inner_in_single && !inner_in_double {
+            if pending_heredoc.is_none()
+                && let Some((spec, next)) = parse_heredoc_start(command, j)
+            {
+                pending_heredoc = Some(spec);
+                j = next;
+                continue;
+            }
+            if let Some(ref spec) = pending_heredoc
+                && (b == b'\n' || b == b'\r')
+            {
+                if let Some(end_pos) = match_heredoc_delimiter_line(command, j, spec) {
+                    pending_heredoc = None;
+                    j = end_pos;
+                } else {
+                    in_heredoc_body = true;
+                    j = advance_past_newline(bytes, j);
+                }
+                continue;
+            }
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_command_substitution_spans(command: &str) -> Option<Vec<(usize, usize)>> {
+    let mut spans = Vec::new();
     let bytes = command.as_bytes();
     let mut i = 0;
     let mut in_single_quote = false;
+    let mut in_double_quote = false;
     let mut escaped = false;
+    let mut pending_heredoc: Option<HeredocSpec> = None;
+    let mut in_heredoc_body = false;
 
     while i < bytes.len() {
+        let b = bytes[i];
+        if in_heredoc_body {
+            if let Some(ref spec) = pending_heredoc {
+                if b == b'\n' || b == b'\r' {
+                    escaped = false;
+                    if let Some(end_pos) = match_heredoc_delimiter_line(command, i, spec) {
+                        pending_heredoc = None;
+                        in_heredoc_body = false;
+                        i = end_pos;
+                        continue;
+                    }
+                    i = advance_past_newline(bytes, i);
+                    continue;
+                }
+                if !spec.quoted {
+                    if escaped {
+                        escaped = false;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'\\' {
+                        escaped = true;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                        let close = find_command_substitution_end(command, i + 2, 0)?;
+                        spans.push((i, close));
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+
         if escaped {
             escaped = false;
             i += 1;
             continue;
         }
-        if bytes[i] == b'\\' && !in_single_quote {
+        if b == b'\\' && !in_single_quote {
             escaped = true;
             i += 1;
             continue;
         }
-        if bytes[i] == b'\'' {
+        if b == b'\'' && !in_double_quote {
             in_single_quote = !in_single_quote;
             i += 1;
             continue;
         }
-        if !in_single_quote && i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'(' {
-            let start = i + 2;
-            let mut depth = 1;
-            let mut j = start;
-            let mut inner_in_single = false;
-            let mut inner_in_double = false;
-            let mut inner_escaped = false;
-            while j < bytes.len() && depth > 0 {
-                if inner_escaped {
-                    inner_escaped = false;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'\\' && !inner_in_single {
-                    inner_escaped = true;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'\'' && !inner_in_double {
-                    inner_in_single = !inner_in_single;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'"' && !inner_in_single {
-                    inner_in_double = !inner_in_double;
-                    j += 1;
-                    continue;
-                }
-                if !inner_in_single && !inner_in_double {
-                    if bytes[j] == b'(' {
-                        depth += 1;
-                    } else if bytes[j] == b')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                j += 1;
-            }
-            if depth == 0 {
-                substitutions.push(command[start..j].trim());
-                i = j + 1;
+        if b == b'"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+            i += 1;
+            continue;
+        }
+        if !in_single_quote && !in_double_quote {
+            if pending_heredoc.is_none()
+                && let Some((spec, next)) = parse_heredoc_start(command, i)
+            {
+                pending_heredoc = Some(spec);
+                i = next;
                 continue;
-            } else {
-                return None;
             }
+            if let Some(ref spec) = pending_heredoc
+                && (b == b'\n' || b == b'\r')
+            {
+                if let Some(end_pos) = match_heredoc_delimiter_line(command, i, spec) {
+                    pending_heredoc = None;
+                    i = end_pos;
+                } else {
+                    in_heredoc_body = true;
+                    i = advance_past_newline(bytes, i);
+                }
+                continue;
+            }
+        }
+        if !in_single_quote && b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let close = find_command_substitution_end(command, i + 2, 0)?;
+            spans.push((i, close));
+            i = close + 1;
+            continue;
         }
         i += 1;
     }
-    Some(substitutions)
+    Some(spans)
+}
+
+pub fn extract_command_substitutions(command: &str) -> Option<Vec<&str>> {
+    let spans = find_command_substitution_spans(command)?;
+    Some(
+        spans
+            .into_iter()
+            .map(|(open, close)| command[open + 2..close].trim())
+            .collect(),
+    )
 }
 
 /// Placeholder `sanitize_command_substitutions` substitutes for each `$(...)`
@@ -2011,78 +2249,18 @@ pub fn extract_command_substitutions(command: &str) -> Option<Vec<&str>> {
 pub const SUBST_PLACEHOLDER: &str = "_subst_";
 
 pub fn sanitize_command_substitutions(command: &str) -> String {
+    let Some(spans) = find_command_substitution_spans(command) else {
+        return command.to_string();
+    };
+    if spans.is_empty() {
+        return command.to_string();
+    }
     let mut result = String::with_capacity(command.len());
-    let bytes = command.as_bytes();
-    let mut i = 0;
     let mut last_end = 0;
-    let mut in_single_quote = false;
-    let mut escaped = false;
-
-    while i < bytes.len() {
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'\\' && !in_single_quote {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            in_single_quote = !in_single_quote;
-            i += 1;
-            continue;
-        }
-        if !in_single_quote && i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'(' {
-            let start = i + 2;
-            let mut depth = 1;
-            let mut j = start;
-            let mut inner_in_single = false;
-            let mut inner_in_double = false;
-            let mut inner_escaped = false;
-            while j < bytes.len() && depth > 0 {
-                if inner_escaped {
-                    inner_escaped = false;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'\\' && !inner_in_single {
-                    inner_escaped = true;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'\'' && !inner_in_double {
-                    inner_in_single = !inner_in_single;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'"' && !inner_in_single {
-                    inner_in_double = !inner_in_double;
-                    j += 1;
-                    continue;
-                }
-                if !inner_in_single && !inner_in_double {
-                    if bytes[j] == b'(' {
-                        depth += 1;
-                    } else if bytes[j] == b')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                j += 1;
-            }
-            if depth == 0 {
-                result.push_str(&command[last_end..i]);
-                result.push_str(SUBST_PLACEHOLDER);
-                i = j + 1;
-                last_end = i;
-                continue;
-            }
-        }
-        i += 1;
+    for (open, close) in spans {
+        result.push_str(&command[last_end..open]);
+        result.push_str(SUBST_PLACEHOLDER);
+        last_end = close + 1;
     }
     result.push_str(&command[last_end..]);
     result
@@ -5671,5 +5849,49 @@ mod tests {
                 "expected unjudged fallback verdict for {unknown}, got {verdict:?}"
             );
         }
+    }
+
+    #[test]
+    fn command_substitution_heredoc_handling() {
+        let gh_cmd = "gh pr edit 304 --body \"$(cat <<'EOF'\ncera's `wgpu` shader\nEOF\n)\"";
+        let subs = extract_command_substitutions(gh_cmd)
+            .expect("quoted heredoc with odd apostrophe must close cleanly");
+        assert_eq!(subs, vec!["cat <<'EOF'\ncera's `wgpu` shader\nEOF"]);
+        assert_ne!(
+            evaluate_cmd(gh_cmd).map(|v| v.reason),
+            Some("unmatched shell command substitution".to_string())
+        );
+
+        let allow_heredoc = "echo \"$(cat <<'EOF'\ndon't break (unclosed paren\nEOF\n)\"";
+        assert_eq!(
+            evaluate_cmd(allow_heredoc).map(|v| v.decision),
+            Some(JudgeDecision::Allow)
+        );
+        assert_eq!(
+            sanitize_command_substitutions(allow_heredoc),
+            "echo \"_subst_\""
+        );
+
+        let unquoted_malicious = "echo \"$(cat <<EOF\n$(rm -rf /)\nEOF\n)\"";
+        assert_ne!(
+            evaluate_cmd(unquoted_malicious).map(|v| v.decision),
+            Some(JudgeDecision::Allow)
+        );
+
+        let quoted_literal_subst = "cat <<'EOF'\n$(rm -rf /)\nEOF";
+        assert_eq!(
+            extract_command_substitutions(quoted_literal_subst),
+            Some(vec![])
+        );
+
+        assert_eq!(
+            extract_command_substitutions("echo \"don't\" && echo \"$(pwd)\""),
+            Some(vec!["pwd"])
+        );
+        assert_eq!(extract_command_substitutions("echo \"$(pwd"), None);
+        assert_eq!(
+            evaluate_cmd("echo \"$(pwd").map(|v| v.reason),
+            Some("unmatched shell command substitution".to_string())
+        );
     }
 }
