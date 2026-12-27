@@ -220,5 +220,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let hdr = ambient + lo + emissive + hover_glow;
     let ldr = aces_tonemap(hdr);
-    return vec4<f32>(ldr, alpha);
+    let out_rgb = select(ldr, pow(ldr, vec3<f32>(1.0 / 2.2)), scene.counts.z != 0u);
+    return vec4<f32>(out_rgb, alpha);
 }

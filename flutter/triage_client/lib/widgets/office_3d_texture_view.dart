@@ -10,6 +10,13 @@ import 'package:flutter/services.dart';
 import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/models/virtual_office_scene.dart';
 
+import 'office_3d_web_stub.dart'
+    if (dart.library.js_interop) 'office_3d_web.dart';
+
+export 'office_3d_web_stub.dart'
+    if (dart.library.js_interop) 'office_3d_web.dart'
+    show createDefaultOffice3dController;
+
 const String kOfficeWhiteboardHitId = '__whiteboard__';
 const String kOfficePetCatHitId = '__pet_cat__';
 const String kOfficePetDogHitId = '__pet_dog__';
@@ -48,10 +55,13 @@ enum OfficeLabelDensity {
   };
 }
 
-bool isPlatformOffice3dSupported() {
-  return !kIsWeb &&
-      (defaultTargetPlatform == TargetPlatform.macOS ||
-          defaultTargetPlatform == TargetPlatform.android);
+bool isPlatformOffice3dSupported({
+  bool isWeb = kIsWeb,
+  TargetPlatform? platform,
+}) {
+  if (isWeb) return true;
+  final resolved = platform ?? defaultTargetPlatform;
+  return resolved == TargetPlatform.macOS || resolved == TargetPlatform.android;
 }
 
 (int, int) clampOffice3dDimensions(double rawW, double rawH) {
@@ -635,6 +645,9 @@ class Office3DTextureController {
   final MethodChannel _channel;
   void Function(int frameW, int frameH, List<Office3DProjectedLabel> labels)?
   onLabelsUpdated;
+  VoidCallback? onUnavailable;
+
+  Widget buildSurface(int surfaceId) => Texture(textureId: surfaceId);
 
   Future<int?> create({required int width, required int height}) async {
     _channel.setMethodCallHandler(_handleNativeCall);
@@ -824,7 +837,11 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _controller = widget.controller ?? Office3DTextureController();
+    _controller = widget.controller ?? createDefaultOffice3dController();
+    _controller.onUnavailable = () {
+      if (!mounted || _disposed) return;
+      widget.onUnavailable();
+    };
     _controller.onLabelsUpdated = (fw, fh, labels) {
       if (!mounted || _disposed) return;
       if (labels.isNotEmpty) {
@@ -920,6 +937,7 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
     _labelSyncTimer = null;
     WidgetsBinding.instance.removeObserver(this);
     _controller.onLabelsUpdated = null;
+    _controller.onUnavailable = null;
     if (_textureId != null) {
       unawaited(_controller.disposeTexture());
     }
@@ -1088,7 +1106,7 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  Texture(textureId: tid),
+                  _controller.buildSurface(tid),
                   Positioned.fill(
                     child: IgnorePointer(
                       child: CustomPaint(

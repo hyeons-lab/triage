@@ -1,13 +1,18 @@
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
 use triage_engine3d::renderer::{EnginePassTargets, EngineRenderer};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::camera::OrbitCamera;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::office_scene::OfficeSceneGraph;
 
 pub const MAX_OFFSCREEN_EDGE: u32 = 1600;
+#[cfg(not(target_arch = "wasm32"))]
 const MSAA_SAMPLE_COUNT: u32 = 4;
 
+#[cfg(not(target_arch = "wasm32"))]
 struct RenderTargets {
     width: u32,
     height: u32,
@@ -21,6 +26,7 @@ struct RenderTargets {
     staging_buffer: wgpu::Buffer,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct OffscreenWgpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -28,6 +34,7 @@ pub struct OffscreenWgpuRenderer {
     targets: RenderTargets,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl OffscreenWgpuRenderer {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         let (safe_w, safe_h) = clamp_dimensions(width, height);
@@ -182,6 +189,7 @@ pub(crate) fn select_surface_format(
         .or_else(|| formats.first().copied())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn create_targets(device: &wgpu::Device, width: u32, height: u32) -> RenderTargets {
     let extent = wgpu::Extent3d {
         width,
