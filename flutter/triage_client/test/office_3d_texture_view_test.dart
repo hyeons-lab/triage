@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/foundation.dart'
     show TargetPlatform, debugDefaultTargetPlatformOverride;
@@ -422,6 +423,100 @@ void main() {
     },
   );
 
+  testWidgets(
+    'Mouse hover drives setHover/clearHover cursor and selections trigger smooth camera focusTarget',
+    (tester) async {
+      final calls = <MethodCall>[];
+      const channel = MethodChannel('triage/office_3d_hover_focus_test');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'create':
+            return <String, dynamic>{'available': true, 'textureId': 21};
+          case 'setHover':
+            return 's1';
+          case 'hitTest':
+            return 's1';
+          default:
+            return null;
+        }
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final store = AgentActivityStore();
+      store.dispatch(
+        const AgentActivitySeeded(
+          events: [],
+          telemetry: [
+            SessionAgentTelemetryVm(
+              sessionId: 's1',
+              agentKind: 'claude',
+              model: 'claude-sonnet-4-6',
+              workState: 'running_tool',
+              lastEventMs: 1000,
+            ),
+          ],
+        ),
+      );
+      addTearDown(store.dispose);
+
+      final controller = Office3DTextureController(channel: channel);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {'s1': 'triage / focus'},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+              enable3d: true,
+              controller3d: controller,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final textureRect = tester.getRect(find.byType(Texture));
+      final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await gesture.addPointer(location: textureRect.center);
+      addTearDown(gesture.removePointer);
+      await tester.pump();
+      await gesture.moveTo(textureRect.center + const Offset(12, 6));
+      await tester.pump();
+
+      expect(calls.any((c) => c.method == 'setHover'), isTrue);
+      final region = tester.widget<MouseRegion>(
+        find
+            .ancestor(
+              of: find.byType(Texture),
+              matching: find.byType(MouseRegion),
+            )
+            .first,
+      );
+      expect(region.cursor, SystemMouseCursors.click);
+
+      // Tapping desk focuses camera on session s1.
+      await tester.tap(find.byType(Texture));
+      await tester.pump(const Duration(milliseconds: 350));
+      final focusCalls = calls.where((c) => c.method == 'focusTarget').toList();
+      expect(focusCalls, isNotEmpty);
+      expect((focusCalls.last.arguments as Map)['targetId'], 's1');
+
+      await gesture.moveTo(const Offset(-50, -50));
+      await tester.pump();
+      expect(calls.any((c) => c.method == 'clearHover'), isTrue);
+    },
+  );
+
   test('isPlatformOffice3dSupported enables macOS and Android only', () {
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
@@ -443,4 +538,330 @@ void main() {
       expect(clampOffice3dDimensions(20, 30), (64, 64));
     },
   );
+
+  group('planOffice3dLabelLayout', () {
+    List<Office3DProjectedLabel> sampleLabels({double camDist = 16.0}) {
+      return [
+        Office3DProjectedLabel(
+          kind: 'window',
+          text: 'SF SKYLINE · Sunny',
+          x: 160,
+          y: 90,
+          waiting: false,
+          selected: false,
+          error: false,
+          camDist: camDist,
+        ),
+        Office3DProjectedLabel(
+          kind: 'cafe',
+          text: 'CAFE',
+          x: 820,
+          y: 160,
+          waiting: false,
+          selected: false,
+          error: false,
+          camDist: camDist,
+        ),
+        Office3DProjectedLabel(
+          kind: 'host',
+          text: 'You (Lounge)',
+          x: 180,
+          y: 360,
+          waiting: false,
+          selected: false,
+          error: false,
+          camDist: camDist,
+        ),
+        Office3DProjectedLabel(
+          kind: 'resident',
+          text: 'Aria',
+          bubble: 'Strolling office',
+          x: 520,
+          y: 420,
+          waiting: false,
+          selected: false,
+          error: false,
+          camDist: camDist,
+        ),
+        Office3DProjectedLabel(
+          kind: 'session',
+          sessionId: 's-wait',
+          text: 'triage / wait-agent',
+          subtext: 'Claude · 45% ctx',
+          bubble: 'Approve Bash',
+          mood: 'waiting',
+          x: 340,
+          y: 260,
+          waiting: true,
+          selected: false,
+          error: false,
+          camDist: camDist,
+        ),
+        Office3DProjectedLabel(
+          kind: 'session',
+          sessionId: 's-quiet',
+          text: 'triage / quiet-agent',
+          subtext: 'Codex · 12% ctx',
+          bubble: 'Reading README',
+          mood: 'typing',
+          x: 680,
+          y: 260,
+          waiting: false,
+          selected: false,
+          error: false,
+          camDist: camDist,
+        ),
+        Office3DProjectedLabel(
+          kind: 'subagent',
+          sessionId: 's-quiet',
+          text: 'researcher',
+          bubble: 'Assisting',
+          x: 820,
+          y: 310,
+          waiting: false,
+          selected: false,
+          error: false,
+          camDist: camDist,
+        ),
+      ];
+    }
+
+    test(
+      'Smart mode at overview hides passive props and strips quiet subtext',
+      () {
+        final planned = planOffice3dLabelLayout(
+          labels: sampleLabels(camDist: 16.0),
+          frameWidth: 1000,
+          frameHeight: 600,
+          viewportSize: const Size(1000, 600),
+          density: OfficeLabelDensity.smart,
+        );
+
+        final kinds = planned.map((p) => p.label.kind).toSet();
+        expect(kinds, isNot(contains('window')));
+        expect(kinds, isNot(contains('cafe')));
+        expect(kinds, isNot(contains('host')));
+        expect(kinds, isNot(contains('resident')));
+
+        final waitItem = planned.firstWhere(
+          (p) => p.label.sessionId == 's-wait' && p.label.kind == 'session',
+        );
+        expect(waitItem.mode, Office3DLabelRenderMode.full);
+        expect(waitItem.displayBubble, 'Approve Bash');
+
+        final quietItem = planned.firstWhere(
+          (p) => p.label.sessionId == 's-quiet' && p.label.kind == 'session',
+        );
+        expect(quietItem.mode, Office3DLabelRenderMode.compact);
+        expect(quietItem.displaySubtext, isNull);
+        expect(quietItem.displayBubble, isNull);
+
+        final subItem = planned.firstWhere((p) => p.label.kind == 'subagent');
+        expect(subItem.mode, Office3DLabelRenderMode.dot);
+      },
+    );
+
+    test(
+      'Smart mode zoomed in reveals subtext, bubbles, and subagent tags',
+      () {
+        final planned = planOffice3dLabelLayout(
+          labels: sampleLabels(camDist: 9.0),
+          frameWidth: 1000,
+          frameHeight: 600,
+          viewportSize: const Size(1000, 600),
+          density: OfficeLabelDensity.smart,
+        );
+
+        final quietItem = planned.firstWhere(
+          (p) => p.label.sessionId == 's-quiet' && p.label.kind == 'session',
+        );
+        expect(quietItem.mode, Office3DLabelRenderMode.full);
+        expect(quietItem.displaySubtext, 'Codex · 12% ctx');
+        expect(quietItem.displayBubble, 'Reading README');
+
+        final subItem = planned.firstWhere((p) => p.label.kind == 'subagent');
+        expect(subItem.mode, Office3DLabelRenderMode.compact);
+        expect(subItem.displayTitle, 'researcher');
+        expect(subItem.displayBubble, 'Assisting');
+      },
+    );
+
+    test(
+      'Smart mode collapses overlapping lower-priority sessions to dots',
+      () {
+        final overlapping = [
+          const Office3DProjectedLabel(
+            kind: 'session',
+            sessionId: 's-wait',
+            text: 'triage / urgent',
+            bubble: 'Needs approval',
+            mood: 'waiting',
+            x: 400,
+            y: 260,
+            waiting: true,
+            selected: false,
+            error: false,
+            camDist: 16.0,
+          ),
+          const Office3DProjectedLabel(
+            kind: 'session',
+            sessionId: 's-overlap-1',
+            text: 'triage / second',
+            mood: 'typing',
+            x: 405,
+            y: 262,
+            waiting: false,
+            selected: false,
+            error: false,
+            camDist: 16.0,
+          ),
+          const Office3DProjectedLabel(
+            kind: 'session',
+            sessionId: 's-overlap-2',
+            text: 'triage / third',
+            mood: 'napping',
+            x: 406,
+            y: 264,
+            waiting: false,
+            selected: false,
+            error: false,
+            camDist: 16.0,
+          ),
+        ];
+
+        final planned = planOffice3dLabelLayout(
+          labels: overlapping,
+          frameWidth: 1000,
+          frameHeight: 600,
+          viewportSize: const Size(1000, 600),
+          density: OfficeLabelDensity.smart,
+        );
+
+        final waitItem = planned.firstWhere(
+          (p) => p.label.sessionId == 's-wait',
+        );
+        final dotItem = planned.firstWhere(
+          (p) => p.label.sessionId == 's-overlap-2',
+        );
+        expect(waitItem.mode, Office3DLabelRenderMode.full);
+        expect(dotItem.mode, Office3DLabelRenderMode.dot);
+      },
+    );
+
+    test(
+      'Smart mode reveals hovered props and keeps pet/cafe reaction bubbles',
+      () {
+        final withReactions = [
+          ...sampleLabels(camDist: 16.0),
+          const Office3DProjectedLabel(
+            kind: 'pet',
+            text: 'Mochi',
+            bubble: 'Purrr <3',
+            x: 260,
+            y: 440,
+            waiting: false,
+            selected: false,
+            error: false,
+            camDist: 16.0,
+          ),
+        ];
+
+        final planned = planOffice3dLabelLayout(
+          labels: withReactions,
+          frameWidth: 1000,
+          frameHeight: 600,
+          viewportSize: const Size(1000, 600),
+          density: OfficeLabelDensity.smart,
+          hoveredId: kOfficeWindowHitId,
+        );
+
+        expect(planned.any((p) => p.label.kind == 'window'), isTrue);
+        final pet = planned.firstWhere((p) => p.label.kind == 'pet');
+        expect(pet.displayBubble, 'Purrr <3');
+      },
+    );
+
+    test('Minimal and All modes behave as expected', () {
+      final labels = sampleLabels(camDist: 16.0);
+
+      final minimal = planOffice3dLabelLayout(
+        labels: labels,
+        frameWidth: 1000,
+        frameHeight: 600,
+        viewportSize: const Size(1000, 600),
+        density: OfficeLabelDensity.minimal,
+      );
+      final minimalWait = minimal.firstWhere(
+        (p) => p.label.sessionId == 's-wait',
+      );
+      final minimalQuiet = minimal.firstWhere(
+        (p) => p.label.sessionId == 's-quiet',
+      );
+      expect(minimalWait.mode, Office3DLabelRenderMode.full);
+      expect(minimalQuiet.mode, Office3DLabelRenderMode.dot);
+      expect(minimal.any((p) => p.label.kind == 'resident'), isFalse);
+
+      final all = planOffice3dLabelLayout(
+        labels: labels,
+        frameWidth: 1000,
+        frameHeight: 600,
+        viewportSize: const Size(1000, 600),
+        density: OfficeLabelDensity.all,
+      );
+      expect(all.length, labels.length);
+      expect(all.every((p) => p.mode == Office3DLabelRenderMode.full), isTrue);
+    });
+  });
+
+  testWidgets('Labels density chip cycles Smart -> Minimal -> All in 3D view', (
+    tester,
+  ) async {
+    const channel = MethodChannel('triage/office_3d_density_chip_test');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+      call,
+    ) async {
+      if (call.method == 'create') {
+        return <String, dynamic>{'available': true, 'textureId': 31};
+      }
+      return null;
+    });
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        null,
+      ),
+    );
+
+    final store = AgentActivityStore();
+    addTearDown(store.dispose);
+    final controller = Office3DTextureController(channel: channel);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(),
+        home: Scaffold(
+          body: VirtualOfficeView(
+            store: store,
+            sessionLabelsById: const {},
+            clock: () => DateTime(2026, 12, 16, 14, 0),
+            enableAnimations: false,
+            enable3d: true,
+            controller3d: controller,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('Labels: Smart'), findsOneWidget);
+    await tester.tap(find.text('Labels: Smart'));
+    await tester.pump();
+    expect(find.text('Labels: Minimal'), findsOneWidget);
+    await tester.tap(find.text('Labels: Minimal'));
+    await tester.pump();
+    expect(find.text('Labels: All'), findsOneWidget);
+    await tester.tap(find.text('Labels: All'));
+    await tester.pump();
+    expect(find.text('Labels: Smart'), findsOneWidget);
+  });
 }

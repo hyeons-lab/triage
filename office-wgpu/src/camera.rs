@@ -1,85 +1,52 @@
 #![forbid(unsafe_code)]
 
-use glam::{Mat4, Vec3, Vec4};
+use std::ops::{Deref, DerefMut};
 
-use crate::scene::{
-    CAFE_HIT_ID, DOOR_HIT_ID, LAMP_HIT_ID, OfficeWorld, PET_CAT_HIT_ID, PET_DOG_HIT_ID,
-    ProjectedLabel, WHITEBOARD_HIT_ID, WINDOW_HIT_ID, WeatherKind, WorkerMood,
-};
+use glam::Vec3;
+use triage_engine3d::camera::OrbitCameraController;
+use triage_engine3d::picking::{PickSnapshot, raycast_pick_snapshots};
+
+use crate::scene::{OfficeWorld, ProjectedLabel, WeatherKind, WorkerMood};
 
 #[derive(Debug, Clone)]
 pub struct OrbitCamera {
-    pub yaw: f32,
-    pub pitch: f32,
-    pub distance: f32,
-    pub target: Vec3,
+    pub inner: OrbitCameraController,
 }
 
 impl Default for OrbitCamera {
     fn default() -> Self {
-        Self {
-            yaw: 0.78,
-            pitch: 0.56,
-            distance: 16.0,
-            target: Vec3::new(0.0, 0.75, 0.15),
-        }
+        let mut inner = OrbitCameraController::default();
+        inner.min_distance = 7.5;
+        inner.max_distance = 30.0;
+        Self { inner }
+    }
+}
+
+impl Deref for OrbitCamera {
+    type Target = OrbitCameraController;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for OrbitCamera {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
     }
 }
 
 impl OrbitCamera {
-    pub fn orbit(&mut self, dx: f32, dy: f32) {
-        self.yaw = (self.yaw + dx * 0.0075).rem_euclid(std::f32::consts::TAU);
-        self.pitch = (self.pitch + dy * 0.0065).clamp(0.24, 1.18);
-    }
-
-    pub fn zoom(&mut self, delta: f32) {
-        self.distance = (self.distance + delta).clamp(7.5, 30.0);
-    }
-
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn eye_position(&self) -> Vec3 {
-        let cos_pitch = self.pitch.cos();
-        let x = self.distance * cos_pitch * self.yaw.cos();
-        let y = self.distance * self.pitch.sin();
-        let z = self.distance * cos_pitch * self.yaw.sin();
-        self.target + Vec3::new(x, y, z)
-    }
-
-    pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let safe_aspect = aspect.max(0.25);
-        let base_fov_y = 42.0_f32.to_radians();
-        // Expand vertical FOV on portrait viewports so horizontal room framing stays intact.
-        let fov_y = if safe_aspect < 1.0 {
-            let desired_half_tan_x = (base_fov_y * 0.5).tan() * 1.45;
-            let adaptive_y = 2.0 * (desired_half_tan_x / safe_aspect).atan();
-            adaptive_y.clamp(base_fov_y, 85.0_f32.to_radians())
-        } else {
-            base_fov_y
-        };
-        let proj = perspective_rh(fov_y, safe_aspect, 1.0, 60.0);
-        let view = look_at_rh(self.eye_position(), self.target, Vec3::Y);
-        proj * view
-    }
-
-    pub fn project_point(&self, world_pos: Vec3, width: f32, height: f32) -> Option<(f32, f32)> {
-        if width <= 1.0 || height <= 1.0 {
-            return None;
-        }
-        let vp = self.view_proj(width / height);
-        let clip: Vec4 = vp * world_pos.extend(1.0);
-        if clip.w <= 0.05 {
-            return None;
-        }
-        let ndc = clip.truncate() / clip.w;
-        if ndc.z < 0.0 || ndc.z > 1.0 {
-            return None;
-        }
-        let sx = (ndc.x * 0.5 + 0.5) * width;
-        let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * height;
-        Some((sx, sy))
+    pub fn hit_test_pickables(
+        &self,
+        tap_x: f32,
+        tap_y: f32,
+        width: f32,
+        height: f32,
+        pickables: &[PickSnapshot],
+    ) -> Option<String> {
+        let ray = self.inner.screen_to_ray(tap_x, tap_y, width, height)?;
+        raycast_pick_snapshots(pickables, &ray).map(|hit| hit.id)
     }
 
     pub fn project_labels(
@@ -89,6 +56,7 @@ impl OrbitCamera {
         height: f32,
     ) -> Vec<ProjectedLabel> {
         let mut out = Vec::with_capacity(world.desks.len() * 2 + world.residents.len() + 4);
+        let cam_dist = Some(self.distance);
 
         // SF Skyline window live time & weather badge.
         let window_anchor = Vec3::new(-2.8, 3.52, -5.12);
@@ -112,6 +80,7 @@ impl OrbitCamera {
                 waiting: false,
                 selected: false,
                 error: false,
+                cam_dist,
             });
         }
 
@@ -133,6 +102,7 @@ impl OrbitCamera {
                 waiting: world.waiting_approvals > 0,
                 selected: false,
                 error: false,
+                cam_dist,
             });
         }
 
@@ -152,6 +122,7 @@ impl OrbitCamera {
                 waiting: false,
                 selected: false,
                 error: false,
+                cam_dist,
             });
         }
 
@@ -175,6 +146,7 @@ impl OrbitCamera {
                 waiting: world.waiting_approvals > 0,
                 selected: false,
                 error: false,
+                cam_dist,
             });
         }
 
@@ -196,6 +168,7 @@ impl OrbitCamera {
                         waiting: false,
                         selected: false,
                         error: false,
+                        cam_dist,
                     });
                 }
             }
@@ -214,6 +187,7 @@ impl OrbitCamera {
                         waiting: false,
                         selected: false,
                         error: false,
+                        cam_dist,
                     });
                 }
             }
@@ -232,6 +206,7 @@ impl OrbitCamera {
                         waiting: false,
                         selected: false,
                         error: false,
+                        cam_dist,
                     });
                 }
             }
@@ -252,6 +227,7 @@ impl OrbitCamera {
                     waiting: desk.data.mood == WorkerMood::WaitingApproval,
                     selected: desk.data.is_selected,
                     error: desk.data.mood == WorkerMood::ErrorSpark,
+                    cam_dist,
                 });
             }
 
@@ -274,121 +250,12 @@ impl OrbitCamera {
                         waiting: false,
                         selected: desk.data.is_selected,
                         error: false,
+                        cam_dist,
                     });
                 }
             }
         }
         out
-    }
-
-    pub fn hit_test(
-        &self,
-        tap_x: f32,
-        tap_y: f32,
-        width: f32,
-        height: f32,
-        world: &OfficeWorld,
-    ) -> Option<String> {
-        const MAX_RADIUS_SQ: f32 = 46.0 * 46.0;
-        let mut best: Option<(f32, String)> = None;
-
-        // Waiting characters at the lounge get first priority.
-        for desk in &world.desks {
-            if desk.data.mood == WorkerMood::WaitingApproval
-                && let Some((sx, sy)) = self.project_point(
-                    desk.current_worker_world + Vec3::new(0.0, 0.75, 0.0),
-                    width,
-                    height,
-                )
-            {
-                let dx = sx - tap_x;
-                let dy = sy - tap_y;
-                let d2 = dx * dx + dy * dy;
-                if d2 <= MAX_RADIUS_SQ && best.as_ref().is_none_or(|(b, _)| d2 < *b) {
-                    best = Some((d2, desk.data.session_id.clone()));
-                }
-            }
-        }
-        if let Some((_, id)) = best {
-            return Some(id);
-        }
-
-        for desk in &world.desks {
-            for pt in [
-                desk.desk_world + Vec3::new(0.0, 0.65, 0.0),
-                desk.current_worker_world + Vec3::new(0.0, 0.75, 0.0),
-            ] {
-                if let Some((sx, sy)) = self.project_point(pt, width, height) {
-                    let dx = sx - tap_x;
-                    let dy = sy - tap_y;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 <= MAX_RADIUS_SQ && best.as_ref().is_none_or(|(b, _)| d2 < *b) {
-                        best = Some((d2, desk.data.session_id.clone()));
-                    }
-                }
-            }
-            for sub in &desk.subagents {
-                if let Some((sx, sy)) =
-                    self.project_point(sub.current_world + Vec3::new(0.0, 0.65, 0.0), width, height)
-                {
-                    let dx = sx - tap_x;
-                    let dy = sy - tap_y;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 <= MAX_RADIUS_SQ && best.as_ref().is_none_or(|(b, _)| d2 < *b) {
-                        best = Some((d2, desk.data.session_id.clone()));
-                    }
-                }
-            }
-        }
-
-        if let Some((_, id)) = best {
-            return Some(id);
-        }
-
-        if world.show_ambient_life {
-            let mut pet_best: Option<(f32, &str)> = None;
-            let (cat_pos, _) = world.cat_world_position();
-            if let Some((cx, cy)) =
-                self.project_point(cat_pos + Vec3::new(0.0, 0.25, 0.0), width, height)
-            {
-                let d2 = (cx - tap_x).powi(2) + (cy - tap_y).powi(2);
-                if d2 <= 44.0 * 44.0 {
-                    pet_best = Some((d2, PET_CAT_HIT_ID));
-                }
-            }
-            let (dog_pos, _) = world.dog_world_position();
-            if let Some((gx, gy)) =
-                self.project_point(dog_pos + Vec3::new(0.0, 0.30, 0.0), width, height)
-            {
-                let d2 = (gx - tap_x).powi(2) + (gy - tap_y).powi(2);
-                if d2 <= 46.0 * 46.0 && pet_best.as_ref().is_none_or(|(b, _)| d2 < *b) {
-                    pet_best = Some((d2, PET_DOG_HIT_ID));
-                }
-            }
-            if let Some((_, id)) = pet_best {
-                return Some(id.to_string());
-            }
-        }
-
-        let prop_targets: &[(Vec3, f32, &str)] = &[
-            (Vec3::new(3.2, 2.34, -5.2), 68.0, WHITEBOARD_HIT_ID),
-            (Vec3::new(5.5, 0.95, -3.5), 54.0, CAFE_HIT_ID),
-            (Vec3::new(-7.15, 1.15, -2.5), 54.0, DOOR_HIT_ID),
-            (Vec3::new(-5.95, 1.85, 0.45), 44.0, LAMP_HIT_ID),
-            (Vec3::new(-2.2, 3.55, -3.65), 38.0, LAMP_HIT_ID),
-            (Vec3::new(2.8, 3.55, -3.65), 38.0, LAMP_HIT_ID),
-            (Vec3::new(-2.8, 2.38, -5.2), 68.0, WINDOW_HIT_ID),
-        ];
-        let mut prop_best: Option<(f32, &str)> = None;
-        for &(anchor, radius, hit_id) in prop_targets {
-            if let Some((px, py)) = self.project_point(anchor, width, height) {
-                let d2 = (px - tap_x).powi(2) + (py - tap_y).powi(2);
-                if d2 <= radius * radius && prop_best.as_ref().is_none_or(|(b, _)| d2 < *b) {
-                    prop_best = Some((d2, hit_id));
-                }
-            }
-        }
-        prop_best.map(|(_, id)| id.to_string())
     }
 }
 
@@ -426,33 +293,14 @@ fn mood_tag(mood: WorkerMood) -> &'static str {
     }
 }
 
-fn perspective_rh(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> Mat4 {
-    let f = 1.0 / (fov_y_rad * 0.5).tan();
-    let nf = 1.0 / (z_near - z_far);
-    Mat4::from_cols(
-        Vec4::new(f / aspect, 0.0, 0.0, 0.0),
-        Vec4::new(0.0, f, 0.0, 0.0),
-        Vec4::new(0.0, 0.0, z_far * nf, -1.0),
-        Vec4::new(0.0, 0.0, (z_far * z_near) * nf, 0.0),
-    )
-}
-
-fn look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
-    let f = (center - eye).normalize();
-    let s = f.cross(up).normalize();
-    let u = s.cross(f);
-    Mat4::from_cols(
-        Vec4::new(s.x, u.x, -f.x, 0.0),
-        Vec4::new(s.y, u.y, -f.y, 0.0),
-        Vec4::new(s.z, u.z, -f.z, 0.0),
-        Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::{DeskInput, OfficeSceneInput, ResidentInput, ToolKind};
+    use crate::office_scene::OfficeSceneGraph;
+    use crate::scene::{
+        CAFE_HIT_ID, DOOR_HIT_ID, DeskInput, LAMP_HIT_ID, OfficeSceneInput, PET_CAT_HIT_ID,
+        PET_DOG_HIT_ID, ResidentInput, ToolKind, WHITEBOARD_HIT_ID, WINDOW_HIT_ID,
+    };
 
     #[test]
     fn orbit_clamps_pitch_and_distance() {
@@ -491,6 +339,9 @@ mod tests {
             }],
             ..Default::default()
         });
+        let mut scene = OfficeSceneGraph::new();
+        scene.sync(&world, 0.016);
+        let picks = scene.engine.snapshot_pickables();
         let pt = cam
             .project_point(
                 world.desks[0].desk_world + Vec3::new(0.0, 0.65, 0.0),
@@ -498,9 +349,9 @@ mod tests {
                 600.0,
             )
             .expect("desk should project in front of camera");
-        let hit = cam.hit_test(pt.0, pt.1, 800.0, 600.0, &world);
+        let hit = cam.hit_test_pickables(pt.0, pt.1, 800.0, 600.0, &picks);
         assert_eq!(hit.as_deref(), Some("s-pick"));
-        assert_eq!(cam.hit_test(5.0, 5.0, 800.0, 600.0, &world), None);
+        assert_eq!(cam.hit_test_pickables(5.0, 5.0, 800.0, 600.0, &picks), None);
     }
 
     #[test]
@@ -611,11 +462,15 @@ mod tests {
     fn hit_test_detects_whiteboard_projection() {
         let cam = OrbitCamera::default();
         let world = OfficeWorld::default();
+        let mut scene = OfficeSceneGraph::new();
+        scene.sync(&world, 0.016);
+        let picks = scene.engine.snapshot_pickables();
         let (wx, wy) = cam
             .project_point(Vec3::new(3.2, 2.34, -5.2), 800.0, 600.0)
             .expect("whiteboard should project");
         assert_eq!(
-            cam.hit_test(wx, wy, 800.0, 600.0, &world).as_deref(),
+            cam.hit_test_pickables(wx, wy, 800.0, 600.0, &picks)
+                .as_deref(),
             Some(WHITEBOARD_HIT_ID)
         );
     }
@@ -722,6 +577,10 @@ mod tests {
         assert_eq!(cafe.bubble.as_deref(), Some("Brewing fresh espresso!"));
         assert_eq!(labels.iter().filter(|l| l.kind == "pet").count(), 2);
 
+        let mut scene = OfficeSceneGraph::new();
+        scene.sync(&world, 0.016);
+        let picks = scene.engine.snapshot_pickables();
+
         let (cat_pos, _) = world.cat_world_position();
         let (dog_pos, _) = world.dog_world_position();
         for (world_pt, expected_id) in [
@@ -736,9 +595,53 @@ mod tests {
                 .project_point(world_pt, 1000.0, 700.0)
                 .expect("prop should project");
             assert_eq!(
-                cam.hit_test(sx, sy, 1000.0, 700.0, &world).as_deref(),
+                cam.hit_test_pickables(sx, sy, 1000.0, 700.0, &picks)
+                    .as_deref(),
                 Some(expected_id)
             );
         }
+    }
+
+    #[test]
+    fn project_labels_emits_camera_distance() {
+        let mut cam = OrbitCamera::default();
+        let mut world = OfficeWorld::default();
+        world.apply_input(OfficeSceneInput {
+            desks: vec![DeskInput {
+                session_id: "s1".to_string(),
+                label: "desk-1".to_string(),
+                status_line: Some("Claude · 20% ctx".to_string()),
+                bubble_text: Some("Running...".to_string()),
+                agent_kind: Some("claude".to_string()),
+                tool_kind: ToolKind::Edit,
+                mood: WorkerMood::Typing,
+                monitor_count: 1,
+                context_fill: 0.2,
+                active_subagents: vec![],
+                desk_x: 0.55,
+                desk_y: 0.55,
+                worker_x: 0.55,
+                worker_y: 0.62,
+                is_selected: false,
+            }],
+            ..Default::default()
+        });
+
+        let labels_default = cam.project_labels(&world, 1000.0, 700.0);
+        assert!(!labels_default.is_empty());
+        assert!(
+            labels_default
+                .iter()
+                .all(|l| l.cam_dist == Some(cam.distance))
+        );
+
+        cam.zoom(-6.0);
+        let zoomed_dist = cam.distance;
+        let labels_zoomed = cam.project_labels(&world, 1000.0, 700.0);
+        assert!(
+            labels_zoomed
+                .iter()
+                .all(|l| l.cam_dist == Some(zoomed_dist))
+        );
     }
 }

@@ -68,6 +68,21 @@ internal object Office3DNative {
   ): String?
 
   @JvmStatic
+  external fun nativeSetHover(
+    handle: Long,
+    x: Float,
+    y: Float,
+    viewportW: Float,
+    viewportH: Float,
+  ): String?
+
+  @JvmStatic
+  external fun nativeClearHover(handle: Long)
+
+  @JvmStatic
+  external fun nativeFocusTarget(handle: Long, targetId: String)
+
+  @JvmStatic
   external fun nativeLatestLabelsJson(handle: Long): String?
 }
 
@@ -261,6 +276,23 @@ private class OfficeTextureSession private constructor(
     return Office3DNative.nativeHitTest(handle, x, y, viewportW, viewportH)
   }
 
+  fun setHover(x: Float, y: Float, viewportW: Float, viewportH: Float): String? {
+    if (handle == 0L) return null
+    return Office3DNative.nativeSetHover(handle, x, y, viewportW, viewportH)
+  }
+
+  fun clearHover() {
+    if (handle != 0L) {
+      Office3DNative.nativeClearHover(handle)
+    }
+  }
+
+  fun focusTarget(targetId: String) {
+    if (handle != 0L) {
+      Office3DNative.nativeFocusTarget(handle, targetId)
+    }
+  }
+
   fun latestLabelsPayload(): Map<String, Any>? {
     if (handle == 0L) return null
     val raw = Office3DNative.nativeLatestLabelsJson(handle) ?: return null
@@ -373,6 +405,25 @@ class Office3DTexturePlugin private constructor(
         val vw = call.argument<Number>("viewportW")?.toFloat() ?: 1f
         val vh = call.argument<Number>("viewportH")?.toFloat() ?: 1f
         result.success(session?.hitTest(x, y, vw, vh))
+      }
+
+      "setHover" -> {
+        val x = call.argument<Number>("x")?.toFloat() ?: 0f
+        val y = call.argument<Number>("y")?.toFloat() ?: 0f
+        val vw = call.argument<Number>("viewportW")?.toFloat() ?: 1f
+        val vh = call.argument<Number>("viewportH")?.toFloat() ?: 1f
+        result.success(session?.setHover(x, y, vw, vh))
+      }
+
+      "clearHover" -> {
+        session?.clearHover()
+        result.success(null)
+      }
+
+      "focusTarget" -> {
+        val targetId = call.argument<String>("targetId") ?: ""
+        session?.focusTarget(targetId)
+        result.success(null)
       }
 
       "latestLabels" -> {

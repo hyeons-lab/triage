@@ -6,8 +6,11 @@ use jni::JNIEnv;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong, jobject, jstring};
 
+use triage_engine3d::picking::PickSnapshot;
+
 use crate::android_surface::{AndroidSurfaceRenderer, NativeWindowHandle};
 use crate::camera::OrbitCamera;
+use crate::office_scene::OfficeSceneGraph;
 use crate::scene::{OfficeSceneInput, OfficeWorld};
 
 struct ControlState {
@@ -19,6 +22,8 @@ struct ControlState {
     detach_requested: bool,
     surface_attached: bool,
     pending_input: Option<OfficeSceneInput>,
+    pending_hover_id: Option<Option<String>>,
+    pending_focus_id: Option<String>,
     orbit_dx: f32,
     orbit_dy: f32,
     zoom_delta: f32,
@@ -37,6 +42,8 @@ impl Default for ControlState {
             detach_requested: false,
             surface_attached: false,
             pending_input: None,
+            pending_hover_id: None,
+            pending_focus_id: None,
             orbit_dx: 0.0,
             orbit_dy: 0.0,
             zoom_delta: 0.0,
@@ -51,7 +58,8 @@ struct SharedState {
     wake: Condvar,
     detach_done: Condvar,
     snapshot_camera: Mutex<OrbitCamera>,
-    snapshot_world: Mutex<OfficeWorld>,
+    snapshot_pickables: Mutex<Vec<PickSnapshot>>,
+    last_hover_id: Mutex<Option<String>>,
     latest_labels: Mutex<(u32, u32, String)>,
 }
 
@@ -77,7 +85,8 @@ impl AndroidOfficeRuntime {
             wake: Condvar::new(),
             detach_done: Condvar::new(),
             snapshot_camera: Mutex::new(OrbitCamera::default()),
-            snapshot_world: Mutex::new(OfficeWorld::default()),
+            snapshot_pickables: Mutex::new(Vec::new()),
+            last_hover_id: Mutex::new(None),
             latest_labels: Mutex::new((width.max(64), height.max(64), "[]".to_string())),
         });
 
@@ -92,7 +101,15 @@ impl AndroidOfficeRuntime {
 
                 let mut renderer: Option<AndroidSurfaceRenderer> = None;
                 let mut world = OfficeWorld::default();
+                let mut scene = OfficeSceneGraph::new();
                 let mut camera = OrbitCamera::default();
+                {
+                    let mut snap_picks = thread_shared
+                        .snapshot_pickables
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    *snap_picks = scene.engine.snapshot_pickables();
+                }
                 let mut last_tick = Instant::now();
                 let mut last_pushed_labels = String::new();
 
@@ -105,6 +122,8 @@ impl AndroidOfficeRuntime {
                         target_w,
                         target_h,
                         pending_input,
+                        pending_hover,
+                        pending_focus,
                         odx,
                         ody,
                         zdelta,
@@ -128,6 +147,8 @@ impl AndroidOfficeRuntime {
                         let detach = std::mem::take(&mut ctrl.detach_requested);
                         let new_window = ctrl.pending_window.take();
                         let pending_input = ctrl.pending_input.take();
+                        let pending_hover = ctrl.pending_hover_id.take();
+                        let pending_focus = ctrl.pending_focus_id.take();
                         let odx = std::mem::take(&mut ctrl.orbit_dx);
                         let ody = std::mem::take(&mut ctrl.orbit_dy);
                         let zdelta = std::mem::take(&mut ctrl.zoom_delta);
@@ -141,6 +162,8 @@ impl AndroidOfficeRuntime {
                             ctrl.desired_width,
                             ctrl.desired_height,
                             pending_input,
+                            pending_hover,
+                            pending_focus,
                             odx,
                             ody,
                             zdelta,
@@ -184,6 +207,18 @@ impl AndroidOfficeRuntime {
                     if reset_cam {
                         camera.reset();
                     }
+                    if let Some(hover_opt) = pending_hover {
+                        scene.set_hovered_id(hover_opt.as_deref());
+                    }
+                    if let Some(focus_id) = pending_focus {
+                        if focus_id.is_empty() {
+                            camera.clear_focus();
+                        } else if let Some((target, dist)) =
+                            scene.focus_target_for_id(&world, &focus_id)
+                        {
+                            camera.set_focus(target, dist);
+                        }
+                    }
                     if odx.abs() > 0.0 || ody.abs() > 0.0 {
                         camera.orbit(odx, ody);
                     }
@@ -197,13 +232,16 @@ impl AndroidOfficeRuntime {
                             let now = Instant::now();
                             let dt = now.saturating_duration_since(last_tick).as_secs_f32();
                             last_tick = now;
+                            camera.step(dt);
                             world.step(dt);
+                            scene.sync(&world, dt);
 
-                            if let Ok(true) = active.render_frame(&world, &camera) {
+                            if let Ok(true) = active.render_frame(&scene, &camera) {
                                 let (fw, fh) = active.dimensions();
                                 let labels = camera.project_labels(&world, fw as f32, fh as f32);
                                 let labels_json = serde_json::to_string(&labels)
                                     .unwrap_or_else(|_| "[]".to_string());
+                                let picks = scene.engine.snapshot_pickables();
 
                                 {
                                     let mut latest = thread_shared
@@ -220,20 +258,11 @@ impl AndroidOfficeRuntime {
                                     *snap_cam = camera.clone();
                                 }
                                 {
-                                    let mut snap_world = thread_shared
-                                        .snapshot_world
+                                    let mut snap_picks = thread_shared
+                                        .snapshot_pickables
                                         .lock()
                                         .unwrap_or_else(|p| p.into_inner());
-                                    snap_world.desks = world.desks.clone();
-                                    snap_world.residents = world.residents.clone();
-                                    snap_world.sky_phase = world.sky_phase;
-                                    snap_world.weather = world.weather;
-                                    snap_world.show_ambient_life = world.show_ambient_life;
-                                    snap_world.waiting_approvals = world.waiting_approvals;
-                                    snap_world.active_agents = world.active_agents;
-                                    snap_world.whiteboard_metrics =
-                                        world.whiteboard_metrics.clone();
-                                    snap_world.elapsed = world.elapsed;
+                                    *snap_picks = picks;
                                 }
 
                                 let labels_arg = if labels_json != last_pushed_labels {
@@ -396,12 +425,72 @@ impl AndroidOfficeRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let world = self
+        let picks = self
             .shared
-            .snapshot_world
+            .snapshot_pickables
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        cam.hit_test(x, y, vw, vh, &world)
+        cam.hit_test_pickables(x, y, vw, vh, &picks)
+    }
+
+    fn set_hover(&self, x: f32, y: f32, vw: f32, vh: f32) -> Option<String> {
+        let hit = self.hit_test(x, y, vw, vh);
+        let changed = {
+            let mut last = self
+                .shared
+                .last_hover_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if *last != hit {
+                *last = hit.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let mut ctrl = self
+                .shared
+                .control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            ctrl.pending_hover_id = Some(hit.clone());
+            ctrl.dirty = true;
+            self.shared.wake.notify_all();
+        }
+        hit
+    }
+
+    fn clear_hover(&self) {
+        let changed = {
+            let mut last = self
+                .shared
+                .last_hover_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            last.take().is_some()
+        };
+        if changed {
+            let mut ctrl = self
+                .shared
+                .control
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            ctrl.pending_hover_id = Some(None);
+            ctrl.dirty = true;
+            self.shared.wake.notify_all();
+        }
+    }
+
+    fn focus_target(&self, id: &str) {
+        let mut ctrl = self
+            .shared
+            .control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        ctrl.pending_focus_id = Some(id.to_string());
+        ctrl.dirty = true;
+        self.shared.wake.notify_all();
     }
 
     fn latest_labels(&self) -> (u32, u32, String) {
@@ -643,6 +732,57 @@ pub unsafe extern "system" fn Java_com_hyeonslab_triage_1client_Office3DNative_n
     env.new_string(hit)
         .map(JString::into_raw)
         .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_hyeonslab_triage_1client_Office3DNative_nativeSetHover(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    x: jfloat,
+    y: jfloat,
+    viewport_w: jfloat,
+    viewport_h: jfloat,
+) -> jstring {
+    let Some(runtime) = (unsafe { runtime_from_handle(handle) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(hit) = runtime.set_hover(x, y, viewport_w, viewport_h) else {
+        return std::ptr::null_mut();
+    };
+    env.new_string(hit)
+        .map(JString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_hyeonslab_triage_1client_Office3DNative_nativeClearHover(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) {
+    if let Some(runtime) = unsafe { runtime_from_handle(handle) } {
+        runtime.clear_hover();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_hyeonslab_triage_1client_Office3DNative_nativeFocusTarget(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    id: JString<'_>,
+) {
+    let Some(runtime) = (unsafe { runtime_from_handle(handle) }) else {
+        return;
+    };
+    if id.is_null() {
+        runtime.focus_target("");
+        return;
+    }
+    if let Ok(java_str) = env.get_string(&id) {
+        runtime.focus_target(&java_str.to_string_lossy());
+    }
 }
 
 #[unsafe(no_mangle)]

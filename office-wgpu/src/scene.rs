@@ -187,6 +187,8 @@ pub struct ProjectedLabel {
     pub waiting: bool,
     pub selected: bool,
     pub error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cam_dist: Option<f32>,
 }
 
 pub fn floor_to_world(nx: f32, ny: f32, y: f32) -> Vec3 {

@@ -38,6 +38,10 @@ private final class WgpuOfficeLibrary {
   typealias HitTestFn = @convention(c) (
     UnsafeMutableRawPointer?, Float, Float, Float, Float, UnsafeMutablePointer<UInt8>?, UInt
   ) -> UInt
+  typealias ClearHoverFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
+  typealias FocusTargetFn = @convention(c) (
+    UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt
+  ) -> Bool
   typealias LatestSizeFn = @convention(c) (
     UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt32>?, UnsafeMutablePointer<UInt32>?
   ) -> Bool
@@ -59,6 +63,9 @@ private final class WgpuOfficeLibrary {
   let zoom: ZoomFn
   let resetCamera: ResetCameraFn
   let hitTest: HitTestFn
+  let setHover: HitTestFn?
+  let clearHover: ClearHoverFn?
+  let focusTarget: FocusTargetFn?
   let latestSize: LatestSizeFn
   let copyFrame: CopyFrameFn
   let copyLabels: CopyLabelsFn
@@ -94,6 +101,9 @@ private final class WgpuOfficeLibrary {
     self.zoom = zoom
     self.resetCamera = resetCamera
     self.hitTest = hitTest
+    self.setHover = sym("triage_office_set_hover")
+    self.clearHover = sym("triage_office_clear_hover")
+    self.focusTarget = sym("triage_office_focus_target")
     self.latestSize = latestSize
     self.copyFrame = copyFrame
     self.copyLabels = copyLabels
@@ -333,6 +343,41 @@ private final class OfficeTextureSession: NSObject, FlutterTexture {
     return String(bytes: buf.prefix(Int(count)), encoding: .utf8)
   }
 
+  func setHover(x: Float, y: Float, viewportW: Float, viewportH: Float) -> String? {
+    guard let handle, let setHoverFn = lib.setHover else { return nil }
+    var buf = [UInt8](repeating: 0, count: 512)
+    let count = buf.withUnsafeMutableBytes { raw in
+      setHoverFn(
+        handle,
+        x,
+        y,
+        viewportW,
+        viewportH,
+        raw.bindMemory(to: UInt8.self).baseAddress,
+        UInt(raw.count)
+      )
+    }
+    guard count > 0 else { return nil }
+    return String(bytes: buf.prefix(Int(count)), encoding: .utf8)
+  }
+
+  func clearHover() {
+    guard let handle, let clearHoverFn = lib.clearHover else { return }
+    clearHoverFn(handle)
+  }
+
+  func focusTarget(id: String) {
+    guard let handle, let focusTargetFn = lib.focusTarget else { return }
+    if id.isEmpty {
+      _ = focusTargetFn(handle, nil, 0)
+      return
+    }
+    guard let data = id.data(using: .utf8) else { return }
+    _ = data.withUnsafeBytes { raw in
+      focusTargetFn(handle, raw.bindMemory(to: UInt8.self).baseAddress, UInt(data.count))
+    }
+  }
+
   func latestLabelsPayload() -> [String: Any]? {
     guard let handle else { return nil }
     var w: UInt32 = 0
@@ -466,6 +511,22 @@ final class Office3DTexturePlugin: NSObject {
       let vw = Float((args["viewportW"] as? Double) ?? 1.0)
       let vh = Float((args["viewportH"] as? Double) ?? 1.0)
       result(session?.hitTest(x: x, y: y, viewportW: vw, viewportH: vh))
+
+    case "setHover":
+      let x = Float((args["x"] as? Double) ?? 0.0)
+      let y = Float((args["y"] as? Double) ?? 0.0)
+      let vw = Float((args["viewportW"] as? Double) ?? 1.0)
+      let vh = Float((args["viewportH"] as? Double) ?? 1.0)
+      result(session?.setHover(x: x, y: y, viewportW: vw, viewportH: vh))
+
+    case "clearHover":
+      session?.clearHover()
+      result(nil)
+
+    case "focusTarget":
+      let targetId = (args["targetId"] as? String) ?? ""
+      session?.focusTarget(id: targetId)
+      result(nil)
 
     case "latestLabels":
       result(session?.latestLabelsPayload())

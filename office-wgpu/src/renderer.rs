@@ -1,344 +1,12 @@
 #![forbid(unsafe_code)]
 
-use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
+use triage_engine3d::renderer::{EnginePassTargets, EngineRenderer};
 
 use crate::camera::OrbitCamera;
-use crate::mesh::{OfficeMeshData, Vertex, build_office_mesh};
-use crate::scene::{OfficeWorld, SkyPhase};
+use crate::office_scene::OfficeSceneGraph;
 
 pub const MAX_OFFSCREEN_EDGE: u32 = 1280;
 const MSAA_SAMPLE_COUNT: u32 = 4;
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct Uniforms {
-    view_proj: [[f32; 4]; 4],
-    camera_pos: [f32; 4],
-    ambient_color: [f32; 4],
-    key_dir_and_intensity: [f32; 4],
-    lounge_light_pos: [f32; 4],
-    time_and_flags: [f32; 4],
-}
-
-pub(crate) struct PassTargets<'a> {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) color_view: &'a wgpu::TextureView,
-    pub(crate) resolve_view: Option<&'a wgpu::TextureView>,
-    pub(crate) depth_view: &'a wgpu::TextureView,
-}
-
-pub(crate) struct SceneDrawResources {
-    pipeline: wgpu::RenderPipeline,
-    uniform_buffer: wgpu::Buffer,
-    uniform_bind_group: wgpu::BindGroup,
-    vertex_buffer: wgpu::Buffer,
-    vertex_capacity: usize,
-    index_buffer: wgpu::Buffer,
-    index_capacity: usize,
-    mesh_scratch: OfficeMeshData,
-}
-
-impl SceneDrawResources {
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        sample_count: u32,
-    ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("office_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/office.wgsl").into()),
-        });
-
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("office_uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("office_uniform_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("office_uniform_bg"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("office_pipeline_layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("office_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 0,
-                            format: wgpu::VertexFormat::Float32x3,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 12,
-                            shader_location: 1,
-                            format: wgpu::VertexFormat::Float32x3,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 24,
-                            shader_location: 2,
-                            format: wgpu::VertexFormat::Float32x4,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 40,
-                            shader_location: 3,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                    ],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let initial_v_cap = 16_384;
-        let initial_i_cap = 32_768;
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("office_vb"),
-            contents: &vec![0u8; initial_v_cap * std::mem::size_of::<Vertex>()],
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("office_ib"),
-            contents: &vec![0u8; initial_i_cap * std::mem::size_of::<u32>()],
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-        });
-
-        Self {
-            pipeline,
-            uniform_buffer,
-            uniform_bind_group,
-            vertex_buffer,
-            vertex_capacity: initial_v_cap,
-            index_buffer,
-            index_capacity: initial_i_cap,
-            mesh_scratch: OfficeMeshData::default(),
-        }
-    }
-
-    pub(crate) fn encode_pass(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        world: &OfficeWorld,
-        camera: &OrbitCamera,
-        targets: &PassTargets<'_>,
-    ) {
-        build_office_mesh(world, &mut self.mesh_scratch);
-        let vert_count = self.mesh_scratch.vertices.len();
-        let idx_count = self.mesh_scratch.indices.len();
-
-        if vert_count > self.vertex_capacity {
-            let next_cap = vert_count.next_power_of_two();
-            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("office_vb_resized"),
-                size: (next_cap * std::mem::size_of::<Vertex>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.vertex_capacity = next_cap;
-        }
-        if idx_count > self.index_capacity {
-            let next_cap = idx_count.next_power_of_two();
-            self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("office_ib_resized"),
-                size: (next_cap * std::mem::size_of::<u32>()) as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.index_capacity = next_cap;
-        }
-
-        if vert_count > 0 {
-            queue.write_buffer(
-                &self.vertex_buffer,
-                0,
-                bytemuck::cast_slice(&self.mesh_scratch.vertices),
-            );
-        }
-        if idx_count > 0 {
-            queue.write_buffer(
-                &self.index_buffer,
-                0,
-                bytemuck::cast_slice(&self.mesh_scratch.indices),
-            );
-        }
-
-        let aspect = targets.width as f32 / targets.height.max(1) as f32;
-        let vp = camera.view_proj(aspect);
-        let eye = camera.eye_position();
-        let (ambient_rgb, key_dir, key_intensity, sun_tint, clear_rgb) = match world.sky_phase {
-            SkyPhase::Dawn => (
-                [0.64, 0.50, 0.56, 0.56],
-                [-0.35, 0.82, 0.55],
-                0.85,
-                [0.98, 0.78, 0.74],
-                (0.13, 0.12, 0.15),
-            ),
-            SkyPhase::Day => (
-                [0.70, 0.76, 0.82, 0.62],
-                [-0.30, 0.88, 0.52],
-                1.05,
-                [1.0, 0.95, 0.86],
-                (0.13, 0.14, 0.15),
-            ),
-            SkyPhase::Sunset => (
-                [0.82, 0.55, 0.44, 0.54],
-                [-0.42, 0.72, 0.58],
-                0.95,
-                [1.0, 0.68, 0.46],
-                (0.15, 0.11, 0.12),
-            ),
-            SkyPhase::Night => (
-                [0.32, 0.40, 0.56, 0.46],
-                [-0.25, 0.85, 0.50],
-                0.42,
-                [0.58, 0.70, 0.94],
-                (0.07, 0.09, 0.12),
-            ),
-        };
-        let light_scale = if world.lights_on { 1.0 } else { 0.42 };
-        let ambient_scaled = [
-            ambient_rgb[0],
-            ambient_rgb[1],
-            ambient_rgb[2],
-            ambient_rgb[3] * if world.lights_on { 1.0 } else { 0.65 },
-        ];
-        let lounge_intensity = if !world.lights_on {
-            if world.waiting_approvals > 0 {
-                0.55
-            } else {
-                0.12
-            }
-        } else if world.waiting_approvals > 0 {
-            1.95
-        } else {
-            0.85
-        };
-        let uniforms = Uniforms {
-            view_proj: vp.to_cols_array_2d(),
-            camera_pos: [eye.x, eye.y, eye.z, 1.0],
-            ambient_color: ambient_scaled,
-            key_dir_and_intensity: [
-                key_dir[0],
-                key_dir[1],
-                key_dir[2],
-                key_intensity * light_scale,
-            ],
-            lounge_light_pos: [-4.4, 2.5, 2.0, lounge_intensity],
-            time_and_flags: [world.elapsed, sun_tint[0], sun_tint[1], sun_tint[2]],
-        };
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-
-        let color_store = if targets.resolve_view.is_some() {
-            wgpu::StoreOp::Discard
-        } else {
-            wgpu::StoreOp::Store
-        };
-
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("office_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: targets.color_view,
-                depth_slice: None,
-                resolve_target: targets.resolve_view,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: clear_rgb.0,
-                        g: clear_rgb.1,
-                        b: clear_rgb.2,
-                        a: 1.0,
-                    }),
-                    store: color_store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: targets.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-        if idx_count > 0 {
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..idx_count as u32, 0, 0..1);
-        }
-    }
-}
 
 struct RenderTargets {
     width: u32,
@@ -356,7 +24,7 @@ struct RenderTargets {
 pub struct OffscreenWgpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    draw: SceneDrawResources,
+    engine_renderer: EngineRenderer,
     targets: RenderTargets,
 }
 
@@ -383,8 +51,10 @@ impl OffscreenWgpuRenderer {
         }))
         .map_err(|e| format!("failed to create wgpu device: {e}"))?;
 
-        let draw = SceneDrawResources::new(
+        let engine_renderer = EngineRenderer::new(
+            &adapter,
             &device,
+            &queue,
             wgpu::TextureFormat::Bgra8UnormSrgb,
             MSAA_SAMPLE_COUNT,
         );
@@ -393,7 +63,7 @@ impl OffscreenWgpuRenderer {
         Ok(Self {
             device,
             queue,
-            draw,
+            engine_renderer,
             targets,
         })
     }
@@ -415,7 +85,7 @@ impl OffscreenWgpuRenderer {
 
     pub fn render_frame(
         &mut self,
-        world: &OfficeWorld,
+        scene: &OfficeSceneGraph,
         camera: &OrbitCamera,
         out_bgra: &mut Vec<u8>,
     ) -> Result<(), String> {
@@ -425,13 +95,13 @@ impl OffscreenWgpuRenderer {
                 label: Some("office_encoder"),
             });
 
-        self.draw.encode_pass(
+        self.engine_renderer.encode_passes(
             &self.device,
             &self.queue,
             &mut encoder,
-            world,
+            &scene.engine,
             camera,
-            &PassTargets {
+            &EnginePassTargets {
                 width: self.targets.width,
                 height: self.targets.height,
                 color_view: &self.targets.msaa_view,
@@ -498,15 +168,7 @@ impl OffscreenWgpuRenderer {
 }
 
 pub(crate) fn clamp_dimensions(width: u32, height: u32) -> (u32, u32) {
-    let mut w = width.max(64);
-    let mut h = height.max(64);
-    let max_edge = w.max(h);
-    if max_edge > MAX_OFFSCREEN_EDGE {
-        let scale = MAX_OFFSCREEN_EDGE as f32 / max_edge as f32;
-        w = ((w as f32) * scale).round().max(64.0) as u32;
-        h = ((h as f32) * scale).round().max(64.0) as u32;
-    }
-    (w, h)
+    triage_engine3d::renderer::clamp_dimensions(width, height)
 }
 
 #[allow(dead_code)]
@@ -594,7 +256,7 @@ fn create_targets(device: &wgpu::Device, width: u32, height: u32) -> RenderTarge
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::{DeskInput, OfficeSceneInput, ToolKind, WorkerMood};
+    use crate::scene::{DeskInput, OfficeSceneInput, OfficeWorld, SkyPhase, ToolKind, WorkerMood};
 
     #[test]
     fn renders_offscreen_bgra_frame_with_256_aligned_odd_width() {
@@ -629,9 +291,11 @@ mod tests {
             }],
             ..Default::default()
         });
+        let mut scene = OfficeSceneGraph::new();
+        scene.sync(&world, 0.016);
         let cam = OrbitCamera::default();
         let mut pixels = Vec::new();
-        renderer.render_frame(&world, &cam, &mut pixels).unwrap();
+        renderer.render_frame(&scene, &cam, &mut pixels).unwrap();
         assert_eq!(pixels.len(), 333 * 222 * 4);
         assert!(pixels.iter().any(|&b| b > 40));
     }
