@@ -3965,7 +3965,7 @@ dependencies = [
 
 [[package]]
 name = "triage"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -3980,7 +3980,7 @@ dependencies = [
 
 [[package]]
 name = "triage-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -3999,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "triage-hook"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4008,7 +4008,7 @@ dependencies = [
 
 [[package]]
 name = "triage-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -4022,7 +4022,7 @@ dependencies = [
 
 [[package]]
 name = "triage-term"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "serde",
@@ -4033,7 +4033,7 @@ dependencies = [
 
 [[package]]
 name = "triage-test-support"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "insta",
@@ -4043,7 +4043,7 @@ dependencies = [
 
 [[package]]
 name = "triage-transport-ws"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -4058,7 +4058,7 @@ dependencies = [
 
 [[package]]
 name = "triaged"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytes",
