@@ -155,6 +155,7 @@ private final class OfficeTextureSession: NSObject, FlutterTexture {
   private var frameNotifyPending = false
   private var lastPushedLabels = ""
 
+  private let handleLock = NSLock()
   private let bufferLock = NSLock()
   private var pixelBuffers: [CVPixelBuffer] = []
   private var bufferWidth: UInt32 = 0
@@ -231,11 +232,14 @@ private final class OfficeTextureSession: NSObject, FlutterTexture {
   }
 
   func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
+    handleLock.lock()
+    defer { handleLock.unlock() }
     guard let handle else { return nil }
     var w: UInt32 = 0
     var h: UInt32 = 0
     guard lib.latestSize(handle, &w, &h), w > 0, h > 0 else { return nil }
 
+    // Keep lock order handleLock -> bufferLock consistent (dispose does not acquire bufferLock).
     bufferLock.lock()
     defer { bufferLock.unlock() }
 
@@ -398,10 +402,12 @@ private final class OfficeTextureSession: NSObject, FlutterTexture {
   }
 
   func dispose() {
+    handleLock.lock()
     notifyLock.lock()
     let deadHandle = handle
     handle = nil
     notifyLock.unlock()
+    handleLock.unlock()
 
     if textureId >= 0 {
       registry.unregisterTexture(textureId)

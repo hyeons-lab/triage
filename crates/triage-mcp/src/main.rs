@@ -1096,6 +1096,24 @@ fn tool_definitions() -> Value {
         }
     }));
     tools.extend(workers::definitions());
+    for tool in &mut tools {
+        let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+        if !matches!(name, "list_hosts" | "list_templates")
+            && !workers::TOOL_NAMES.contains(&name)
+            && let Some(props) = tool
+                .pointer_mut("/inputSchema/properties")
+                .and_then(Value::as_object_mut)
+        {
+            props.insert(
+                "host".to_string(),
+                json!({
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional remote host name from list_hosts (defaults to local)."
+                }),
+            );
+        }
+    }
     Value::Array(tools)
 }
 
@@ -3500,6 +3518,22 @@ mod tests {
             assert_eq!(tool["annotations"]["destructiveHint"], true);
             assert_eq!(tool["annotations"]["idempotentHint"], false);
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        }
+    }
+
+    #[test]
+    fn all_remote_capable_tools_declare_host_property() {
+        let tools = tool_definitions();
+        for tool in tools.as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            let expect_host = !matches!(name, "list_hosts" | "list_templates")
+                && !workers::TOOL_NAMES.contains(&name);
+            assert_eq!(
+                props.contains_key("host"),
+                expect_host,
+                "unexpected host schema presence on tool {name}"
+            );
         }
     }
 

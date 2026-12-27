@@ -91,7 +91,12 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
             manager.detach_windows_sessions_for_rescue(RESCUE_DETACH_BUDGET);
 
             if let Ok(exe) = std::env::current_exe() {
+                let args: Vec<_> = std::env::args_os()
+                    .skip(1)
+                    .filter(|arg| arg != "--handover")
+                    .collect();
                 let _ = Command::new(exe)
+                    .args(args)
                     .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())

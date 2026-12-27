@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ::http::HeaderValue;
 use bytes::Bytes;
@@ -661,6 +661,8 @@ where
     use http_body_util::{BodyExt, Limited};
 
     const MAX_RPC_BODY_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_CONCURRENT_HTTP_RPC: usize = 32;
+    static HTTP_RPC_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
     let require_pairing = manager.require_pairing();
     if !require_pairing && !is_allowed_unpaired_origin(req.headers()) {
         return json_error_response(
@@ -714,6 +716,18 @@ where
                 require_pairing,
             );
         }
+    };
+
+    let Ok(_permit) = HTTP_RPC_SEMAPHORE
+        .get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_RPC))
+        .try_acquire()
+    else {
+        return json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "rpc_overloaded",
+            "too many concurrent RPC requests",
+            require_pairing,
+        );
     };
 
     match tokio::task::spawn_blocking(move || crate::ipc::handle_remote_rpc_json(&manager, &body))

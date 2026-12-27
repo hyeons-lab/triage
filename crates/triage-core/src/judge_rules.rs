@@ -2100,6 +2100,11 @@ fn find_command_substitution_end(command: &str, start: usize, recursion: usize) 
             j += 1;
             continue;
         }
+        if !inner_in_single && b == b'$' && j + 1 < bytes.len() && bytes[j + 1] == b'(' {
+            let nested_close = find_command_substitution_end(command, j + 2, recursion + 1)?;
+            j = nested_close + 1;
+            continue;
+        }
         if !inner_in_single && !inner_in_double {
             if pending_heredoc.is_none()
                 && let Some((spec, next)) = parse_heredoc_start(command, j)
@@ -5892,6 +5897,14 @@ mod tests {
         assert_eq!(
             evaluate_cmd("echo \"$(pwd").map(|v| v.reason),
             Some("unmatched shell command substitution".to_string())
+        );
+        assert_eq!(
+            extract_command_substitutions("echo \"$(echo \"$(echo \"don't\")\")\""),
+            Some(vec!["echo \"$(echo \"don't\")\""])
+        );
+        assert_eq!(
+            extract_command_substitutions("echo \"$(cat <<'EOF'\n$(rm -rf /)\nEOF\n)\""),
+            Some(vec!["cat <<'EOF'\n$(rm -rf /)\nEOF"])
         );
     }
 }

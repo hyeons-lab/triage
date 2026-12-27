@@ -687,6 +687,9 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
         Some(listener) => Some(listener),
         None if has_inherited_sessions => None,
         None => {
+            #[cfg(windows)]
+            let listener = bind_tcp_listener_with_retry(bind_addr)?;
+            #[cfg(not(windows))]
             let listener = std::net::TcpListener::bind(bind_addr)?;
             #[cfg(windows)]
             {
@@ -898,6 +901,25 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
         tracing::info!("triaged starting (no local IPC server available on this platform)");
         loop {
             std::thread::park();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn bind_tcp_listener_with_retry(
+    bind_addr: std::net::SocketAddr,
+) -> anyhow::Result<std::net::TcpListener> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match std::net::TcpListener::bind(bind_addr) {
+            Ok(listener) => return Ok(listener),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => return Err(error.into()),
         }
     }
 }

@@ -18814,7 +18814,11 @@ mod tests {
 
     #[test]
     fn lifecycle_hook_events_clear_pending_approval() {
-        let (manager, session_id) = manager_with_judge(true);
+        let log_dir = unique_log_dir();
+        let manager = SessionManager::new(SessionManagerConfig::new(log_dir.clone()));
+        let session_id = manager
+            .start_session(StartSessionRequest::new(long_running_shell_command()))
+            .expect("start session");
         for hook_event in ["PostToolUse", "PostToolUseFailure", "Stop"] {
             manager.record_pending_approval(
                 &session_id,
@@ -18848,6 +18852,8 @@ mod tests {
             );
             assert_eq!(after.pending_approval_reason, None);
         }
+        let _ = manager.shutdown_session(session_id);
+        let _ = fs::remove_dir_all(&log_dir);
     }
 
     #[test]

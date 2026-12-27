@@ -188,16 +188,21 @@ impl AndroidOfficeRuntime {
                     if let Some((window, win_w, win_h)) = new_window {
                         let init_w = if win_w > 0 { win_w } else { target_w };
                         let init_h = if win_h > 0 { win_h } else { target_h };
-                        if let Ok(new_renderer) =
-                            AndroidSurfaceRenderer::new(window, init_w, init_h)
-                        {
-                            renderer = Some(new_renderer);
-                            last_pushed_labels.clear();
-                            let mut ctrl = thread_shared
-                                .control
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner());
-                            ctrl.surface_attached = true;
+                        match AndroidSurfaceRenderer::new(window, init_w, init_h) {
+                            Ok(new_renderer) => {
+                                renderer = Some(new_renderer);
+                                last_pushed_labels.clear();
+                                let mut ctrl = thread_shared
+                                    .control
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                ctrl.surface_attached = true;
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "triage-office-wgpu: AndroidSurfaceRenderer::new failed: {err:#}"
+                                );
+                            }
                         }
                     }
 

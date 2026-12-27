@@ -1990,3 +1990,61 @@ fn lifecycle_live_owned_cleanup_immediate_retry_without_polling() {
     assert!(report.group.workers[0].session_closed);
     assert!(!h.manager.identity_exists(&worker.session).unwrap());
 }
+
+#[test]
+fn phase3_error_wakes_concurrent_launch_waiter() {
+    let h = Harness::new();
+    let group = h.group();
+    let worker = h.spawn(h.request(&group, "phase3-err", &h.root));
+    h.update(&group, &worker, WorkerPhase::Ready, None).unwrap();
+
+    // Put the worker back into Launching with its task_id in launches_in_flight
+    // so a concurrent update parks on worker_launch_signal, then sabotage
+    // worker-groups.json so commit_group_worker_launch returns early via `?`.
+    {
+        let mut guard = h.manager.worker_registry.lock().unwrap();
+        let reg = guard.as_mut().unwrap();
+        reg.groups[0].workers[0].phase = WorkerPhase::Launching;
+        reg.launches_in_flight.insert(worker.task_id.clone());
+    }
+    let state_path = h.dir.join("worker-groups.json");
+    let _ = std::fs::remove_file(&state_path);
+    std::fs::create_dir_all(&state_path).unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mgr = Arc::clone(&h.manager);
+    let gid = group.group_id.clone();
+    let tid = worker.task_id.clone();
+    let sid = worker.session.session_id.clone();
+    let waiter = std::thread::spawn(move || {
+        let res = mgr.worker_operation(WorkerRequest::Update(UpdateWorker {
+            group_id: gid,
+            task_id: tid,
+            session_id: sid,
+            phase: WorkerPhase::Ready,
+            result: None,
+        }));
+        let _ = done_tx.send(res.map(|_| ()).map_err(|e| format!("{e:#}")));
+    });
+
+    // Give the waiter thread a moment to enter Condvar::wait and confirm it has not returned yet.
+    std::thread::sleep(LifecycleDuration::from_millis(50));
+    assert!(done_rx.try_recv().is_err());
+
+    let commit_err = h
+        .manager
+        .commit_group_worker_launch(&group.group_id, worker, Ok(()))
+        .expect_err("directory blocking worker-groups.json must fail save_workers");
+    assert!(commit_err.to_string().contains("reconcile"));
+
+    let waiter_res = done_rx
+        .recv_timeout(LifecycleDuration::from_secs(2))
+        .expect("concurrent waiter must wake up after Phase 3 early error return");
+    assert!(
+        waiter_res.is_err(),
+        "woken waiter should observe the blocked worker-groups.json path"
+    );
+    waiter.join().unwrap();
+
+    let _ = std::fs::remove_dir(&state_path);
+}

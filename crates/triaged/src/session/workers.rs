@@ -560,78 +560,89 @@ impl SessionManager {
         let launch_result = self.start_session_inner(start, Some(worker.session.clone()));
 
         // Phase 3: clear in-flight tracking and commit outcome under the registry lock.
-        let outcome = {
-            let mut guard = self
-                .worker_registry
-                .lock()
-                .map_err(|_| anyhow!("worker registry lock poisoned"))?;
-            if let Ok(registry) = guard.as_mut() {
-                registry.launches_in_flight.remove(&worker.task_id);
+        self.commit_group_worker_launch(&request.group_id, worker, launch_result.map(|_| ()))
+    }
+
+    fn commit_group_worker_launch(
+        &self,
+        group_id: &str,
+        worker: WorkerTask,
+        launch_result: Result<()>,
+    ) -> Result<WorkerResponse> {
+        struct NotifyOnDrop<'a>(&'a std::sync::Condvar);
+        impl Drop for NotifyOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_all();
             }
-            if self.handover_in_flight() {
+        }
+        // Declared before the registry lock guard so LIFO drop order releases
+        // the mutex before notifying waiters, including on early `?` returns.
+        let _notify = NotifyOnDrop(&self.worker_launch_signal);
+        let mut guard = self
+            .worker_registry
+            .lock()
+            .map_err(|_| anyhow!("worker registry lock poisoned"))?;
+        if let Ok(registry) = guard.as_mut() {
+            registry.launches_in_flight.remove(&worker.task_id);
+        }
+        if self.handover_in_flight() {
+            drop(guard);
+            if launch_result.is_ok() {
+                let _ = self.shutdown_session_inner(
+                    worker.session.session_id,
+                    Some(&worker.session.instance_id),
+                    Some(std::time::Instant::now() + CLEANUP_BUDGET),
+                );
+            }
+            anyhow::bail!("a handover is in progress; retry after the daemon swap");
+        }
+        let registry = match guard.as_mut() {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("worker registry unavailable: {e}");
                 drop(guard);
-                self.worker_launch_signal.notify_all();
-                if launch_result.is_ok() {
-                    let _ = self.shutdown_session_inner(
-                        worker.session.session_id,
-                        Some(&worker.session.instance_id),
-                        Some(std::time::Instant::now() + CLEANUP_BUDGET),
-                    );
-                }
-                anyhow::bail!("a handover is in progress; retry after the daemon swap");
-            }
-            let registry = match guard.as_mut() {
-                Ok(r) => r,
-                Err(e) => {
-                    let msg = format!("worker registry unavailable: {e}");
-                    drop(guard);
-                    self.worker_launch_signal.notify_all();
-                    anyhow::bail!(msg);
-                }
-            };
-            let i = registry.group_index(&request.group_id)?;
-            let j = registry.groups[i]
-                .workers
-                .iter()
-                .position(|w| w.task_id == worker.task_id)
-                .context("worker task missing after launch")?;
-            let cancelled_or_closing = registry.groups[i].phase != WorkerGroupPhase::Open
-                || registry.groups[i].workers[j].phase != WorkerPhase::Launching
-                || registry.groups[i].workers[j].session_closed;
-            if cancelled_or_closing {
-                drop(guard);
-                self.worker_launch_signal.notify_all();
-                if launch_result.is_ok() {
-                    let _ = self.shutdown_session_inner(
-                        worker.session.session_id,
-                        Some(&worker.session.instance_id),
-                        Some(std::time::Instant::now() + CLEANUP_BUDGET),
-                    );
-                }
-                anyhow::bail!("worker group is closing or closed");
-            }
-            match launch_result {
-                Err(error) => {
-                    let mut next = registry.clone();
-                    next.groups[i].workers[j].launch_error = Some(format!("{error:#}"));
-                    self.reserve_worker_capacity(&next)?;
-                    self.save_workers(registry, next)?;
-                    Err(error).context("launch failed; retry the identical worker key to reconcile")
-                }
-                Ok(_) => {
-                    let mut next = registry.clone();
-                    next.groups[i].workers[j].phase = WorkerPhase::Launched;
-                    next.groups[i].workers[j].launch_error = None;
-                    next.launches.remove(&worker.task_id);
-                    let response = next.groups[i].workers[j].clone();
-                    self.save_workers(registry, next)
-                        .context("worker may be running; retry the identical key to reconcile")?;
-                    Ok(WorkerResponse::Worker(response))
-                }
+                anyhow::bail!(msg);
             }
         };
-        self.worker_launch_signal.notify_all();
-        outcome
+        let i = registry.group_index(group_id)?;
+        let j = registry.groups[i]
+            .workers
+            .iter()
+            .position(|w| w.task_id == worker.task_id)
+            .context("worker task missing after launch")?;
+        let cancelled_or_closing = registry.groups[i].phase != WorkerGroupPhase::Open
+            || registry.groups[i].workers[j].phase != WorkerPhase::Launching
+            || registry.groups[i].workers[j].session_closed;
+        if cancelled_or_closing {
+            drop(guard);
+            if launch_result.is_ok() {
+                let _ = self.shutdown_session_inner(
+                    worker.session.session_id,
+                    Some(&worker.session.instance_id),
+                    Some(std::time::Instant::now() + CLEANUP_BUDGET),
+                );
+            }
+            anyhow::bail!("worker group is closing or closed");
+        }
+        match launch_result {
+            Err(error) => {
+                let mut next = registry.clone();
+                next.groups[i].workers[j].launch_error = Some(format!("{error:#}"));
+                self.reserve_worker_capacity(&next)?;
+                self.save_workers(registry, next)?;
+                Err(error).context("launch failed; retry the identical worker key to reconcile")
+            }
+            Ok(()) => {
+                let mut next = registry.clone();
+                next.groups[i].workers[j].phase = WorkerPhase::Launched;
+                next.groups[i].workers[j].launch_error = None;
+                next.launches.remove(&worker.task_id);
+                let response = next.groups[i].workers[j].clone();
+                self.save_workers(registry, next)
+                    .context("worker may be running; retry the identical key to reconcile")?;
+                Ok(WorkerResponse::Worker(response))
+            }
+        }
     }
 
     fn cleanup_worker_group(&self, request: CleanupWorkerGroup) -> Result<WorkerResponse> {
