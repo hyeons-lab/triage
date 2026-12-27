@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:triage_client/terminal/terminal_cell_buffer.dart';
+import 'package:triage_client/widgets/approval_chips_bar.dart';
 import 'package:triage_client/widgets/terminal_accessory_bar.dart';
 import 'package:triage_client/widgets/terminal_composer_bar.dart';
 import 'package:triage_client/widgets/terminal_pane.dart';
@@ -191,6 +192,80 @@ void main() {
       );
       await tester.pump();
       expect(sent.last, '\x1bb');
+    },
+  );
+
+  testWidgets(
+    'approval chips appearing with closed keyboard do not emit PTY resize or oscillate',
+    variant: androidVariant,
+    (WidgetTester tester) async {
+      final (controller, terminal, _) = await pumpNativeAndroidPane(tester);
+      // Settle initial layout and fit resize before attaching resize observer.
+      await tester.pump(const Duration(milliseconds: 150));
+      final initialHeight = terminal.viewHeight;
+      final resizes = <(int, int)>[];
+      void onResizeOut(int cols, int rows) => resizes.add((cols, rows));
+      controller.addResizeOutListener(onResizeOut);
+      addTearDown(() => controller.removeResizeOutListener(onResizeOut));
+
+      void writePrompt() {
+        terminal.setViewportLineForTest(
+          0,
+          TerminalCellLine.fromSpec(
+            'Grant requested permission?'.split(''),
+            width: terminal.viewWidth,
+          ),
+        );
+        terminal.setViewportLineForTest(
+          1,
+          TerminalCellLine.fromSpec(
+            '> 1. Yes, grant permission'.split(''),
+            width: terminal.viewWidth,
+          ),
+        );
+        terminal.setViewportLineForTest(
+          2,
+          TerminalCellLine.fromSpec(
+            '  2. No, deny permission'.split(''),
+            width: terminal.viewWidth,
+          ),
+        );
+      }
+
+      void clearPrompt() {
+        for (var r = 0; r < 3; r++) {
+          terminal.setViewportLineForTest(
+            r,
+            TerminalCellLine.blank(terminal.viewWidth),
+          );
+        }
+      }
+
+      writePrompt();
+      await tester.pump(const Duration(milliseconds: 150));
+
+      expect(find.byType(ApprovalChipsBar), findsOneWidget);
+      expect(resizes, isEmpty);
+      expect(terminal.viewHeight, initialHeight);
+
+      // Transient clear frame during TUI redraw keeps chips mounted without flicker.
+      clearPrompt();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.byType(ApprovalChipsBar), findsOneWidget);
+      expect(resizes, isEmpty);
+
+      // Prompt redraws before the 180ms debounce expires.
+      writePrompt();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(find.byType(ApprovalChipsBar), findsOneWidget);
+      expect(resizes, isEmpty);
+
+      // Once cleared past the debounce window, chips unmount cleanly with no resize.
+      clearPrompt();
+      await tester.pump(const Duration(milliseconds: 220));
+      expect(find.byType(ApprovalChipsBar), findsNothing);
+      expect(resizes, isEmpty);
+      expect(terminal.viewHeight, initialHeight);
     },
   );
 }
