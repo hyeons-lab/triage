@@ -133,6 +133,11 @@ List<ApprovalChoice> _extractNumberedChoices(List<String> tailRows) {
   return choices;
 }
 
+bool _isUnjudgedToolReason(String reason) {
+  final lower = reason.toLowerCase();
+  return lower.startsWith('tool ') && lower.endsWith(' is not judged');
+}
+
 /// Derives tap-to-answer approval choices from daemon snapshot flags and the
 /// bottom non-empty terminal rows, returning `null` when no confirmation is due.
 ApprovalPromptState? parseApprovalPrompt({
@@ -150,7 +155,10 @@ ApprovalPromptState? parseApprovalPrompt({
 
   final trimmedReason = pendingApprovalReason?.trim();
   final detectedLine = _detectApprovalPhrase(slice);
-  if (!pendingApproval && detectedLine == null) {
+  final effectivePendingApproval =
+      pendingApproval &&
+      (trimmedReason == null || !_isUnjudgedToolReason(trimmedReason));
+  if (!effectivePendingApproval && detectedLine == null) {
     return null;
   }
 
