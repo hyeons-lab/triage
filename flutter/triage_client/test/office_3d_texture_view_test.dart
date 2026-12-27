@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -92,6 +94,8 @@ void main() {
           jsonDecode((updateCall.arguments as Map)['json'] as String)
               as Map<String, dynamic>;
       expect(decoded['sky_phase'], 'day');
+      expect(decoded['active_agents'], 1);
+      expect(decoded['whiteboard_metrics'], isA<String>());
       expect((decoded['desks'] as List).single['monitor_count'], 2);
 
       // Deliver label projections from native callback.
@@ -133,6 +137,104 @@ void main() {
       expect(find.byType(Texture), findsNothing);
       expect(calls.any((c) => c.method == 'dispose'), isTrue);
       expect(find.text('2D'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Office3DTextureView pulls latestLabels on startup when no push arrives',
+    (tester) async {
+      final calls = <String>[];
+      const channel = MethodChannel('triage/office_3d_texture_pull_test');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        calls.add(call.method);
+        switch (call.method) {
+          case 'create':
+            return <String, dynamic>{'available': true, 'textureId': 9};
+          case 'latestLabels':
+            return <String, dynamic>{
+              'width': 800,
+              'height': 600,
+              'labels': jsonEncode([
+                {
+                  'kind': 'whiteboard',
+                  'text': 'WHITEBOARD  Active 1  Wait 0',
+                  'bubble': '4k tok  \$0.01',
+                  'x': 420.0,
+                  'y': 140.0,
+                  'waiting': false,
+                  'selected': false,
+                  'error': false,
+                },
+                {
+                  'kind': 'cafe',
+                  'text': 'CAFE',
+                  'x': 580.0,
+                  'y': 190.0,
+                  'waiting': false,
+                  'selected': false,
+                  'error': false,
+                },
+              ]),
+            };
+          default:
+            return null;
+        }
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+      final controller = Office3DTextureController(channel: channel);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+              enable3d: true,
+              controller3d: controller,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(calls, contains('latestLabels'));
+      expect(find.byType(Texture), findsOneWidget);
+    },
+  );
+
+  test('isPlatformOffice3dSupported enables macOS and Android only', () {
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    expect(isPlatformOffice3dSupported(), isTrue);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    expect(isPlatformOffice3dSupported(), isTrue);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    expect(isPlatformOffice3dSupported(), isFalse);
+  });
+
+  test(
+    'clampOffice3dDimensions preserves aspect ratio within 1280 edge cap',
+    () {
+      expect(clampOffice3dDimensions(1800, 900), (1280, 640));
+      expect(clampOffice3dDimensions(600, 1600), (480, 1280));
+      expect(clampOffice3dDimensions(20, 30), (64, 64));
     },
   );
 }

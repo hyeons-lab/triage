@@ -199,6 +199,8 @@ impl OfficeRuntime {
                             snap_world.sky_phase = world.sky_phase;
                             snap_world.show_ambient_life = world.show_ambient_life;
                             snap_world.waiting_approvals = world.waiting_approvals;
+                            snap_world.active_agents = world.active_agents;
+                            snap_world.whiteboard_metrics = world.whiteboard_metrics.clone();
                             snap_world.elapsed = world.elapsed;
                         }
 

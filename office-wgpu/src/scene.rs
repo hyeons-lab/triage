@@ -85,6 +85,10 @@ pub struct OfficeSceneInput {
     #[serde(default)]
     pub waiting_approvals: u32,
     #[serde(default)]
+    pub active_agents: u32,
+    #[serde(default)]
+    pub whiteboard_metrics: Option<String>,
+    #[serde(default)]
     pub desks: Vec<DeskInput>,
     #[serde(default)]
     pub residents: Vec<ResidentInput>,
@@ -130,6 +134,8 @@ pub struct OfficeWorld {
     pub sky_phase: SkyPhase,
     pub show_ambient_life: bool,
     pub waiting_approvals: u32,
+    pub active_agents: u32,
+    pub whiteboard_metrics: Option<String>,
     pub desks: Vec<DeskEntity>,
     pub residents: Vec<ResidentInput>,
     pub elapsed: f32,
@@ -141,6 +147,8 @@ impl Default for OfficeWorld {
             sky_phase: SkyPhase::Day,
             show_ambient_life: true,
             waiting_approvals: 0,
+            active_agents: 0,
+            whiteboard_metrics: None,
             desks: Vec::new(),
             residents: Vec::new(),
             elapsed: 0.0,
@@ -153,6 +161,8 @@ impl OfficeWorld {
         self.sky_phase = input.sky_phase;
         self.show_ambient_life = input.show_ambient_life;
         self.waiting_approvals = input.waiting_approvals;
+        self.active_agents = input.active_agents;
+        self.whiteboard_metrics = input.whiteboard_metrics;
         self.residents = input.residents;
 
         let mut next_desks = Vec::with_capacity(input.desks.len());
@@ -234,6 +244,7 @@ mod tests {
             waiting_approvals: 0,
             desks: vec![desk.clone()],
             residents: vec![],
+            ..Default::default()
         });
         let start = world.desks[0].current_worker_world;
 
@@ -247,6 +258,7 @@ mod tests {
             waiting_approvals: 1,
             desks: vec![waiting],
             residents: vec![],
+            ..Default::default()
         });
         assert_eq!(world.desks[0].current_worker_world, start);
         assert!(world.step(0.05));
