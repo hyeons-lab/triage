@@ -183,6 +183,7 @@ pub fn build_session_snapshot<'a>(
             outlive_parent: snap.outlive_parent,
             pending_approval: snap.pending_approval,
             pending_approval_reason,
+            exited_live: snap.exited_live,
         },
     )
 }
@@ -463,6 +464,7 @@ mod tests {
             outlive_parent: false,
             pending_approval: false,
             pending_approval_reason: None,
+            exited_live: false,
         }
     }
 
@@ -503,6 +505,11 @@ mod tests {
         assert_eq!(fb::SessionSnapshot::VT_SNIPPET_DETAIL, 32);
         assert_eq!(fb::SessionSnapshot::VT_RAW_OUTPUT_PREFIX, 34);
         assert_eq!(fb::SessionSnapshot::VT_AGENT, 36);
+        assert_eq!(fb::SessionSnapshot::VT_PARENT_SESSION_ID, 38);
+        assert_eq!(fb::SessionSnapshot::VT_OUTLIVE_PARENT, 40);
+        assert_eq!(fb::SessionSnapshot::VT_PENDING_APPROVAL, 42);
+        assert_eq!(fb::SessionSnapshot::VT_PENDING_APPROVAL_REASON, 44);
+        assert_eq!(fb::SessionSnapshot::VT_EXITED_LIVE, 46);
     }
 
     #[test]
@@ -534,6 +541,20 @@ mod tests {
         builder.finish(off, None);
         let snap = flatbuffers::root::<fb::SessionSnapshot>(builder.finished_data()).unwrap();
         assert!(snap.agent().is_none());
+        assert!(!snap.exited_live());
+    }
+
+    #[test]
+    fn session_snapshot_round_trips_exited_live() {
+        let mut snap = sample(Vec::new(), 0, Vec::new());
+        snap.exited = true;
+        snap.exited_live = true;
+        let mut builder = FlatBufferBuilder::new();
+        let off = build_session_snapshot(&mut builder, &snap);
+        builder.finish(off, None);
+        let decoded = flatbuffers::root::<fb::SessionSnapshot>(builder.finished_data()).unwrap();
+        assert!(decoded.exited());
+        assert!(decoded.exited_live());
     }
 
     #[test]

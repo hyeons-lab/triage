@@ -216,6 +216,13 @@ pub struct SessionSnapshot {
     /// Short description of the pending approval prompt, when known.
     #[serde(default)]
     pub pending_approval_reason: Option<String>,
+    /// True when the snapshot comes from a live session actor whose child
+    /// process already exited during this daemon's lifetime (`false` for cold
+    /// `Historical` sessions and older daemons). Clients use this to distinguish
+    /// a session that just exited in the background from a post-restart
+    /// historical session eligible for automatic restore on selection.
+    #[serde(default)]
+    pub exited_live: bool,
 }
 
 mod compressed_bytes {
@@ -1874,6 +1881,7 @@ mod tests {
             outlive_parent: false,
             pending_approval: false,
             pending_approval_reason: None,
+            exited_live: false,
         };
 
         let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");
@@ -1919,6 +1927,7 @@ mod tests {
             outlive_parent: false,
             pending_approval: false,
             pending_approval_reason: None,
+            exited_live: false,
         };
 
         let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");

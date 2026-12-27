@@ -86,6 +86,8 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
   Set<String>? acceptTokens;
   final bool disconnectAfterHello;
   final Set<String> exitedSessionIds;
+  final Set<String> exitedLiveSessionIds = {};
+  final Set<String> failedRestoreSessionIds = {};
   final Set<String> failedStartSessionCommands;
   // Commands the daemon answers without a `session_id` — the response shape
   // `startSession` degrades to ''. Distinct from an outright throw.
@@ -879,6 +881,7 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
           'snapshot': {
             'size': _snapshotSize,
             'exited': exitedSessionIds.contains(sessionId),
+            'exited_live': exitedLiveSessionIds.contains(sessionId),
             'agent': snapshotAgents[sessionId],
             ..._historyKeysFor(sessionId, historyBytes),
             'visible_rows': visibleRows,
@@ -923,6 +926,7 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
           },
           'size': _snapshotSize,
           'exited': exitedSessionIds.contains(sessionId),
+          'exited_live': exitedLiveSessionIds.contains(sessionId),
           'agent': snapshotAgents[sessionId],
           'styled_rows': [
             {
@@ -1135,10 +1139,14 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
 
     var restoredAtEntry = false;
     if (restoreIfExited && exitedSessionIds.contains(sessionId)) {
+      if (failedRestoreSessionIds.contains(sessionId)) {
+        throw Exception('restore failed for $sessionId');
+      }
       restoredAtEntry = true;
       restoreSessionCalls.add(sessionId);
       restoreSessionSizes[sessionId] = '${cols ?? 80}x${rows ?? 24}';
       exitedSessionIds.remove(sessionId);
+      exitedLiveSessionIds.remove(sessionId);
     }
 
     if (resizePty && cols != null && rows != null) {
@@ -1241,6 +1249,7 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
             },
           'size': snapshotSize,
           'exited': exitedSessionIds.contains(sessionId),
+          'exited_live': exitedLiveSessionIds.contains(sessionId),
           'agent': snapshotAgents[sessionId],
           'visible_rows': visibleRows,
           'styled_rows': visibleRows
@@ -1342,6 +1351,7 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
       'snapshot': {
         'size': _snapshotSize,
         'exited': exitedSessionIds.contains(sessionId),
+        'exited_live': exitedLiveSessionIds.contains(sessionId),
         'agent': snapshotAgents[sessionId],
         if (visibleRows != null) ...{
           'visible_rows': visibleRows,
@@ -1378,8 +1388,12 @@ class FakeTriageWebSocketClient extends TriageWebSocketClient {
     required int rows,
   }) async {
     restoreSessionCalls.add(sessionId);
+    if (failedRestoreSessionIds.contains(sessionId)) {
+      throw Exception('restore session failed for $sessionId');
+    }
     restoreSessionSizes[sessionId] = '${cols}x$rows';
     exitedSessionIds.remove(sessionId);
+    exitedLiveSessionIds.remove(sessionId);
     final prefix = restoreHistoryPrefix[sessionId];
     return {
       'snapshot': {
@@ -2534,6 +2548,12 @@ void main() {
 
       final restoresBefore = client.restoreSessionCalls.length;
       await tester.tap(mainTile());
+      await tester.pumpAndSettle();
+
+      // A live-exited session stays exited until the user taps Restart.
+      expect(client.restoreSessionCalls.length, restoresBefore);
+      expect(find.text('Restart'), findsOneWidget);
+      await tester.tap(find.text('Restart'));
       await tester.pumpAndSettle();
 
       expect(client.restoreSessionCalls.length, greaterThan(restoresBefore));
@@ -10003,6 +10023,264 @@ void main() {
         await tester.tap(reviewButton);
         await tester.pumpAndSettle();
         expect(find.byType(ChatWorkspace), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'live Exited event shows exited banner, suppresses auto-restore on reselect, and restores on Restart tap',
+      (WidgetTester tester) async {
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+        expect(client.restoreSessionCalls, isEmpty);
+
+        client.exitedSessionIds.add('flutter-spike');
+        client.emitExited('flutter-spike');
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsOneWidget,
+        );
+        expect(find.text('Session exited'), findsOneWidget);
+        expect(find.text('Restart'), findsOneWidget);
+        expect(find.text('Close'), findsOneWidget);
+
+        // Switching away and back does not auto-restore a session that exited live.
+        await tester.tap(find.byKey(const ValueKey<String>('main')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey<String>('flutter-spike')));
+        await tester.pumpAndSettle();
+
+        expect(client.restoreSessionCalls, isEmpty);
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsOneWidget,
+        );
+
+        // Explicit Restart tap triggers restoreSession and returns to live state.
+        await tester.tap(find.text('Restart'));
+        await tester.pumpAndSettle();
+
+        expect(client.restoreSessionCalls, contains('flutter-spike'));
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsNothing,
+        );
+        expect(find.text('attached'), findsWidgets);
+      },
+    );
+
+    testWidgets('exited banner Close opens close confirmation dialog', (
+      WidgetTester tester,
+    ) async {
+      final client = FakeTriageWebSocketClient();
+      await tester.pumpWidget(TriageClientApp(client: client));
+      await tester.pumpAndSettle();
+
+      client.exitedSessionIds.add('flutter-spike');
+      client.emitExited('flutter-spike');
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Close session?'), findsOneWidget);
+    });
+
+    testWidgets(
+      'ResyncRequired updates exitedLive atomically with exited state and ignores aborted fetches',
+      (WidgetTester tester) async {
+        final client = FakeTriageWebSocketClient();
+        var failResync = false;
+        client.syncResponseBuilder = (sessionId, knownFrameSeq) {
+          if (failResync && sessionId == 'flutter-spike') {
+            throw Exception('transient sync resync failure');
+          }
+          return null;
+        };
+
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        // First resync fails before applying snapshot: session remains live and
+        // exitedLive must not leak as true.
+        failResync = true;
+        client.emitResyncRequired('flutter-spike');
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsNothing,
+        );
+
+        // Verify exitedLive did not leak from the aborted resync: a cold
+        // historical exit (exited_live: false) still auto-restores.
+        failResync = false;
+        client.exitedSessionIds.add('flutter-spike');
+        await tester.tap(find.byKey(const ValueKey<String>('main')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey<String>('flutter-spike')));
+        await tester.pumpAndSettle();
+        expect(client.restoreSessionCalls, ['flutter-spike']);
+
+        // Next resync succeeds while exited_live is true: banner appears and
+        // auto-restore is suppressed on re-selection.
+        client.exitedSessionIds.add('flutter-spike');
+        client.exitedLiveSessionIds.add('flutter-spike');
+        client.emitResyncRequired('flutter-spike');
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byKey(const ValueKey<String>('main')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey<String>('flutter-spike')));
+        await tester.pumpAndSettle();
+        expect(client.restoreSessionCalls, ['flutter-spike']);
+
+        // External revive delivered via ResyncRequired clears both isExited and
+        // exitedLive.
+        client.exitedSessionIds.remove('flutter-spike');
+        client.exitedLiveSessionIds.remove('flutter-spike');
+        client.emitResyncRequired('flutter-spike');
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsNothing,
+        );
+
+        // Confirm exitedLive was cleared: a cold historical exited state now
+        // auto-restores instead of staying suppressed.
+        client.exitedSessionIds.add('flutter-spike');
+        await tester.tap(find.byKey(const ValueKey<String>('main')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey<String>('flutter-spike')));
+        await tester.pumpAndSettle();
+        expect(client.restoreSessionCalls, ['flutter-spike', 'flutter-spike']);
+      },
+    );
+
+    testWidgets(
+      'Restart while metadata refresh is in flight waits for refresh and calls restoreSession',
+      (WidgetTester tester) async {
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        client.exitedSessionIds.add('flutter-spike');
+        client.exitedLiveSessionIds.add('flutter-spike');
+        client.emitExited('flutter-spike');
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey<String>('main')));
+        await tester.pumpAndSettle();
+
+        // Hold the metadata refresh (includeHistory: false) in flight while the
+        // user selects the exited session and immediately taps Restart.
+        final inFlightMetadataAttach = Completer<Map<String, dynamic>>();
+        client.attachCompleters['flutter-spike'] = inFlightMetadataAttach;
+        await tester.tap(find.byKey(const ValueKey<String>('flutter-spike')));
+        await tester.pump();
+
+        expect(find.text('Restart'), findsOneWidget);
+        await tester.tap(find.text('Restart'));
+        await tester.pump();
+        expect(find.text('Restarting session...'), findsOneWidget);
+
+        client.attachCompleters.remove('flutter-spike');
+        inFlightMetadataAttach.complete({
+          'response': {
+            'snapshot': {
+              'size': {'rows': 24, 'cols': 80},
+              'exited': true,
+              'exited_live': true,
+              'visible_rows': const ['prompt'],
+              'styled_rows': const [],
+            },
+            'lease': {'holder': null, 'generation': 0},
+          },
+        });
+        await tester.pumpAndSettle();
+
+        expect(client.restoreSessionCalls, contains('flutter-spike'));
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsNothing,
+        );
+        expect(find.text('Restarting session...'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'failed Restart resets restarting state, keeps banner visible, and surfaces error',
+      (WidgetTester tester) async {
+        final client = FakeTriageWebSocketClient();
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+
+        client.exitedSessionIds.add('flutter-spike');
+        client.exitedLiveSessionIds.add('flutter-spike');
+        client.failedRestoreSessionIds.add('flutter-spike');
+        client.emitExited('flutter-spike');
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Restart'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsOneWidget,
+        );
+        expect(find.text('Failed to restart session'), findsOneWidget);
+        expect(find.text('Restarting session...'), findsNothing);
+
+        // Retry after clearing failure succeeds and clears the error banner.
+        client.failedRestoreSessionIds.remove('flutter-spike');
+        await tester.tap(find.text('Restart'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsNothing,
+        );
+        expect(find.text('Failed to restart session'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'lazy-loaded session exited in background shows banner without auto-restore while historical session auto-restores',
+      (WidgetTester tester) async {
+        final client = FakeTriageWebSocketClient();
+        client.exitedSessionIds.addAll(['websocket-session-api', 'main']);
+        client.exitedLiveSessionIds.add('websocket-session-api');
+
+        await tester.pumpWidget(TriageClientApp(client: client));
+        await tester.pumpAndSettle();
+        expect(client.restoreSessionCalls, isEmpty);
+
+        // Background clean exit on an unselected (unloaded) session reports
+        // exited_live: true and must not auto-restore on first click.
+        await tester.tap(
+          find.byKey(const ValueKey<String>('websocket-session-api')),
+        );
+        await tester.pumpAndSettle();
+        expect(client.restoreSessionCalls, isEmpty);
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsOneWidget,
+        );
+        expect(find.text('Session exited'), findsOneWidget);
+
+        // A cold historical exited session (exited_live omitted/false) still
+        // auto-restores when opened.
+        await tester.tap(find.byKey(const ValueKey<String>('main')));
+        await tester.pumpAndSettle();
+        expect(client.restoreSessionCalls, ['main']);
+        expect(
+          find.byKey(const ValueKey<String>('exited-session-banner')),
+          findsNothing,
+        );
       },
     );
   });

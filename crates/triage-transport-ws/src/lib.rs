@@ -2816,6 +2816,7 @@ mod tests {
             outlive_parent: false,
             pending_approval: false,
             pending_approval_reason: None,
+            exited_live: false,
         }
     }
 

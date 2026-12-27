@@ -3270,6 +3270,7 @@ mod tests {
                 outlive_parent: false,
                 pending_approval: false,
                 pending_approval_reason: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
@@ -3320,6 +3321,7 @@ mod tests {
                 outlive_parent: false,
                 pending_approval: false,
                 pending_approval_reason: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
@@ -3370,6 +3372,7 @@ mod tests {
                 outlive_parent: false,
                 pending_approval: false,
                 pending_approval_reason: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
@@ -3662,6 +3665,7 @@ mod tests {
             outlive_parent: false,
             pending_approval: false,
             pending_approval_reason: None,
+            exited_live: false,
         };
 
         assert!(styled_rows_for_visible_range(&snapshot, 0, 2).is_some());
@@ -3701,6 +3705,7 @@ mod tests {
             outlive_parent: false,
             pending_approval: false,
             pending_approval_reason: None,
+            exited_live: false,
         };
 
         assert!(styled_rows_for_visible_range(&snapshot, 0, 1).is_none());
@@ -3760,6 +3765,7 @@ mod tests {
                 outlive_parent: false,
                 pending_approval: false,
                 pending_approval_reason: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
@@ -4015,6 +4021,7 @@ mod tests {
                 outlive_parent: false,
                 pending_approval: false,
                 pending_approval_reason: None,
+                exited_live: false,
             },
             lease: triage_core::session::InputLeaseState::default(),
             last_completed: None,
