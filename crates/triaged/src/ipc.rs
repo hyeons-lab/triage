@@ -21,6 +21,13 @@ use anyhow::{Context, Result, anyhow, bail};
 #[cfg(unix)]
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use triage_core::chat::{
+    ChatChannel, ChatCreateChannelRequest, ChatJoinLeaveChannelRequest, ChatListChannelsRequest,
+    ChatMarkReadRequest, ChatMemberProfile, ChatMessage, ChatOpenDmRequest,
+    ChatReadMessagesRequest, ChatReadMessagesResponse, ChatRegisterProfileRequest,
+    ChatSearchRequest, ChatSendMessageRequest, ChatSendMessageResponse, ChatSignalRequest,
+    ChatSignalResponse, ChatWaitRequest, ChatWaitResponse,
+};
 use triage_core::judge::{JudgeRequest, JudgeVerdict, SessionJudgePolicy};
 use triage_core::session::{
     AttachSessionRequest, AttachSessionResponse, ClientId, CompletedSession, InputLeaseRequest,
@@ -702,6 +709,105 @@ macro_rules! impl_wire_session_api_methods {
                 },
             }
         }
+
+        fn chat_register_profile(
+            &self,
+            request: ChatRegisterProfileRequest,
+        ) -> Result<ChatMemberProfile> {
+            match self.round_trip_wire(WireRequest::ChatRegisterProfile(request), Duration::ZERO)? {
+                WireSuccess::ChatMemberProfile(profile) => Ok(profile),
+                other => bail!("unexpected chat_register_profile response: {other:?}"),
+            }
+        }
+
+        fn chat_list_members(&self) -> Result<Vec<ChatMemberProfile>> {
+            match self.round_trip_wire(WireRequest::ChatListMembers, Duration::ZERO)? {
+                WireSuccess::ChatMembers(members) => Ok(members),
+                other => bail!("unexpected chat_list_members response: {other:?}"),
+            }
+        }
+
+        fn chat_list_channels(&self, request: ChatListChannelsRequest) -> Result<Vec<ChatChannel>> {
+            match self.round_trip_wire(WireRequest::ChatListChannels(request), Duration::ZERO)? {
+                WireSuccess::ChatChannels(channels) => Ok(channels),
+                other => bail!("unexpected chat_list_channels response: {other:?}"),
+            }
+        }
+
+        fn chat_create_channel(&self, request: ChatCreateChannelRequest) -> Result<ChatChannel> {
+            match self.round_trip_wire(WireRequest::ChatCreateChannel(request), Duration::ZERO)? {
+                WireSuccess::ChatChannel(channel) => Ok(channel),
+                other => bail!("unexpected chat_create_channel response: {other:?}"),
+            }
+        }
+
+        fn chat_open_dm(&self, request: ChatOpenDmRequest) -> Result<ChatChannel> {
+            match self.round_trip_wire(WireRequest::ChatOpenDm(request), Duration::ZERO)? {
+                WireSuccess::ChatChannel(channel) => Ok(channel),
+                other => bail!("unexpected chat_open_dm response: {other:?}"),
+            }
+        }
+
+        fn chat_join_leave_channel(
+            &self,
+            request: ChatJoinLeaveChannelRequest,
+        ) -> Result<ChatChannel> {
+            match self
+                .round_trip_wire(WireRequest::ChatJoinLeaveChannel(request), Duration::ZERO)?
+            {
+                WireSuccess::ChatChannel(channel) => Ok(channel),
+                other => bail!("unexpected chat_join_leave_channel response: {other:?}"),
+            }
+        }
+
+        fn chat_send_message(
+            &self,
+            request: ChatSendMessageRequest,
+        ) -> Result<ChatSendMessageResponse> {
+            match self.round_trip_wire(WireRequest::ChatSendMessage(request), Duration::ZERO)? {
+                WireSuccess::ChatSendMessageResponse(resp) => Ok(resp),
+                other => bail!("unexpected chat_send_message response: {other:?}"),
+            }
+        }
+
+        fn chat_read_messages(
+            &self,
+            request: ChatReadMessagesRequest,
+        ) -> Result<ChatReadMessagesResponse> {
+            match self.round_trip_wire(WireRequest::ChatReadMessages(request), Duration::ZERO)? {
+                WireSuccess::ChatReadMessagesResponse(resp) => Ok(resp),
+                other => bail!("unexpected chat_read_messages response: {other:?}"),
+            }
+        }
+
+        fn chat_wait(&self, request: ChatWaitRequest) -> Result<ChatWaitResponse> {
+            let extra = Duration::from_millis(request.timeout_ms);
+            match self.round_trip_wire(WireRequest::ChatWait(request), extra)? {
+                WireSuccess::ChatWaitResponse(resp) => Ok(resp),
+                other => bail!("unexpected chat_wait response: {other:?}"),
+            }
+        }
+
+        fn chat_signal(&self, request: ChatSignalRequest) -> Result<ChatSignalResponse> {
+            match self.round_trip_wire(WireRequest::ChatSignal(request), Duration::ZERO)? {
+                WireSuccess::ChatSignalResponse(resp) => Ok(resp),
+                other => bail!("unexpected chat_signal response: {other:?}"),
+            }
+        }
+
+        fn chat_mark_read(&self, request: ChatMarkReadRequest) -> Result<ChatChannel> {
+            match self.round_trip_wire(WireRequest::ChatMarkRead(request), Duration::ZERO)? {
+                WireSuccess::ChatChannel(channel) => Ok(channel),
+                other => bail!("unexpected chat_mark_read response: {other:?}"),
+            }
+        }
+
+        fn chat_search(&self, request: ChatSearchRequest) -> Result<Vec<ChatMessage>> {
+            match self.round_trip_wire(WireRequest::ChatSearch(request), Duration::ZERO)? {
+                WireSuccess::ChatMessages(messages) => Ok(messages),
+                other => bail!("unexpected chat_search response: {other:?}"),
+            }
+        }
     };
 }
 
@@ -848,6 +954,18 @@ enum WireRequest {
     ApprovePairingDeviceCode {
         device_code: String,
     },
+    ChatRegisterProfile(ChatRegisterProfileRequest),
+    ChatListMembers,
+    ChatListChannels(ChatListChannelsRequest),
+    ChatCreateChannel(ChatCreateChannelRequest),
+    ChatOpenDm(ChatOpenDmRequest),
+    ChatJoinLeaveChannel(ChatJoinLeaveChannelRequest),
+    ChatSendMessage(ChatSendMessageRequest),
+    ChatReadMessages(ChatReadMessagesRequest),
+    ChatWait(ChatWaitRequest),
+    ChatSignal(ChatSignalRequest),
+    ChatMarkRead(ChatMarkReadRequest),
+    ChatSearch(ChatSearchRequest),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -898,6 +1016,15 @@ enum WireSuccess {
     SessionJudgePolicy(SessionJudgePolicy),
     RailLayout(RailLayout),
     PairingPin(PairingPinInfo),
+    ChatMemberProfile(ChatMemberProfile),
+    ChatMembers(Vec<ChatMemberProfile>),
+    ChatChannel(ChatChannel),
+    ChatChannels(Vec<ChatChannel>),
+    ChatSendMessageResponse(ChatSendMessageResponse),
+    ChatReadMessagesResponse(ChatReadMessagesResponse),
+    ChatWaitResponse(ChatWaitResponse),
+    ChatSignalResponse(ChatSignalResponse),
+    ChatMessages(Vec<ChatMessage>),
 }
 
 #[cfg(unix)]
@@ -1846,10 +1973,15 @@ fn handle_handover_server(
     // 0x03 reached it. If the write fails we keep our sessions and bail — the
     // successor then refuses, and neither side drops them. (Bailing here runs the
     // guard's Drop, so this daemon can serve a later handover.)
+    // Drain any in-flight two-step `ChatHub` persistence and prevent new writes
+    // before committing handover teardown so `std::process::exit(0)` below cannot
+    // interrupt an `append_channel_record` + `save_metadata` pair.
+    manager.freeze_chat_for_handover();
     if let Err(error) = out_stream
         .write_all(&[HANDOVER_COMMIT_BYTE])
         .and_then(|()| out_stream.flush())
     {
+        manager.unfreeze_chat_handover();
         bail!(
             "failed to send teardown-commit byte (0x03); keeping sessions rather than \
              detaching, since the successor refuses to adopt without it: {error}"
@@ -2112,6 +2244,40 @@ fn handle_session_rpc_request(
         | WireRequest::DisableShutdownRescue
         | WireRequest::ApprovePairingDeviceCode { .. } => {
             unreachable!("handled by caller")
+        }
+        WireRequest::ChatRegisterProfile(request) => manager
+            .chat_register_profile(request)
+            .map(WireSuccess::ChatMemberProfile),
+        WireRequest::ChatListMembers => manager.chat_list_members().map(WireSuccess::ChatMembers),
+        WireRequest::ChatListChannels(request) => manager
+            .chat_list_channels(request)
+            .map(WireSuccess::ChatChannels),
+        WireRequest::ChatCreateChannel(request) => manager
+            .chat_create_channel(request)
+            .map(WireSuccess::ChatChannel),
+        WireRequest::ChatOpenDm(request) => {
+            manager.chat_open_dm(request).map(WireSuccess::ChatChannel)
+        }
+        WireRequest::ChatJoinLeaveChannel(request) => manager
+            .chat_join_leave_channel(request)
+            .map(WireSuccess::ChatChannel),
+        WireRequest::ChatSendMessage(request) => manager
+            .chat_send_message(request)
+            .map(WireSuccess::ChatSendMessageResponse),
+        WireRequest::ChatReadMessages(request) => manager
+            .chat_read_messages(request)
+            .map(WireSuccess::ChatReadMessagesResponse),
+        WireRequest::ChatWait(request) => manager
+            .chat_wait(request)
+            .map(WireSuccess::ChatWaitResponse),
+        WireRequest::ChatSignal(request) => manager
+            .chat_signal(request)
+            .map(WireSuccess::ChatSignalResponse),
+        WireRequest::ChatMarkRead(request) => manager
+            .chat_mark_read(request)
+            .map(WireSuccess::ChatChannel),
+        WireRequest::ChatSearch(request) => {
+            manager.chat_search(request).map(WireSuccess::ChatMessages)
         }
     }
 }
@@ -2672,7 +2838,7 @@ mod tests {
             })
             .expect("spawn server");
 
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while server_not_ready(&socket_path) {
             if let Ok(result) = rx.try_recv() {
                 result.expect("test server failed");
@@ -2685,15 +2851,8 @@ mod tests {
         }
     }
 
-    // Readiness probe for the test server. On Unix the listener is ready once the
-    // socket file appears; on Windows the endpoint is a named pipe (no filesystem
-    // entry), so probe by attempting to connect.
-    #[cfg(unix)]
-    fn server_not_ready(socket_path: &Path) -> bool {
-        !socket_path.exists()
-    }
-
-    #[cfg(windows)]
+    // Readiness probe for the test server: probe by attempting to connect so
+    // the server is guaranteed past bind() and listening before client calls.
     fn server_not_ready(socket_path: &Path) -> bool {
         transport::connect(socket_path).is_err()
     }
@@ -2911,5 +3070,288 @@ mod tests {
 
         let _ = client.shutdown_session(child);
         let _ = client.shutdown_session(parent);
+    }
+
+    #[test]
+    fn ipc_chat_round_trip() {
+        use triage_core::chat::{
+            ChannelId, ChatActorSpec, ChatCreateChannelRequest, ChatJoinLeaveChannelRequest,
+            ChatListChannelsRequest, ChatMarkReadRequest, ChatReadMessagesRequest,
+            ChatRegisterProfileRequest, ChatSearchRequest, ChatSendMessageRequest, ChatSignalKind,
+            ChatSignalRequest, ChatWaitRequest,
+        };
+
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let socket_path = unique_socket_path("ipc-chat");
+        let _sock_guard = CleanupDir(
+            socket_path
+                .parent()
+                .expect("socket parent dir")
+                .to_path_buf(),
+        );
+        let log_dir = unique_dir("ipc-chat-logs");
+        let _log_guard = CleanupDir(log_dir.clone());
+        fs::create_dir_all(&log_dir).expect("create log dir");
+        let agent_sid = SessionId::new("agent-1").expect("agent session id");
+        let agent_log_path = log_dir.join("agent-1.log");
+        fs::write(&agent_log_path, b"").expect("create agent session log");
+        let manifest = serde_json::json!({
+            "version": 1,
+            "sessions": [{
+                "id": agent_sid,
+                "command": long_running_shell_command(),
+                "args": [],
+                "cwd": null,
+                "size": {
+                    "rows": 24,
+                    "cols": 80,
+                    "pixel_width": 800,
+                    "pixel_height": 600,
+                    "dpi": 96
+                },
+                "log_path": agent_log_path,
+                "exited": false
+            }]
+        });
+        fs::write(
+            log_dir.join("sessions.json"),
+            serde_json::to_vec(&manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+        let manager = Arc::new(SessionManager::new(SessionManagerConfig::new(log_dir)));
+        let cache = Arc::new(crate::http::WebAssetCache::new(None));
+        let server = IpcServer::new(
+            Arc::clone(&manager),
+            cache,
+            IpcConfig::new(socket_path.clone()),
+        );
+        spawn_server(server);
+
+        let client = IpcClient::new(&socket_path);
+        let profile = client
+            .chat_register_profile(ChatRegisterProfileRequest {
+                actor: ChatActorSpec::for_human(None),
+                handle: None,
+                role: Some("reviewer".to_string()),
+            })
+            .expect("register human profile via IPC");
+        assert_eq!(profile.actor_id, "human");
+
+        let members = client.chat_list_members().expect("list members via IPC");
+        assert!(members.iter().any(|m| m.actor_id == "human"));
+
+        let ch = client
+            .chat_create_channel(ChatCreateChannelRequest {
+                name: "ipc-room".to_string(),
+                kind: None,
+                topic: Some("IPC test".to_string()),
+                creator: ChatActorSpec::for_human(None),
+                member_targets: Vec::new(),
+            })
+            .expect("create channel via IPC");
+        assert_eq!(ch.id, ChannelId::new("ipc-room").unwrap());
+
+        let left = client
+            .chat_join_leave_channel(ChatJoinLeaveChannelRequest {
+                channel_id: ch.id.clone(),
+                actor: ChatActorSpec::for_human(None),
+                join: false,
+            })
+            .expect("leave channel via IPC");
+        assert!(!left.member_ids.iter().any(|id| id == "human"));
+
+        let rejoined = client
+            .chat_join_leave_channel(ChatJoinLeaveChannelRequest {
+                channel_id: ch.id.clone(),
+                actor: ChatActorSpec::for_human(None),
+                join: true,
+            })
+            .expect("join channel via IPC");
+        assert!(rejoined.member_ids.iter().any(|id| id == "human"));
+
+        let sent = client
+            .chat_send_message(ChatSendMessageRequest {
+                channel_id: ch.id.clone(),
+                thread_root_id: None,
+                also_broadcast_to_channel: false,
+                sender: ChatActorSpec::for_human(None),
+                body: "hello from IPC".to_string(),
+                mentions: Vec::new(),
+                wake: None,
+            })
+            .expect("send chat via IPC");
+        assert_eq!(sent.message.body, "hello from IPC");
+
+        let signaled = client
+            .chat_signal(ChatSignalRequest {
+                channel_id: ch.id.clone(),
+                message_id: sent.message.id,
+                actor: ChatActorSpec::for_human(None),
+                signal: ChatSignalKind::Custom("verified".to_string()),
+                note: Some("checked".to_string()),
+                remove: false,
+                exclusive_claim: false,
+            })
+            .expect("signal chat via IPC");
+        assert!(signaled.applied);
+
+        let searched = client
+            .chat_search(ChatSearchRequest {
+                query: Some("hello from IPC".to_string()),
+                channel_id: Some(ch.id.clone()),
+                signal: Some(ChatSignalKind::Custom("verified".to_string())),
+                ..Default::default()
+            })
+            .expect("search chat via IPC");
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].id, sent.message.id);
+
+        let channels = client
+            .chat_list_channels(ChatListChannelsRequest {
+                viewer: ChatActorSpec::for_human(None),
+                include_archived: false,
+            })
+            .expect("list channels via IPC");
+        assert!(channels.iter().any(|c| c.id == ch.id));
+
+        let waited = client
+            .chat_wait(ChatWaitRequest {
+                actor: ChatActorSpec::for_human(None),
+                channel_id: Some(ch.id.clone()),
+                thread_root_id: None,
+                mentions_only: false,
+                after_id: None,
+                mark_read: false,
+                timeout_ms: 0,
+            })
+            .expect("wait chat via IPC");
+        assert!(waited.messages.is_empty());
+
+        let history = client
+            .chat_read_messages(ChatReadMessagesRequest {
+                channel_id: ch.id.clone(),
+                thread_root_id: None,
+                viewer: ChatActorSpec::for_human(None),
+                after_id: None,
+                before_id: None,
+                unread_only: false,
+                limit: None,
+                mark_read: false,
+            })
+            .expect("read chat via IPC");
+        assert_eq!(history.messages.len(), 1);
+        assert_eq!(history.messages[0].id, sent.message.id);
+
+        // Post a message from `agent-1` so human has unread_count == 1 prior to chat_mark_read.
+        let agent_sent = client
+            .chat_send_message(ChatSendMessageRequest {
+                channel_id: ch.id.clone(),
+                thread_root_id: None,
+                also_broadcast_to_channel: false,
+                sender: ChatActorSpec::for_session(agent_sid.clone()),
+                body: "ping from agent".to_string(),
+                mentions: Vec::new(),
+                wake: Some(false),
+            })
+            .expect("send agent chat via IPC");
+        let channels_before_mark = client
+            .chat_list_channels(ChatListChannelsRequest {
+                viewer: ChatActorSpec::for_human(None),
+                include_archived: false,
+            })
+            .expect("list channels before mark_read");
+        let ch_before_mark = channels_before_mark
+            .iter()
+            .find(|c| c.id == ch.id)
+            .expect("channel present before mark_read");
+        assert_eq!(ch_before_mark.unread_count, 1);
+
+        let marked = client
+            .chat_mark_read(ChatMarkReadRequest {
+                channel_id: ch.id,
+                viewer: ChatActorSpec::for_human(None),
+                last_read_id: Some(agent_sent.message.id),
+            })
+            .expect("mark_read chat via IPC");
+        assert_eq!(marked.unread_count, 0);
+
+        let dm_ok = client
+            .chat_open_dm(triage_core::chat::ChatOpenDmRequest {
+                requester: ChatActorSpec::for_human(None),
+                targets: vec![agent_sid.as_str().to_string()],
+            })
+            .expect("open dm with known agent session");
+        assert_eq!(dm_ok.kind, triage_core::chat::ChannelKind::Direct);
+        let agent_actor_id = ChatActorSpec::for_session(agent_sid.clone()).canonical_actor_id();
+        assert_eq!(dm_ok.member_ids.len(), 2);
+        assert!(dm_ok.member_ids.iter().any(|id| id == "human"));
+        assert!(dm_ok.member_ids.iter().any(|id| id == &agent_actor_id));
+
+        let dm_err = client
+            .chat_open_dm(triage_core::chat::ChatOpenDmRequest {
+                requester: ChatActorSpec::for_human(None),
+                targets: vec!["nonexistent-target".to_string()],
+            })
+            .expect_err("open dm with unknown target should fail");
+        let dm_err_text = dm_err.to_string();
+        assert!(
+            dm_err_text.contains("unknown chat target")
+                && dm_err_text.contains("nonexistent-target"),
+            "unexpected dm error: {dm_err_text}"
+        );
+    }
+
+    #[test]
+    fn remote_rpc_rejects_oversized_chat_vectors_and_queries() {
+        use triage_core::chat::{
+            ChannelId, ChatActorSpec, ChatCreateChannelRequest, ChatSearchRequest,
+            ChatSendMessageRequest,
+        };
+        let log_dir = unique_dir("rpc-chat-bounds");
+        let manager = Arc::new(SessionManager::new(SessionManagerConfig::new(
+            log_dir.clone(),
+        )));
+        let oversized_targets: Vec<String> = (0..513).map(|i| format!("w-{i}")).collect();
+
+        for req in [
+            WireRequest::ChatCreateChannel(ChatCreateChannelRequest {
+                name: "ops".into(),
+                kind: None,
+                topic: None,
+                creator: ChatActorSpec::for_human(None),
+                member_targets: oversized_targets.clone(),
+            }),
+            WireRequest::ChatSendMessage(ChatSendMessageRequest {
+                channel_id: ChannelId::default(),
+                thread_root_id: None,
+                also_broadcast_to_channel: false,
+                sender: ChatActorSpec::for_human(None),
+                body: "hello".into(),
+                mentions: oversized_targets,
+                wake: None,
+            }),
+            WireRequest::ChatSearch(ChatSearchRequest {
+                query: Some("x".repeat(1025)),
+                channel_id: None,
+                author: None,
+                mention: None,
+                signal: None,
+                since_ms: None,
+                limit: None,
+                viewer: ChatActorSpec::for_human(None),
+            }),
+        ] {
+            let body = serde_json::to_vec(&req).unwrap();
+            let raw = handle_remote_rpc_json(&manager, &body).unwrap();
+            let resp: WireResponse = serde_json::from_slice(&raw).unwrap();
+            assert!(resp.into_result().is_err(), "expected bounds failure");
+        }
+        let _ = fs::remove_dir_all(&log_dir);
     }
 }

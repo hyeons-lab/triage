@@ -743,7 +743,7 @@ fn lifecycle_install_fake_actor(
         worker.session.session_id.clone(),
         ManagedSession::Live {
             actor: super::super::SessionActor {
-                child_exited: exited,
+                child_exited: Arc::clone(&exited),
                 tx,
                 worker: handle,
                 reader: None,
@@ -751,6 +751,7 @@ fn lifecycle_install_fake_actor(
                 last_activity_ms: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 last_input_ms: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 lifecycle: Arc::new(super::super::ActorLifecycleShared::default()),
+                exited,
             },
             lease: super::super::InputLeaseState::default(),
             launch: super::super::PersistedSessionLaunch {
@@ -1692,23 +1693,41 @@ fn lifecycle_live_owned_cleanup_retains_identity_when_removal_commit_fails_after
     let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let actor_exited = exited.clone();
     let actor = std::thread::spawn(move || {
-        if let Ok(super::super::ActorCommand::Shutdown { response }) =
-            commands.recv_timeout(LifecycleDuration::from_secs(10))
-        {
-            // Receiving Shutdown proves the live path passed its initial prepare.
-            let prepared = prepared_manifest.is_file();
-            let fault = std::fs::remove_file(&fault_manifest)
-                .and_then(|()| std::fs::create_dir(&fault_manifest))
-                .map_err(|error| error.to_string());
-            let _ = fault_tx.send((prepared, fault));
-            actor_exited.store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = response.send(Ok(triage_core::session::CompletedSession {
-                output_seq: 1,
-                bytes_logged: 24,
-                visible_rows: vec!["retained worker output".into()],
-            }));
-        } else {
-            let _ = fault_tx.send((false, Err("live actor did not receive Shutdown".into())));
+        let deadline = LifecycleInstant::now() + LifecycleDuration::from_secs(10);
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(LifecycleInstant::now()) else {
+                let _ = fault_tx.send((false, Err("live actor did not receive Shutdown".into())));
+                break;
+            };
+            match commands.recv_timeout(remaining) {
+                Ok(super::super::ActorCommand::Shutdown { response }) => {
+                    // Receiving Shutdown proves the live path passed its initial prepare.
+                    let prepared = prepared_manifest.is_file();
+                    let fault = std::fs::remove_file(&fault_manifest)
+                        .and_then(|()| std::fs::create_dir(&fault_manifest))
+                        .map_err(|error| error.to_string());
+                    let _ = fault_tx.send((prepared, fault));
+                    actor_exited.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = response.send(Ok(triage_core::session::CompletedSession {
+                        output_seq: 1,
+                        bytes_logged: 24,
+                        visible_rows: vec!["retained worker output".into()],
+                    }));
+                    break;
+                }
+                Ok(super::super::ActorCommand::Context { response }) => {
+                    let _ = response.send(Ok(None));
+                }
+                Ok(super::super::ActorCommand::WakeForInbox { response, .. }) => {
+                    let _ = response.send(true);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let _ =
+                        fault_tx.send((false, Err("live actor did not receive Shutdown".into())));
+                    break;
+                }
+            }
         }
     });
     let _cleanup = lifecycle_install_fake_actor(&h, &worker, tx, Some(actor), exited);
