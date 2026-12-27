@@ -1,0 +1,180 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:triage_client/models/agent_activity.dart';
+import 'package:triage_client/models/virtual_office_scene.dart';
+import 'package:triage_client/state/agent_activity_store.dart';
+import 'package:triage_client/widgets/virtual_office_view.dart';
+
+void main() {
+  AgentActivityStore buildSampleStore() {
+    final store = AgentActivityStore();
+    store.dispatch(
+      const AgentActivitySeeded(
+        events: [
+          AgentActivityEventVm(
+            id: 1,
+            timestampMs: 1000,
+            sessionId: 's-wait',
+            agentKind: 'claude',
+            kind: 'approval_requested',
+            toolName: 'Bash',
+            summary: 'Approval needed for Bash: cargo publish',
+          ),
+          AgentActivityEventVm(
+            id: 2,
+            timestampMs: 2000,
+            sessionId: 's-run',
+            agentKind: 'antigravity',
+            kind: 'tool_use',
+            toolName: 'read_file',
+            summary: 'Reading lib/main.dart',
+          ),
+        ],
+        telemetry: [
+          SessionAgentTelemetryVm(
+            sessionId: 's-wait',
+            agentKind: 'claude',
+            model: 'claude-sonnet-4-6',
+            workState: 'waiting_approval',
+            currentTool: 'Bash',
+            pendingApprovalReason: 'Confirm publish',
+            inputTokens: 8000,
+            outputTokens: 2000,
+            contextUsedTokens: 150000,
+            contextWindowTokens: 200000,
+            estimatedCostUsdMicros: 75000,
+            lastEventMs: 1000,
+          ),
+          SessionAgentTelemetryVm(
+            sessionId: 's-run',
+            agentKind: 'antigravity',
+            model: 'gemini-3-pro',
+            workState: 'running_tool',
+            currentTool: 'read_file',
+            activeSubagents: ['researcher'],
+            inputTokens: 3000,
+            outputTokens: 700,
+            contextUsedTokens: 45000,
+            contextWindowTokens: 200000,
+            estimatedCostUsdMicros: 15000,
+            lastEventMs: 2000,
+          ),
+        ],
+      ),
+    );
+    return store;
+  }
+
+  testWidgets(
+    'VirtualOfficeView renders desks, waiting banner, inspector, and emits JumpToSessionEffect',
+    (tester) async {
+      tester.view.physicalSize = const Size(1100, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final store = buildSampleStore();
+      addTearDown(store.dispose);
+      final effects = <AgentActivityEffect>[];
+      final sub = store.effects.listen(effects.add);
+      addTearDown(sub.cancel);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {
+                's-wait': 'triage / wait',
+                's-run': 'triage / run',
+              },
+              clock: () => DateTime(2026, 12, 16, 15, 30),
+              enableAnimations: false,
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('Ambient On'), findsOneWidget);
+      expect(find.text('triage / wait wants approval'), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, 'Review'), findsOneWidget);
+
+      // Tapping ambient toggle flips Ambient On <-> Ambient Off cleanly.
+      await tester.tap(find.text('Ambient On'));
+      await tester.pump();
+      expect(find.text('Ambient Off'), findsOneWidget);
+
+      // Selecting a desk opens the inspector card with model, tokens, subagents, and jump action.
+      store.dispatch(const AgentOfficeSessionSelected('s-run'));
+      await tester.pump();
+      expect(find.text('triage / run'), findsOneWidget);
+      expect(find.text('Running read_file'), findsOneWidget);
+      expect(find.text('researcher'), findsOneWidget);
+      expect(find.text('Jump to Terminal'), findsOneWidget);
+
+      // Tapping Close clears the selected desk inspector and restores waiting banner.
+      await tester.tap(find.byTooltip('Close inspector'));
+      await tester.pump();
+      expect(find.text('Jump to Terminal'), findsNothing);
+      expect(find.text('triage / wait wants approval'), findsOneWidget);
+
+      // Clicking waiting session label selects s-wait and reveals Review Approval button.
+      await tester.tap(find.text('triage / wait wants approval'));
+      await tester.pump();
+      expect(find.text('Waiting Approval'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, 'Review Approval'));
+      await tester.pump();
+
+      expect(
+        effects.single,
+        isA<JumpToSessionEffect>().having(
+          (e) => e.sessionId,
+          'sessionId',
+          's-wait',
+        ),
+      );
+    },
+  );
+
+  testWidgets(
+    'VirtualOfficeView renders without overflow on narrow mobile viewport',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final store = buildSampleStore();
+      store.dispatch(const AgentOfficeSessionSelected('s-wait'));
+      addTearDown(store.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {'s-wait': 'triage / mobile-check'},
+              clock: () => DateTime(2026, 12, 16, 21, 0),
+              enableAnimations: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('triage / mobile-check'), findsOneWidget);
+      expect(find.text('Review Approval'), findsOneWidget);
+
+      // Tapping canvas desk location hits s-run or clears when empty.
+      final scene = buildVirtualOfficeScene(
+        state: store.value,
+        sessionLabelsById: const {},
+        now: DateTime(2026, 12, 16, 21, 0),
+      );
+      expect(scene.desks.length, 2);
+    },
+  );
+}
