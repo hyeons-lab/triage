@@ -5051,10 +5051,12 @@ impl SessionManager {
                     } else {
                         session.persisted.instance_id.clone()
                     },
-                    session.persisted.output_seq,
-                    session.persisted.bytes_logged,
-                    (session.persisted.output_seq > 0).then_some(session.persisted.output_seq),
-                    (session.persisted.bytes_logged > 0).then_some(session.persisted.bytes_logged),
+                    session.output.output_seq,
+                    session.output.bytes_logged,
+                    (session.output.logged_output_seq > 0)
+                        .then_some(session.output.logged_output_seq),
+                    (session.output.logged_tail_bytes > 0)
+                        .then_some(session.output.logged_tail_bytes),
                     session.persisted.last_activity_ms,
                     session.persisted.last_input_ms,
                     session.persisted.agent.clone(),

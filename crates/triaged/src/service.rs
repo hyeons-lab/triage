@@ -247,8 +247,6 @@ fn home_dir() -> Result<PathBuf> {
 }
 
 fn sync_global_agent_hooks_files(home: &std::path::Path) -> String {
-    let hook_name = format!("triage-hook{}", std::env::consts::EXE_SUFFIX);
-    let cargo_hook = home.join(".cargo").join("bin").join(&hook_name);
     let hook_cmd = crate::judge::resolve_hook_command_for_home(Some(home));
 
     let mut default_judge_map = serde_json::Map::new();
@@ -339,6 +337,8 @@ fn sync_global_agent_hooks_files(home: &std::path::Path) -> String {
     // Ensure ~/.gemini/antigravity-cli/bin/triage-hook symlink points to cargo_hook if antigravity-cli/bin exists
     #[cfg(unix)]
     {
+        let hook_name = format!("triage-hook{}", std::env::consts::EXE_SUFFIX);
+        let cargo_hook = home.join(".cargo").join("bin").join(&hook_name);
         let agy_bin_dir = home.join(".gemini").join("antigravity-cli").join("bin");
         if agy_bin_dir.exists() && cargo_hook.exists() {
             let agy_hook = agy_bin_dir.join(&hook_name);
