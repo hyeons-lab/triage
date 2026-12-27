@@ -123,7 +123,7 @@ fn sample_shadow(world_pos: vec3<f32>, n_dot_l: f32, receive_shadow: f32) -> f32
     let light_clip = scene.light_view_proj * vec4<f32>(world_pos, 1.0);
     let proj = light_clip.xyz / max(light_clip.w, 1e-5);
     let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
-    let bias = max(scene.sun_color_bias.w * (1.0 - n_dot_l), 0.0008);
+    let bias = max(scene.sun_color_bias.w * (1.0 - n_dot_l), 0.0012);
     let compare_depth = proj.z - bias;
     let texel = scene.ambient_ground_texel.w;
 

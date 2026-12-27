@@ -16,7 +16,7 @@ pub struct OrbitCamera {
 impl Default for OrbitCamera {
     fn default() -> Self {
         let mut inner = OrbitCameraController::default();
-        inner.min_distance = 7.5;
+        inner.min_distance = 6.0;
         inner.max_distance = 30.0;
         Self { inner }
     }
@@ -310,7 +310,7 @@ mod tests {
         cam.orbit(0.0, -10000.0);
         assert!((cam.pitch - 0.24).abs() < 1e-4);
         cam.zoom(-100.0);
-        assert!((cam.distance - 7.5).abs() < 1e-4);
+        assert!((cam.distance - 6.0).abs() < 1e-4);
         cam.zoom(100.0);
         assert!((cam.distance - 30.0).abs() < 1e-4);
     }
@@ -444,7 +444,7 @@ mod tests {
         });
 
         let labels = cam.project_labels(&world, 420.0, 760.0);
-        for kind in ["whiteboard", "cafe", "host", "session"] {
+        for kind in ["whiteboard", "host", "session"] {
             let label = labels
                 .iter()
                 .find(|l| l.kind == kind)

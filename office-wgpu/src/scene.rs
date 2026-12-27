@@ -199,6 +199,17 @@ pub fn floor_to_world(nx: f32, ny: f32, y: f32) -> Vec3 {
     Vec3::new(wx, y, wz)
 }
 
+pub const MAX_RENDERED_DESKS: usize = 12;
+
+fn desk_mood_priority(mood: WorkerMood) -> u8 {
+    match mood {
+        WorkerMood::WaitingApproval => 0,
+        WorkerMood::ErrorSpark => 1,
+        WorkerMood::Typing | WorkerMood::Thinking => 2,
+        WorkerMood::Completed | WorkerMood::Napping => 3,
+    }
+}
+
 #[derive(Debug)]
 pub struct OfficeWorld {
     pub sky_phase: SkyPhase,
@@ -298,8 +309,17 @@ impl OfficeWorld {
         }
         self.residents = next_residents;
 
-        let mut next_desks = Vec::with_capacity(input.desks.len());
-        for desk in input.desks {
+        let mut input_desks = input.desks;
+        if input_desks.len() > MAX_RENDERED_DESKS {
+            let mut indexed: Vec<(usize, DeskInput)> =
+                input_desks.into_iter().enumerate().collect();
+            indexed.sort_by_key(|(idx, d)| (!d.is_selected, desk_mood_priority(d.mood), *idx));
+            indexed.truncate(MAX_RENDERED_DESKS);
+            input_desks = indexed.into_iter().map(|(_, d)| d).collect();
+        }
+
+        let mut next_desks = Vec::with_capacity(input_desks.len());
+        for desk in input_desks {
             let desk_world = floor_to_world(desk.desk_x, desk.desk_y, 0.0);
             let target_worker_world = floor_to_world(desk.worker_x, desk.worker_y, 0.0);
             let existing = self
@@ -596,5 +616,49 @@ mod tests {
         assert!(world.cat_happy_remaining < 3.2);
         assert!(world.dog_happy_remaining < 3.2);
         assert!(world.cafe_brew_remaining < 3.5);
+    }
+
+    #[test]
+    fn apply_input_caps_rendered_desks_by_priority() {
+        let mut world = OfficeWorld::default();
+        let mut desks = Vec::new();
+        for i in 0..40 {
+            let (mood, is_selected) = match i {
+                35 => (WorkerMood::Napping, true),
+                28 => (WorkerMood::WaitingApproval, false),
+                24 => (WorkerMood::ErrorSpark, false),
+                _ => (WorkerMood::Completed, false),
+            };
+            desks.push(DeskInput {
+                session_id: format!("s-{i}"),
+                label: format!("Session {i}"),
+                agent_kind: Some("claude".to_string()),
+                mood,
+                tool_kind: ToolKind::Edit,
+                bubble_text: None,
+                status_line: None,
+                context_fill: 0.25,
+                monitor_count: 1,
+                active_subagents: vec![],
+                desk_x: 0.5,
+                desk_y: 0.5,
+                worker_x: 0.5,
+                worker_y: 0.56,
+                is_selected,
+            });
+        }
+        world.apply_input(OfficeSceneInput {
+            desks,
+            ..Default::default()
+        });
+        assert_eq!(world.desks.len(), MAX_RENDERED_DESKS);
+        let ids: Vec<&str> = world
+            .desks
+            .iter()
+            .map(|d| d.data.session_id.as_str())
+            .collect();
+        assert!(ids.contains(&"s-35"));
+        assert!(ids.contains(&"s-28"));
+        assert!(ids.contains(&"s-24"));
     }
 }

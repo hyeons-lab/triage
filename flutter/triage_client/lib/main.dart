@@ -4437,7 +4437,16 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     if (idx != -1) {
       setState(_closeChatWorkspace);
       _selectSession(idx);
+      return;
     }
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(
+          'No Triage terminal attached for $sessionId (external or closed session).',
+        ),
+        duration: const Duration(seconds: 3),
+      ),
+    );
   }
 
   Future<void> _seedSessionSnippets(int generation) async {
@@ -8031,9 +8040,12 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
               onJumpToSession: _jumpToChatSession,
               activityStore: _agentActivityStore,
               sessionLabelsById: {
-                for (final s in _sessions)
+                for (final s in _sessions) ...{
                   if (s.remoteSessionId != null)
                     s.remoteSessionId!: s.displayTitle,
+                  if (s.sessionId != null && s.sessionId!.isNotEmpty)
+                    s.sessionId!: s.displayTitle,
+                },
               },
             )
           : currentSession == null

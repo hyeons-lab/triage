@@ -1148,12 +1148,12 @@ void main() {
       await tester.tap(find.text('Office'));
       await tester.pump();
       expect(store.value.viewMode, AgentActivityViewMode.office);
-      expect(find.text('Ambient On'), findsOneWidget);
+      expect(find.text('Scene'), findsOneWidget);
 
       await tester.tap(find.text('Feed'));
       await tester.pump();
       expect(store.value.viewMode, AgentActivityViewMode.feed);
-      expect(find.text('Ambient On'), findsNothing);
+      expect(find.text('Scene'), findsNothing);
     },
   );
 }

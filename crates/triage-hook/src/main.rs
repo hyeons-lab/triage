@@ -200,6 +200,20 @@ fn extract_cwd(val: &serde_json::Value) -> Option<String> {
 }
 
 fn extract_session_id(val: &serde_json::Value) -> SessionId {
+    let env_id = std::env::var(SESSION_ENV).ok();
+    extract_session_id_with_env(val, env_id.as_deref())
+}
+
+fn extract_session_id_with_env(val: &serde_json::Value, env_session_id: Option<&str>) -> SessionId {
+    // Prefer TRIAGE_SESSION_ID so agents running inside a Triage PTY map back
+    // to their terminal even when hook payloads carry the agent's own UUID.
+    if let Some(id) = env_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| SessionId::new(raw).ok())
+    {
+        return id;
+    }
     for key in [
         "session_id",
         "sessionId",
@@ -214,12 +228,6 @@ fn extract_session_id(val: &serde_json::Value) -> SessionId {
         {
             return id;
         }
-    }
-    if let Some(id) = std::env::var(SESSION_ENV)
-        .ok()
-        .and_then(|raw| SessionId::new(&raw).ok())
-    {
-        return id;
     }
     SessionId::default()
 }
@@ -2621,6 +2629,22 @@ mod tests {
     }
 
     #[test]
+    fn extract_session_id_prefers_env_over_payload_fields() {
+        let payload: serde_json::Value = serde_json::from_str(
+            r#"{
+                "session_id": "8547bc92-bc80-49cc-ae3c-d0179c801b57",
+                "conversationId": "740bbec5-51ea-4376-b23c-1d3abab6738f"
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            extract_session_id_with_env(&payload, Some("session-42")),
+            SessionId::new("session-42").unwrap()
+        );
+    }
+
+    #[test]
     fn extract_session_id_prefers_explicit_session_id_field() {
         let payload: serde_json::Value = serde_json::from_str(
             r#"{
@@ -2632,7 +2656,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            extract_session_id(&payload),
+            extract_session_id_with_env(&payload, None),
             SessionId::new("session-explicit-123").unwrap()
         );
     }
@@ -2648,7 +2672,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            extract_session_id(&payload),
+            extract_session_id_with_env(&payload, None),
             SessionId::new("session-camel-456").unwrap()
         );
     }
@@ -2663,7 +2687,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            extract_session_id(&payload),
+            extract_session_id_with_env(&payload, None),
             SessionId::new("session-conv-789").unwrap()
         );
     }
@@ -2671,6 +2695,14 @@ mod tests {
     #[test]
     fn extract_session_id_falls_back_to_environment_variable() {
         let payload: serde_json::Value = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            extract_session_id_with_env(&payload, Some("session-99")),
+            SessionId::new("session-99").unwrap()
+        );
+        assert_eq!(
+            extract_session_id_with_env(&payload, None),
+            SessionId::default()
+        );
         let extracted = extract_session_id(&payload);
         if let Ok(env_id) = std::env::var(SESSION_ENV)
             && let Ok(expected) = SessionId::new(env_id)
