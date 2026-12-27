@@ -808,13 +808,19 @@ mod windows_main {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
 
-        let mut gen_rx = state.gen_tx.subscribe();
-        let is_superseded = || {
+        fn is_output_superseded(
+            gen_rx: &watch::Receiver<u64>,
+            my_gen: u64,
+            state: &ShimState,
+            my_output_id: u64,
+        ) -> bool {
             *gen_rx.borrow() != my_gen
                 || state.active_output_id.load(Ordering::Acquire) != my_output_id
-        };
+        }
+
+        let mut gen_rx = state.gen_tx.subscribe();
         loop {
-            if is_superseded() {
+            if is_output_superseded(&gen_rx, my_gen, &state, my_output_id) {
                 let frame = encode_output_frame(&OutputFrame::Superseded);
                 let _ = write_frame(&mut pipe, &frame).await;
                 break;
@@ -877,7 +883,7 @@ mod windows_main {
             tokio::select! {
                 _ = state.output_notify.notified() => {}
                 res = gen_rx.changed() => {
-                    if res.is_err() || is_superseded() {
+                    if res.is_err() || is_output_superseded(&gen_rx, my_gen, &state, my_output_id) {
                         let frame = encode_output_frame(&OutputFrame::Superseded);
                         let _ = write_frame(&mut pipe, &frame).await;
                         break;
@@ -888,8 +894,8 @@ mod windows_main {
         }
 
         // Only clear output_attached if we are still the active generation and output connection.
-        if !is_superseded() {
-            let mut ring = state.ring.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ring = state.ring.lock().unwrap_or_else(|p| p.into_inner());
+        if !is_output_superseded(&gen_rx, my_gen, &state, my_output_id) {
             ring.output_attached = false;
             ring.detached_since = Some(Instant::now());
             *state
