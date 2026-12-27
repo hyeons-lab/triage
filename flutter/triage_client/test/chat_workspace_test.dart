@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/models/chat_models.dart';
+import 'package:triage_client/state/agent_activity_store.dart';
 import 'package:triage_client/widgets/chat_workspace.dart';
 
 void main() {
@@ -172,9 +174,11 @@ void main() {
       expect(sentBodies.last.broadcast, isTrue);
       expect(sentBodies.last.wake, isTrue);
 
-      // Signal chips forward exact exclusiveClaim flag.
-      await tester.tap(find.widgetWithText(ActionChip, '+claim').first);
-      await tester.pump();
+      // Tag menu forwards exact exclusiveClaim flag cleanly.
+      await tester.tap(find.text('Tag').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Claim task').last);
+      await tester.pumpAndSettle();
       expect(appliedSignals.last.signal, 'claim');
       expect(appliedSignals.last.exclusive, isTrue);
 
@@ -312,10 +316,10 @@ void main() {
         ),
       );
       expect(sendBtn.onPressed, isNull);
-      final ackChip = tester.widget<ActionChip>(
-        find.widgetWithText(ActionChip, '+ack'),
+      final tagBtn = tester.widget<PopupMenuButton<String>>(
+        find.byType(PopupMenuButton<String>).first,
       );
-      expect(ackChip.onPressed, isNull);
+      expect(tagBtn.enabled, isFalse);
     },
   );
 
@@ -812,30 +816,48 @@ void main() {
       );
       expect(newDmBtnAfter.onPressed, isNotNull);
 
-      // In-flight signal disables only that signal chip and blocks duplicate RPCs.
+      // In-flight signal disables only that menu option and blocks duplicate RPCs.
       signalCompleter = Completer<void>();
-      await tester.tap(find.widgetWithText(ActionChip, '+ack'));
+      await tester.tap(find.text('Tag'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Acknowledge'));
       await tester.pump();
-      final ackInFlight = tester.widget<ActionChip>(
-        find.widgetWithText(ActionChip, '+ack'),
+
+      await tester.tap(find.text('Tag'));
+      await tester.pumpAndSettle();
+      final ackMenuItem = tester.widget<PopupMenuItem<String>>(
+        find.ancestor(
+          of: find.text('Acknowledge'),
+          matching: find.byType(PopupMenuItem<String>),
+        ),
       );
-      final claimWhileAckInFlight = tester.widget<ActionChip>(
-        find.widgetWithText(ActionChip, '+claim'),
+      final claimMenuItem = tester.widget<PopupMenuItem<String>>(
+        find.ancestor(
+          of: find.text('Claim task'),
+          matching: find.byType(PopupMenuItem<String>),
+        ),
       );
-      expect(ackInFlight.onPressed, isNull);
-      expect(claimWhileAckInFlight.onPressed, isNotNull);
-      await tester.tap(
-        find.widgetWithText(ActionChip, '+ack'),
-        warnIfMissed: false,
-      );
+      expect(ackMenuItem.enabled, isFalse);
+      expect(claimMenuItem.enabled, isTrue);
+      await tester.tap(find.text('Acknowledge'), warnIfMissed: false);
       await tester.pump();
       expect(signalCount, 1);
+      Navigator.of(tester.element(find.text('Claim task'))).pop();
+      await tester.pumpAndSettle();
+
       signalCompleter.complete();
       await tester.pumpAndSettle();
-      final ackAfter = tester.widget<ActionChip>(
-        find.widgetWithText(ActionChip, '+ack'),
+      await tester.tap(find.text('Tag'));
+      await tester.pumpAndSettle();
+      final ackAfter = tester.widget<PopupMenuItem<String>>(
+        find.ancestor(
+          of: find.text('Acknowledge'),
+          matching: find.byType(PopupMenuItem<String>),
+        ),
       );
-      expect(ackAfter.onPressed, isNotNull);
+      expect(ackAfter.enabled, isTrue);
+      Navigator.of(tester.element(find.text('Acknowledge'))).pop();
+      await tester.pumpAndSettle();
 
       // Mid-draft @mention autocomplete replaces at the caret without disturbing trailing text.
       final mainComposer = tester.widget<TextField>(composerFinder);
@@ -991,6 +1013,135 @@ void main() {
       await tester.tap(find.byTooltip('New DM'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'ChatWorkspace renders #activity live feed, filters events, and dispatches jump-to-session effect',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+      final effects = <AgentActivityEffect>[];
+      final sub = store.effects.listen(effects.add);
+      addTearDown(sub.cancel);
+
+      store.dispatch(
+        AgentActivitySeeded(
+          events: const [
+            AgentActivityEventVm(
+              id: 10,
+              timestampMs: 1_700_000_000_000,
+              sessionId: 's1',
+              agentKind: 'claude',
+              kind: 'approval_requested',
+              toolName: 'Bash',
+              summary: 'Approval needed for Bash: rm -rf /tmp/x',
+              decision: 'ask',
+            ),
+            AgentActivityEventVm(
+              id: 11,
+              timestampMs: 1_700_000_001_000,
+              sessionId: 's2',
+              agentKind: 'antigravity',
+              kind: 'tool_use',
+              toolName: 'read_file',
+              summary: 'read_file: lib/main.dart',
+            ),
+          ],
+          telemetry: const [
+            SessionAgentTelemetryVm(
+              sessionId: 's1',
+              agentKind: 'claude',
+              model: 'claude-sonnet-4-5',
+              workState: 'waiting_approval',
+              currentTool: 'Bash',
+              activeSubagents: ['researcher'],
+              inputTokens: 12000,
+              outputTokens: 3000,
+              contextUsedTokens: 40000,
+              contextWindowTokens: 200000,
+              estimatedCostUsdMicros: 81000,
+              lastEventMs: 1_700_000_000_000,
+            ),
+          ],
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: ChatWorkspace(
+              connected: true,
+              channels: sampleChannels,
+              members: sampleMembers,
+              selectedChannelId: kActivityFeedChannelId,
+              messages: const [],
+              threadRootId: null,
+              threadMessages: const [],
+              searchResults: null,
+              searchQuery: null,
+              loading: false,
+              activityStore: store,
+              sessionLabelsById: const {
+                's1': 'triage / auth',
+                's2': 'triage / api',
+              },
+              onSelectChannel: (_) {},
+              onCreateChannel: (_, _) async {},
+              onOpenDm: (_) async {},
+              onSendMessage:
+                  (
+                    _, {
+                    threadRootId,
+                    alsoBroadcastToChannel = false,
+                    wake,
+                  }) async {},
+              onOpenThread: (_) {},
+              onCloseThread: () {},
+              onApplySignal: (_, _, {exclusiveClaim = false}) async {},
+              onSearch: (_) async {},
+              onClearSearch: () {},
+              onJumpToSession: (_) {},
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('Active Agents: '), findsOneWidget);
+      expect(find.text('Waiting Approval'), findsOneWidget);
+      expect(
+        find.text('Approval needed for Bash: rm -rf /tmp/x'),
+        findsOneWidget,
+      );
+      expect(find.text('read_file: lib/main.dart'), findsOneWidget);
+      expect(find.text('Review'), findsOneWidget);
+
+      // Filter to Approvals -> hides tool_use row.
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Approvals'));
+      await tester.pump();
+      expect(
+        find.text('Approval needed for Bash: rm -rf /tmp/x'),
+        findsOneWidget,
+      );
+      expect(find.text('read_file: lib/main.dart'), findsNothing);
+
+      // Clicking Review dispatches JumpToSessionEffect for s1.
+      await tester.tap(find.text('Review'));
+      await tester.pump();
+      expect(
+        effects.single,
+        isA<JumpToSessionEffect>().having(
+          (e) => e.sessionId,
+          'sessionId',
+          's1',
+        ),
+      );
     },
   );
 }

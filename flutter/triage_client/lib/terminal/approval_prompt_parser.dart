@@ -33,6 +33,8 @@ const List<String> _approvalPhrases = <String>[
   'do you want to continue',
   'do you want to run',
   'do you want to allow',
+  'grant requested permission',
+  'yes, grant permission',
   'allow once',
   'yes, allow',
   "yes, and don't ask again",
@@ -72,14 +74,25 @@ bool _isDestructiveOption(String body) {
 }
 
 String? _detectApprovalPhrase(List<String> tailRows) {
-  final recent = tailRows.length <= 6
+  final recent = tailRows.length <= 18
       ? tailRows
-      : tailRows.sublist(tailRows.length - 6);
+      : tailRows.sublist(tailRows.length - 18);
   for (final line in recent.reversed) {
     final lower = line.toLowerCase();
     for (final token in _yesNoTokens) {
       if (lower.contains(token)) return line;
     }
+  }
+  // Prefer prompt question lines over numbered option lines when both are visible.
+  for (final line in recent.reversed) {
+    if (_numberedOptionPattern.hasMatch(line)) continue;
+    final lower = line.toLowerCase();
+    for (final phrase in _approvalPhrases) {
+      if (lower.contains(phrase)) return line;
+    }
+  }
+  for (final line in recent.reversed) {
+    final lower = line.toLowerCase();
     for (final phrase in _approvalPhrases) {
       if (lower.contains(phrase)) return line;
     }
@@ -131,9 +144,9 @@ ApprovalPromptState? parseApprovalPrompt({
       .map((row) => row.trim())
       .where((row) => row.isNotEmpty)
       .toList();
-  final slice = tailRows.length <= 10
+  final slice = tailRows.length <= 18
       ? tailRows
-      : tailRows.sublist(tailRows.length - 10);
+      : tailRows.sublist(tailRows.length - 18);
 
   final trimmedReason = pendingApprovalReason?.trim();
   final detectedLine = _detectApprovalPhrase(slice);

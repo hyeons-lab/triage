@@ -1428,6 +1428,17 @@ pub trait SessionApi {
     ) -> Result<Vec<crate::chat::ChatMessage>> {
         anyhow::bail!("agent chat is not supported by this session API")
     }
+    /// List recent buffered agent activity events.
+    fn list_agent_activity(
+        &self,
+        _request: crate::activity::ListAgentActivityRequest,
+    ) -> Result<Vec<crate::activity::AgentActivityEvent>> {
+        Ok(Vec::new())
+    }
+    /// List live per-session agent telemetry snapshots.
+    fn list_agent_telemetry(&self) -> Result<Vec<crate::activity::SessionAgentTelemetry>> {
+        Ok(Vec::new())
+    }
 }
 
 impl<T: SessionApi + ?Sized> SessionApi for std::sync::Arc<T> {
@@ -1668,6 +1679,15 @@ impl<T: SessionApi + ?Sized> SessionApi for std::sync::Arc<T> {
         request: crate::chat::ChatSearchRequest,
     ) -> Result<Vec<crate::chat::ChatMessage>> {
         (**self).chat_search(request)
+    }
+    fn list_agent_activity(
+        &self,
+        request: crate::activity::ListAgentActivityRequest,
+    ) -> Result<Vec<crate::activity::AgentActivityEvent>> {
+        (**self).list_agent_activity(request)
+    }
+    fn list_agent_telemetry(&self) -> Result<Vec<crate::activity::SessionAgentTelemetry>> {
+        (**self).list_agent_telemetry()
     }
 }
 

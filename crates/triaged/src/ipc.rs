@@ -21,6 +21,9 @@ use anyhow::{Context, Result, anyhow, bail};
 #[cfg(unix)]
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use triage_core::activity::{
+    AgentActivityEvent, AgentHookEventReport, ListAgentActivityRequest, SessionAgentTelemetry,
+};
 use triage_core::chat::{
     ChatChannel, ChatCreateChannelRequest, ChatJoinLeaveChannelRequest, ChatListChannelsRequest,
     ChatMarkReadRequest, ChatMemberProfile, ChatMessage, ChatOpenDmRequest,
@@ -400,6 +403,18 @@ impl IpcClient {
             .unwrap_or_else(|error| JudgeVerdict::fallback(format!("daemon unreachable: {error}")))
     }
 
+    /// Reports a non-blocking lifecycle hook event to the daemon with a short timeout.
+    pub fn report_agent_hook_event(
+        &self,
+        report: AgentHookEventReport,
+        timeout: Duration,
+    ) -> Result<()> {
+        match self.round_trip_with_timeout(WireRequest::ReportAgentHookEvent(report), timeout)? {
+            WireSuccess::Unit => Ok(()),
+            other => bail!("unexpected report_agent_hook_event response: {other:?}"),
+        }
+    }
+
     /// Approves a pairing device code and returns the generated PIN.
     pub fn approve_pairing_device_code(&self, device_code: &str) -> Result<PairingPinInfo> {
         match self.round_trip(WireRequest::ApprovePairingDeviceCode {
@@ -412,6 +427,24 @@ impl IpcClient {
 
     fn round_trip(&self, request: WireRequest) -> Result<WireSuccess> {
         self.round_trip_with_extra_read_timeout(request, Duration::ZERO)
+    }
+
+    fn round_trip_with_timeout(
+        &self,
+        request: WireRequest,
+        timeout: Duration,
+    ) -> Result<WireSuccess> {
+        let mut stream = transport::connect(&self.socket_path)
+            .with_context(|| format!("connecting to {}", display_endpoint(&self.socket_path)))?;
+        if !timeout.is_zero() {
+            let _ = transport::set_read_timeout(&stream, Some(timeout));
+        }
+        write_json_line(&mut stream, &request).context("writing IPC request")?;
+        transport::finish_write(&stream).context("finishing IPC request")?;
+
+        let mut reader = BufReader::new(stream);
+        let response: WireResponse = read_json_line(&mut reader)?.context("reading response")?;
+        response.into_result()
     }
 
     fn round_trip_with_extra_read_timeout(
@@ -808,6 +841,23 @@ macro_rules! impl_wire_session_api_methods {
                 other => bail!("unexpected chat_search response: {other:?}"),
             }
         }
+
+        fn list_agent_activity(
+            &self,
+            request: ListAgentActivityRequest,
+        ) -> Result<Vec<AgentActivityEvent>> {
+            match self.round_trip_wire(WireRequest::ListAgentActivity(request), Duration::ZERO)? {
+                WireSuccess::AgentActivityEvents(events) => Ok(events),
+                other => bail!("unexpected list_agent_activity response: {other:?}"),
+            }
+        }
+
+        fn list_agent_telemetry(&self) -> Result<Vec<SessionAgentTelemetry>> {
+            match self.round_trip_wire(WireRequest::ListAgentTelemetry, Duration::ZERO)? {
+                WireSuccess::AgentTelemetry(telemetry) => Ok(telemetry),
+                other => bail!("unexpected list_agent_telemetry response: {other:?}"),
+            }
+        }
     };
 }
 
@@ -966,6 +1016,9 @@ enum WireRequest {
     ChatSignal(ChatSignalRequest),
     ChatMarkRead(ChatMarkReadRequest),
     ChatSearch(ChatSearchRequest),
+    ReportAgentHookEvent(AgentHookEventReport),
+    ListAgentActivity(ListAgentActivityRequest),
+    ListAgentTelemetry,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1025,6 +1078,8 @@ enum WireSuccess {
     ChatWaitResponse(ChatWaitResponse),
     ChatSignalResponse(ChatSignalResponse),
     ChatMessages(Vec<ChatMessage>),
+    AgentActivityEvents(Vec<AgentActivityEvent>),
+    AgentTelemetry(Vec<SessionAgentTelemetry>),
 }
 
 #[cfg(unix)]
@@ -2279,6 +2334,16 @@ fn handle_session_rpc_request(
         WireRequest::ChatSearch(request) => {
             manager.chat_search(request).map(WireSuccess::ChatMessages)
         }
+        WireRequest::ReportAgentHookEvent(report) => {
+            manager.report_agent_hook_event(report);
+            Ok(WireSuccess::Unit)
+        }
+        WireRequest::ListAgentActivity(request) => manager
+            .list_agent_activity(request)
+            .map(WireSuccess::AgentActivityEvents),
+        WireRequest::ListAgentTelemetry => manager
+            .list_agent_telemetry()
+            .map(WireSuccess::AgentTelemetry),
     }
 }
 

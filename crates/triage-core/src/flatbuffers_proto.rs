@@ -578,5 +578,12 @@ mod tests {
         assert_eq!(fb::ChatSearchRequestTable::VT_LIMIT, 18);
         assert_eq!(fb::ChatSearchRequestTable::VT_VIEWER, 20);
         assert_eq!(fb::ChatSearchRequestTable::VT_HAS_LIMIT, 22);
+
+        assert_eq!(fb::ClientRequestPayload::ListAgentActivityParams.0, 48);
+        assert_eq!(fb::ClientRequestPayload::ListAgentTelemetryParams.0, 49);
+        assert_eq!(fb::ServerResultPayload::ListAgentActivityResult.0, 32);
+        assert_eq!(fb::ServerResultPayload::ListAgentTelemetryResult.0, 33);
+        assert_eq!(fb::ServerMessagePayload::AgentActivityEventPayload.0, 16);
+        assert_eq!(fb::ServerMessagePayload::AgentTelemetryUpdatedPayload.0, 17);
     }
 }

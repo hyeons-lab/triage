@@ -68,6 +68,29 @@ impl AgentKind {
         }
     }
 
+    /// Stable snake_case wire representation matching serde serialization.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::Antigravity => "antigravity",
+            AgentKind::Muse => "muse",
+            AgentKind::Grok => "grok",
+        }
+    }
+
+    /// Parses a snake_case agent kind string.
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude_code" => Some(AgentKind::Claude),
+            "codex" => Some(AgentKind::Codex),
+            "antigravity" | "agy" => Some(AgentKind::Antigravity),
+            "muse" => Some(AgentKind::Muse),
+            "grok" => Some(AgentKind::Grok),
+            _ => None,
+        }
+    }
+
     /// Match a process executable file name (any case, `.exe` tolerated)
     /// against the known agent binaries.
     pub fn detect(exe_file_name: &str) -> Option<AgentKind> {

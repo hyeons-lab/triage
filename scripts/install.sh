@@ -102,26 +102,8 @@ echo "==> Verifying the installed daemon launches"
 
 echo
 echo "==> Configuring agent lifecycle hooks"
-HOOK_JSON=$(cat <<EOF
-{
-  "triage-approval-judge": {
-    "enabled": true,
-    "PreToolUse": [
-      {
-        "matcher": ".*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "$BIN_DIR/triage-hook",
-            "timeout": 15
-          }
-        ]
-      }
-    ]
-  }
-}
-EOF
-)
+HOOK_BIN="$BIN_DIR/triage-hook"
+LIFECYCLE_EVENTS=(PostToolUse UserPromptSubmit SubagentStart SubagentStop Stop Notification)
 
 # Locations discovered by Antigravity, Claude Code, and user-level agents:
 HOOK_DESTINATIONS=(
@@ -130,12 +112,105 @@ HOOK_DESTINATIONS=(
 )
 
 for hook_path in "${HOOK_DESTINATIONS[@]}"; do
-  if [[ ! -f "$hook_path" ]]; then
-    mkdir -p "$(dirname "$hook_path")"
-    echo "$HOOK_JSON" > "$hook_path"
+  mkdir -p "$(dirname "$hook_path")"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c "
+import json, os, sys
+path, cmd = sys.argv[1], sys.argv[2]
+events = sys.argv[3:]
+data = {}
+if os.path.exists(path):
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+if not isinstance(data, dict):
+    data = {}
+judge = data.setdefault('triage-approval-judge', {})
+if not isinstance(judge, dict):
+    judge = {}
+    data['triage-approval-judge'] = judge
+judge.setdefault('enabled', True)
+
+def ensure_event(mapping, event_name, desired_cmd, timeout_secs):
+    entries = mapping.get(event_name)
+    if not isinstance(entries, list):
+        entries = []
+    mapping[event_name] = entries
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get('hooks'), list):
+            for h in entry['hooks']:
+                if isinstance(h, dict) and 'triage-hook' in str(h.get('command', '')):
+                    h['command'] = desired_cmd
+                    return
+    entries.append({
+        'matcher': '.*',
+        'hooks': [{'type': 'command', 'command': desired_cmd, 'timeout': timeout_secs}]
+    })
+
+ensure_event(judge, 'PreToolUse', cmd, 15)
+for ev in events:
+    ensure_event(judge, ev, f'{cmd} --event {ev}', 5)
+
+tmp = path + '.tmp'
+with open(tmp, 'w', encoding='utf-8') as f:
+    json.dump(data, f, indent=2)
+    f.write('\n')
+os.replace(tmp, path)
+print('==> Configured lifecycle hooks in ' + path)
+" "$hook_path" "$HOOK_BIN" "${LIFECYCLE_EVENTS[@]}"
+  elif [[ ! -f "$hook_path" ]]; then
+    cat <<EOF > "$hook_path"
+{
+  "triage-approval-judge": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN", "timeout": 15}]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event PostToolUse", "timeout": 5}]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event UserPromptSubmit", "timeout": 5}]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event SubagentStart", "timeout": 5}]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event SubagentStop", "timeout": 5}]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event Stop", "timeout": 5}]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event Notification", "timeout": 5}]
+      }
+    ]
+  }
+}
+EOF
     echo "==> Created $hook_path"
-  else
-    echo "==> Existing $hook_path found (preserved)"
   fi
 done
 
@@ -149,6 +224,7 @@ if [[ -d "$MUSE_CONFIG_DIR" ]] || command -v muse >/dev/null 2>&1; then
 import json, os, sys
 path = sys.argv[1]
 cmd = sys.argv[2]
+events = sys.argv[3:]
 data = {}
 if os.path.exists(path):
     try:
@@ -162,32 +238,34 @@ hooks = data.setdefault('hooks', {})
 if not isinstance(hooks, dict):
     hooks = {}
     data['hooks'] = hooks
-pre = hooks.get('PreToolUse', [])
-if not isinstance(pre, list):
-    pre = []
-hooks['PreToolUse'] = pre
-has_hook = any(
-    isinstance(entry, dict)
-    and isinstance(entry.get('hooks'), list)
-    and any(
-        isinstance(h, dict)
-        and (h.get('command') == cmd or 'triage-hook' in str(h.get('command', '')))
-        for h in entry.get('hooks', [])
-    )
-    for entry in pre
-)
-if not has_hook:
-    pre.append({
+
+def ensure_event(mapping, event_name, desired_cmd, timeout_secs):
+    entries = mapping.get(event_name)
+    if not isinstance(entries, list):
+        entries = []
+    mapping[event_name] = entries
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get('hooks'), list):
+            for h in entry['hooks']:
+                if isinstance(h, dict) and 'triage-hook' in str(h.get('command', '')):
+                    h['command'] = desired_cmd
+                    return
+    entries.append({
         'matcher': '.*',
-        'hooks': [{'type': 'command', 'command': cmd, 'timeout': 15}]
+        'hooks': [{'type': 'command', 'command': desired_cmd, 'timeout': timeout_secs}]
     })
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(data, f, indent=2)
-        f.write('\n')
-    os.replace(tmp, path)
-    print('==> Configured Muse hooks in ' + path)
-" "$MUSE_SETTINGS" "$BIN_DIR/triage-hook"
+
+ensure_event(hooks, 'PreToolUse', cmd, 15)
+for ev in events:
+    ensure_event(hooks, ev, f'{cmd} --event {ev}', 5)
+
+tmp = path + '.tmp'
+with open(tmp, 'w', encoding='utf-8') as f:
+    json.dump(data, f, indent=2)
+    f.write('\n')
+os.replace(tmp, path)
+print('==> Configured Muse hooks in ' + path)
+" "$MUSE_SETTINGS" "$HOOK_BIN" "${LIFECYCLE_EVENTS[@]}"
   elif [[ ! -f "$MUSE_SETTINGS" ]]; then
     cat <<EOF > "$MUSE_SETTINGS"
 {
@@ -198,7 +276,7 @@ if not has_hook:
         "hooks": [
           {
             "type": "command",
-            "command": "$BIN_DIR/triage-hook",
+            "command": "$HOOK_BIN",
             "timeout": 15
           }
         ]

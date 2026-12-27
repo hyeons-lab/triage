@@ -3402,5 +3402,235 @@ void main() {
         });
       },
     );
+
+    test(
+      'listAgentActivity encodes ListAgentActivityParams and decodes ListAgentActivityResult',
+      () {
+        fakeAsync((async) {
+          final sink = RecordingWebSocketSink();
+          final channel = FakeWebSocketChannel(
+            sink: sink,
+            protocol: 'triage-flatbuffers',
+          );
+          final client = TriageWebSocketClient(
+            Uri.parse('ws://localhost/ws'),
+            channelFactory: (_) => channel,
+          );
+          client.connect();
+          async.flushMicrotasks();
+
+          List<Map<String, dynamic>>? events;
+          client
+              .listAgentActivity(
+                sessionId: 'sess-activity',
+                limit: 50,
+                afterId: 9,
+              )
+              .then((res) {
+                events = res;
+              });
+          async.flushMicrotasks();
+
+          final reqBytes = sink.sent.last as Uint8List;
+          final msg = fbs.ClientMessage(reqBytes);
+          expect(
+            msg.payloadType,
+            fbs.ClientRequestPayloadTypeId.ListAgentActivityParams,
+          );
+          final params = msg.payload as fbs.ListAgentActivityParams;
+          expect(params.sessionId, 'sess-activity');
+          expect(params.limit, 50);
+          expect(params.afterId, 9);
+
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
+              payload: fbs.ResponsePayloadObjectBuilder(
+                id: msg.id,
+                resultType:
+                    fbs.ServerResultPayloadTypeId.ListAgentActivityResult,
+                result: fbs.ListAgentActivityResultObjectBuilder(
+                  events: [
+                    fbs.AgentActivityEventTableObjectBuilder(
+                      id: 10,
+                      timestampMs: 5000,
+                      sessionId: 'sess-activity',
+                      hasAgentKind: true,
+                      agentKind: fbs.AgentKind.Antigravity,
+                      kind: 'judge_allow',
+                      toolName: 'update_steps',
+                      summary: 'Allowed update_steps',
+                      detail: 'read-only planner step update',
+                      decision: 'allow',
+                    ),
+                  ],
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+
+          expect(events, isNotNull);
+          expect(events!.single['id'], 10);
+          expect(events!.single['session_id'], 'sess-activity');
+          expect(events!.single['agent_kind'], 'antigravity');
+          expect(events!.single['kind'], 'judge_allow');
+          expect(events!.single['tool_name'], 'update_steps');
+          expect(events!.single['summary'], 'Allowed update_steps');
+          expect(events!.single['decision'], 'allow');
+        });
+      },
+    );
+
+    test(
+      'listAgentTelemetry encodes ListAgentTelemetryParams and decodes ListAgentTelemetryResult',
+      () {
+        fakeAsync((async) {
+          final sink = RecordingWebSocketSink();
+          final channel = FakeWebSocketChannel(
+            sink: sink,
+            protocol: 'triage-flatbuffers',
+          );
+          final client = TriageWebSocketClient(
+            Uri.parse('ws://localhost/ws'),
+            channelFactory: (_) => channel,
+          );
+          client.connect();
+          async.flushMicrotasks();
+
+          List<Map<String, dynamic>>? telemetry;
+          client.listAgentTelemetry().then((res) {
+            telemetry = res;
+          });
+          async.flushMicrotasks();
+
+          final reqBytes = sink.sent.last as Uint8List;
+          final msg = fbs.ClientMessage(reqBytes);
+          expect(
+            msg.payloadType,
+            fbs.ClientRequestPayloadTypeId.ListAgentTelemetryParams,
+          );
+
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType: fbs.ServerMessagePayloadTypeId.ResponsePayload,
+              payload: fbs.ResponsePayloadObjectBuilder(
+                id: msg.id,
+                resultType:
+                    fbs.ServerResultPayloadTypeId.ListAgentTelemetryResult,
+                result: fbs.ListAgentTelemetryResultObjectBuilder(
+                  telemetry: [
+                    fbs.SessionAgentTelemetryTableObjectBuilder(
+                      sessionId: 'sess-tel',
+                      hasAgentKind: true,
+                      agentKind: fbs.AgentKind.Claude,
+                      model: 'claude-sonnet-4-6',
+                      workState: 'thinking',
+                      currentTool: 'read_file',
+                      activeSubagents: const ['research-1'],
+                      inputTokens: 1200,
+                      outputTokens: 340,
+                      cacheReadTokens: 800,
+                      cacheCreationTokens: 100,
+                      contextUsedTokens: 2100,
+                      contextWindowTokens: 200000,
+                      estimatedCostUsdMicros: 9500,
+                      lastEventMs: 6000,
+                    ),
+                  ],
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+
+          expect(telemetry, isNotNull);
+          final row = telemetry!.single;
+          expect(row['session_id'], 'sess-tel');
+          expect(row['agent_kind'], 'claude');
+          expect(row['model'], 'claude-sonnet-4-6');
+          expect(row['work_state'], 'thinking');
+          expect(row['current_tool'], 'read_file');
+          expect(row['active_subagents'], ['research-1']);
+          expect(row['input_tokens'], 1200);
+          expect(row['output_tokens'], 340);
+          expect(row['context_used_tokens'], 2100);
+          expect(row['context_window_tokens'], 200000);
+          expect(row['estimated_cost_usd_micros'], 9500);
+        });
+      },
+    );
+
+    test(
+      'incoming AgentActivityEventPayload and AgentTelemetryUpdatedPayload emit client events',
+      () {
+        fakeAsync((async) {
+          final sink = RecordingWebSocketSink();
+          final channel = FakeWebSocketChannel(
+            sink: sink,
+            protocol: 'triage-flatbuffers',
+          );
+          final client = TriageWebSocketClient(
+            Uri.parse('ws://localhost/ws'),
+            channelFactory: (_) => channel,
+          );
+          final received = <Map<String, dynamic>>[];
+          final sub = client.events.listen(received.add);
+          client.connect();
+          async.flushMicrotasks();
+
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType:
+                  fbs.ServerMessagePayloadTypeId.AgentActivityEventPayload,
+              payload: fbs.AgentActivityEventPayloadObjectBuilder(
+                event: fbs.AgentActivityEventTableObjectBuilder(
+                  id: 77,
+                  timestampMs: 7000,
+                  sessionId: 'sess-live',
+                  hasAgentKind: true,
+                  agentKind: fbs.AgentKind.Codex,
+                  kind: 'subagent_spawn',
+                  summary: 'Spawned reviewer subagent',
+                  subagentName: 'reviewer',
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+
+          expect(received.last['type'], 'agent_activity_event');
+          final evt = received.last['event'] as Map<String, dynamic>;
+          expect(evt['id'], 77);
+          expect(evt['agent_kind'], 'codex');
+          expect(evt['subagent_name'], 'reviewer');
+
+          channel.addIncoming(
+            fbs.ServerMessageObjectBuilder(
+              payloadType:
+                  fbs.ServerMessagePayloadTypeId.AgentTelemetryUpdatedPayload,
+              payload: fbs.AgentTelemetryUpdatedPayloadObjectBuilder(
+                telemetry: fbs.SessionAgentTelemetryTableObjectBuilder(
+                  sessionId: 'sess-live',
+                  hasAgentKind: true,
+                  agentKind: fbs.AgentKind.Codex,
+                  workState: 'waiting_approval',
+                  pendingApprovalReason: 'Confirm rm command',
+                  lastEventMs: 7100,
+                ),
+              ),
+            ).toBytes(),
+          );
+          async.flushMicrotasks();
+
+          expect(received.last['type'], 'agent_telemetry_updated');
+          final tel = received.last['telemetry'] as Map<String, dynamic>;
+          expect(tel['session_id'], 'sess-live');
+          expect(tel['work_state'], 'waiting_approval');
+          expect(tel['pending_approval_reason'], 'Confirm rm command');
+          sub.cancel();
+        });
+      },
+    );
   });
 }

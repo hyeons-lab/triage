@@ -64,4 +64,35 @@ void main() {
       ('Esc', '\x1b'),
     ]);
   });
+
+  test('parses wrapped Antigravity Grant requested permission 6-option menu', () {
+    final prompt = parseApprovalPrompt(
+      pendingApproval: false,
+      visibleRows: const [
+        'Tool',
+        'Reason: tool update_steps is not judged tool:update_steps',
+        'Grant requested permission?',
+        '> 1. Yes, grant permission',
+        "2. Yes, and always grant permission for 'tool:update_steps' in this",
+        'conversation',
+        "3. Yes, and always grant permission for 'tool:update_steps' (Persist to",
+        'settings.json)',
+        '4. No, deny permission',
+        "5. No, and always deny permission for 'tool:update_steps' in this",
+        'conversation',
+        "6. No, and always deny permission for 'tool:update_steps' (Persist to",
+        'settings.json)',
+      ],
+    );
+    expect(prompt, isNotNull);
+    expect(prompt!.reason, 'Grant requested permission?');
+    expect(prompt.choices.map((c) => c.bytes).toList(), [
+      '1',
+      '2',
+      '3',
+      '4',
+      '\x1b',
+    ]);
+    expect(prompt.choices.first.label, '1. Yes, grant permission');
+  });
 }

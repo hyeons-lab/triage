@@ -6,11 +6,21 @@ void main() {
   // Pumps the bar and returns the list of byte sequences it emits through
   // onSend, plus counters of onToggleCtrl and onPaste taps.
   Future<
-    ({List<String> sent, int Function() ctrlToggles, int Function() pastes})
+    ({
+      List<String> sent,
+      int Function() ctrlToggles,
+      int Function() altToggles,
+      int Function() pastes,
+    })
   >
-  pumpBar(WidgetTester tester, {bool ctrlArmed = false}) async {
+  pumpBar(
+    WidgetTester tester, {
+    bool ctrlArmed = false,
+    bool altArmed = false,
+  }) async {
     final sent = <String>[];
-    var toggles = 0;
+    var ctrlToggles = 0;
+    var altToggles = 0;
     var pastes = 0;
     await tester.pumpWidget(
       MaterialApp(
@@ -19,15 +29,22 @@ void main() {
             alignment: Alignment.bottomCenter,
             child: TerminalAccessoryBar(
               onSend: sent.add,
-              onToggleCtrl: () => toggles++,
+              onToggleCtrl: () => ctrlToggles++,
+              onToggleAlt: () => altToggles++,
               onPaste: () => pastes++,
               ctrlArmed: ctrlArmed,
+              altArmed: altArmed,
             ),
           ),
         ),
       ),
     );
-    return (sent: sent, ctrlToggles: () => toggles, pastes: () => pastes);
+    return (
+      sent: sent,
+      ctrlToggles: () => ctrlToggles,
+      altToggles: () => altToggles,
+      pastes: () => pastes,
+    );
   }
 
   Future<void> tapKey(WidgetTester tester, String label) async {
@@ -125,5 +142,27 @@ void main() {
     await pumpBar(tester);
     expect(find.text('kbd'), findsNothing);
     expect(find.text('esc'), findsOneWidget);
+  });
+
+  Color altKeyColor(WidgetTester tester) {
+    final container = tester.widget<Container>(
+      find
+          .ancestor(of: find.text('alt'), matching: find.byType(Container))
+          .first,
+    );
+    return (container.decoration as BoxDecoration).color!;
+  }
+
+  testWidgets('alt reports through onToggleAlt and highlights while armed', (
+    tester,
+  ) async {
+    final bar = await pumpBar(tester, altArmed: false);
+    expect(altKeyColor(tester), const Color(0xff232c2f));
+    await tapKey(tester, 'alt');
+    expect(bar.altToggles(), 1);
+    expect(bar.sent, isEmpty);
+
+    await pumpBar(tester, altArmed: true);
+    expect(altKeyColor(tester), const Color(0xff2b6a63));
   });
 }

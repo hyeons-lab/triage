@@ -115,6 +115,14 @@ pub fn is_read_only_tool(raw: &str) -> bool {
         "list_communities",
         "refactor_tool",
         "refactortool",
+        "update_steps",
+        "updatesteps",
+        "update_plan",
+        "updateplan",
+        "todo_write",
+        "todowrite",
+        "task_boundary",
+        "taskboundary",
     ];
     tool_list_matches(name, READ_ONLY_TOOLS)
 }
@@ -4276,6 +4284,25 @@ mod tests {
         assert!(is_read_only_tool("artifact"));
         assert!(is_read_only_tool("ask_user_question"));
         assert!(is_read_only_tool("askuserquestion"));
+        assert!(is_read_only_tool("update_steps"));
+        assert!(is_read_only_tool("tool:update_steps"));
+        assert!(is_read_only_tool("default_api:update_steps"));
+        assert!(is_read_only_tool("todo_write"));
+        let rules = JudgeRules::new(&JudgeConfig::default());
+        for tool in [
+            "update_steps",
+            "tool:update_steps",
+            "default_api:update_steps",
+        ] {
+            let verdict = rules.evaluate(&JudgeRequest {
+                session_id: crate::session::SessionId::default(),
+                tool_name: tool.to_string(),
+                command_line: None,
+                path: None,
+                cwd: None,
+            });
+            assert_eq!(verdict.map(|v| v.decision), Some(JudgeDecision::Allow));
+        }
     }
 
     #[test]

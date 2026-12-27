@@ -1,5 +1,9 @@
 use crate::{ClientMessage, ClientRequest, ServerMessage, ServerResult, SubscriptionId};
 use flatbuffers::FlatBufferBuilder;
+use triage_core::activity::{
+    AgentActivityEvent, AgentActivityKind, AgentWorkState, ListAgentActivityRequest,
+    SessionAgentTelemetry,
+};
 use triage_core::agent::AgentKind;
 use triage_core::chat::{
     CHAT_HANDLE_MAX_LEN, CHAT_MESSAGE_MAX_BODY_LEN, CHAT_ROLE_MAX_LEN, CHAT_SEARCH_QUERY_MAX_LEN,
@@ -946,6 +950,29 @@ pub fn parse_client_message(
                 },
             }
         }
+        fb::ClientRequestPayload::ListAgentActivityParams => {
+            let req = msg.payload_as_list_agent_activity_params().ok_or_else(|| {
+                crate::ProtocolError::new(
+                    "invalid_flatbuffer",
+                    "ListAgentActivityParams payload is missing",
+                )
+            })?;
+            let session_id =
+                match req.session_id() {
+                    Some(raw) if !raw.is_empty() => Some(SessionId::new(raw).map_err(|e| {
+                        crate::ProtocolError::new("invalid_session_id", e.to_string())
+                    })?),
+                    _ => None,
+                };
+            ClientRequest::ListAgentActivity {
+                request: ListAgentActivityRequest {
+                    session_id,
+                    limit: req.has_limit().then(|| req.limit() as usize),
+                    after_id: req.has_after_id().then(|| req.after_id()),
+                },
+            }
+        }
+        fb::ClientRequestPayload::ListAgentTelemetryParams => ClientRequest::ListAgentTelemetry,
         _ => {
             return Err(crate::ProtocolError::new(
                 "unsupported_payload",
@@ -1733,6 +1760,34 @@ pub fn build_client_message<'a>(
                 req.as_union_value(),
             )
         }
+        ClientRequest::ListAgentActivity { request } => {
+            let session_id = request
+                .session_id
+                .as_ref()
+                .map(|id| builder.create_string(id.as_str()));
+            let req = fb::ListAgentActivityParams::create(
+                builder,
+                &fb::ListAgentActivityParamsArgs {
+                    session_id,
+                    has_limit: request.limit.is_some(),
+                    limit: request.limit.unwrap_or(0).min(u32::MAX as usize) as u32,
+                    has_after_id: request.after_id.is_some(),
+                    after_id: request.after_id.unwrap_or(0),
+                },
+            );
+            (
+                fb::ClientRequestPayload::ListAgentActivityParams,
+                req.as_union_value(),
+            )
+        }
+        ClientRequest::ListAgentTelemetry => {
+            let req =
+                fb::ListAgentTelemetryParams::create(builder, &fb::ListAgentTelemetryParamsArgs {});
+            (
+                fb::ClientRequestPayload::ListAgentTelemetryParams,
+                req.as_union_value(),
+            )
+        }
     };
 
     fb::ClientMessage::create(
@@ -2356,6 +2411,40 @@ pub fn build_server_message<'a>(
                         r.as_union_value(),
                     )
                 }
+                ServerResult::AgentActivity { events } => {
+                    let event_offsets: Vec<_> = events
+                        .iter()
+                        .map(|e| build_agent_activity_event(builder, e))
+                        .collect();
+                    let events_vec = builder.create_vector(&event_offsets);
+                    let r = fb::ListAgentActivityResult::create(
+                        builder,
+                        &fb::ListAgentActivityResultArgs {
+                            events: Some(events_vec),
+                        },
+                    );
+                    (
+                        fb::ServerResultPayload::ListAgentActivityResult,
+                        r.as_union_value(),
+                    )
+                }
+                ServerResult::AgentTelemetry { telemetry } => {
+                    let telemetry_offsets: Vec<_> = telemetry
+                        .iter()
+                        .map(|t| build_session_agent_telemetry(builder, t))
+                        .collect();
+                    let telemetry_vec = builder.create_vector(&telemetry_offsets);
+                    let r = fb::ListAgentTelemetryResult::create(
+                        builder,
+                        &fb::ListAgentTelemetryResultArgs {
+                            telemetry: Some(telemetry_vec),
+                        },
+                    );
+                    (
+                        fb::ServerResultPayload::ListAgentTelemetryResult,
+                        r.as_union_value(),
+                    )
+                }
             };
 
             let res_payload = fb::ResponsePayload::create(
@@ -2738,6 +2827,30 @@ pub fn build_server_message<'a>(
                 payload.as_union_value(),
             )
         }
+        ServerMessage::AgentActivityEvent { event } => {
+            let event = build_agent_activity_event(builder, event);
+            let payload = fb::AgentActivityEventPayload::create(
+                builder,
+                &fb::AgentActivityEventPayloadArgs { event: Some(event) },
+            );
+            (
+                fb::ServerMessagePayload::AgentActivityEventPayload,
+                payload.as_union_value(),
+            )
+        }
+        ServerMessage::AgentTelemetryUpdated { telemetry } => {
+            let telemetry = build_session_agent_telemetry(builder, telemetry);
+            let payload = fb::AgentTelemetryUpdatedPayload::create(
+                builder,
+                &fb::AgentTelemetryUpdatedPayloadArgs {
+                    telemetry: Some(telemetry),
+                },
+            );
+            (
+                fb::ServerMessagePayload::AgentTelemetryUpdatedPayload,
+                payload.as_union_value(),
+            )
+        }
     };
 
     fb::ServerMessage::create(
@@ -2842,6 +2955,8 @@ pub enum ServerResultBorrowed<'a> {
     ChatReadMessages(triage_core::chat::ChatReadMessagesResponse),
     ChatSignal(triage_core::chat::ChatSignalResponse),
     ChatMessages(Vec<ChatMessage>),
+    AgentActivity(Vec<AgentActivityEvent>),
+    AgentTelemetry(Vec<SessionAgentTelemetry>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2939,6 +3054,8 @@ pub enum ServerMessageBorrowed<'a> {
     ChatMessagePosted(ChatMessage),
     ChatMessageUpdated(ChatMessage),
     ChatChannelUpdated(ChatChannel),
+    AgentActivityEvent(AgentActivityEvent),
+    AgentTelemetryUpdated(SessionAgentTelemetry),
 }
 
 pub fn parse_fb_server_message_borrowed<'a>(
@@ -3294,6 +3411,38 @@ pub fn parse_fb_server_message_borrowed<'a>(
                     }
                     ServerResultBorrowed::ChatMessages(messages)
                 }
+                fb::ServerResultPayload::ListAgentActivityResult => {
+                    let r = resp.result_as_list_agent_activity_result().ok_or_else(|| {
+                        crate::ProtocolError::new(
+                            "invalid_flatbuffer",
+                            "missing list agent activity result",
+                        )
+                    })?;
+                    let mut events = Vec::new();
+                    if let Some(vec) = r.events() {
+                        for item in vec.iter() {
+                            events.push(parse_fb_agent_activity_event(item)?);
+                        }
+                    }
+                    ServerResultBorrowed::AgentActivity(events)
+                }
+                fb::ServerResultPayload::ListAgentTelemetryResult => {
+                    let r = resp
+                        .result_as_list_agent_telemetry_result()
+                        .ok_or_else(|| {
+                            crate::ProtocolError::new(
+                                "invalid_flatbuffer",
+                                "missing list agent telemetry result",
+                            )
+                        })?;
+                    let mut telemetry = Vec::new();
+                    if let Some(vec) = r.telemetry() {
+                        for item in vec.iter() {
+                            telemetry.push(parse_fb_session_agent_telemetry(item)?);
+                        }
+                    }
+                    ServerResultBorrowed::AgentTelemetry(telemetry)
+                }
                 _ => {
                     return Err(crate::ProtocolError::new(
                         "invalid_flatbuffer",
@@ -3593,6 +3742,38 @@ pub fn parse_fb_server_message_borrowed<'a>(
             })?;
             Ok(ServerMessageBorrowed::ChatChannelUpdated(
                 parse_fb_chat_channel(ch)?,
+            ))
+        }
+        fb::ServerMessagePayload::AgentActivityEventPayload => {
+            let payload = root
+                .payload_as_agent_activity_event_payload()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "missing agent activity event payload",
+                    )
+                })?;
+            let event = payload
+                .event()
+                .ok_or_else(|| crate::ProtocolError::new("invalid_flatbuffer", "missing event"))?;
+            Ok(ServerMessageBorrowed::AgentActivityEvent(
+                parse_fb_agent_activity_event(event)?,
+            ))
+        }
+        fb::ServerMessagePayload::AgentTelemetryUpdatedPayload => {
+            let payload = root
+                .payload_as_agent_telemetry_updated_payload()
+                .ok_or_else(|| {
+                    crate::ProtocolError::new(
+                        "invalid_flatbuffer",
+                        "missing agent telemetry updated payload",
+                    )
+                })?;
+            let telemetry = payload.telemetry().ok_or_else(|| {
+                crate::ProtocolError::new("invalid_flatbuffer", "missing telemetry")
+            })?;
+            Ok(ServerMessageBorrowed::AgentTelemetryUpdated(
+                parse_fb_session_agent_telemetry(telemetry)?,
             ))
         }
         _ => Err(crate::ProtocolError::new(
@@ -4142,5 +4323,147 @@ fn parse_fb_chat_message(
             .has_latest_reply_at_ms()
             .then(|| table.latest_reply_at_ms()),
         created_at_ms: table.created_at_ms(),
+    })
+}
+
+fn build_agent_activity_event<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    event: &AgentActivityEvent,
+) -> flatbuffers::WIPOffset<fb::AgentActivityEventTable<'a>> {
+    let session_id = builder.create_string(event.session_id.as_str());
+    let kind = builder.create_string(event.kind.as_str());
+    let tool_name = event.tool_name.as_ref().map(|s| builder.create_string(s));
+    let summary = builder.create_string(&event.summary);
+    let detail = event.detail.as_ref().map(|s| builder.create_string(s));
+    let decision = event.decision.as_ref().map(|s| builder.create_string(s));
+    let subagent_name = event
+        .subagent_name
+        .as_ref()
+        .map(|s| builder.create_string(s));
+    fb::AgentActivityEventTable::create(
+        builder,
+        &fb::AgentActivityEventTableArgs {
+            id: event.id,
+            timestamp_ms: event.timestamp_ms,
+            session_id: Some(session_id),
+            has_agent_kind: event.agent_kind.is_some(),
+            agent_kind: event
+                .agent_kind
+                .map(agent_kind_to_fb)
+                .unwrap_or(fb::AgentKind::Claude),
+            kind: Some(kind),
+            tool_name,
+            summary: Some(summary),
+            detail,
+            decision,
+            subagent_name,
+        },
+    )
+}
+
+fn parse_fb_agent_activity_event(
+    table: fb::AgentActivityEventTable<'_>,
+) -> Result<AgentActivityEvent, crate::ProtocolError> {
+    let raw_sid = table
+        .session_id()
+        .ok_or_else(|| crate::ProtocolError::new("missing_field", "session_id is missing"))?;
+    let session_id = SessionId::new(raw_sid)
+        .map_err(|e| crate::ProtocolError::new("invalid_session_id", e.to_string()))?;
+    let kind = table
+        .kind()
+        .and_then(AgentActivityKind::parse_str)
+        .unwrap_or(AgentActivityKind::Notification);
+    Ok(AgentActivityEvent {
+        id: table.id(),
+        timestamp_ms: table.timestamp_ms(),
+        session_id,
+        agent_kind: if table.has_agent_kind() {
+            agent_kind_from_fb(table.agent_kind())
+        } else {
+            None
+        },
+        kind,
+        tool_name: table.tool_name().map(str::to_string),
+        summary: table.summary().unwrap_or("").to_string(),
+        detail: table.detail().map(str::to_string),
+        decision: table.decision().map(str::to_string),
+        subagent_name: table.subagent_name().map(str::to_string),
+    })
+}
+
+fn build_session_agent_telemetry<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    telemetry: &SessionAgentTelemetry,
+) -> flatbuffers::WIPOffset<fb::SessionAgentTelemetryTable<'a>> {
+    let session_id = builder.create_string(telemetry.session_id.as_str());
+    let model = telemetry.model.as_ref().map(|s| builder.create_string(s));
+    let work_state = builder.create_string(telemetry.work_state.as_str());
+    let current_tool = telemetry
+        .current_tool
+        .as_ref()
+        .map(|s| builder.create_string(s));
+    let active_subagents = build_fb_string_vec(builder, &telemetry.active_subagents);
+    let pending_approval_reason = telemetry
+        .pending_approval_reason
+        .as_ref()
+        .map(|s| builder.create_string(s));
+    fb::SessionAgentTelemetryTable::create(
+        builder,
+        &fb::SessionAgentTelemetryTableArgs {
+            session_id: Some(session_id),
+            has_agent_kind: telemetry.agent_kind.is_some(),
+            agent_kind: telemetry
+                .agent_kind
+                .map(agent_kind_to_fb)
+                .unwrap_or(fb::AgentKind::Claude),
+            model,
+            work_state: Some(work_state),
+            current_tool,
+            active_subagents: Some(active_subagents),
+            input_tokens: telemetry.input_tokens,
+            output_tokens: telemetry.output_tokens,
+            cache_read_tokens: telemetry.cache_read_tokens,
+            cache_creation_tokens: telemetry.cache_creation_tokens,
+            context_used_tokens: telemetry.context_used_tokens,
+            context_window_tokens: telemetry.context_window_tokens,
+            estimated_cost_usd_micros: telemetry.estimated_cost_usd_micros,
+            pending_approval_reason,
+            last_event_ms: telemetry.last_event_ms,
+        },
+    )
+}
+
+fn parse_fb_session_agent_telemetry(
+    table: fb::SessionAgentTelemetryTable<'_>,
+) -> Result<SessionAgentTelemetry, crate::ProtocolError> {
+    let raw_sid = table
+        .session_id()
+        .ok_or_else(|| crate::ProtocolError::new("missing_field", "session_id is missing"))?;
+    let session_id = SessionId::new(raw_sid)
+        .map_err(|e| crate::ProtocolError::new("invalid_session_id", e.to_string()))?;
+    let work_state = table
+        .work_state()
+        .and_then(AgentWorkState::parse_str)
+        .unwrap_or_default();
+    Ok(SessionAgentTelemetry {
+        session_id,
+        agent_kind: if table.has_agent_kind() {
+            agent_kind_from_fb(table.agent_kind())
+        } else {
+            None
+        },
+        model: table.model().map(str::to_string),
+        work_state,
+        current_tool: table.current_tool().map(str::to_string),
+        active_subagents: parse_fb_string_vec(table.active_subagents(), "active_subagents")?,
+        input_tokens: table.input_tokens(),
+        output_tokens: table.output_tokens(),
+        cache_read_tokens: table.cache_read_tokens(),
+        cache_creation_tokens: table.cache_creation_tokens(),
+        context_used_tokens: table.context_used_tokens(),
+        context_window_tokens: table.context_window_tokens(),
+        estimated_cost_usd_micros: table.estimated_cost_usd_micros(),
+        pending_approval_reason: table.pending_approval_reason().map(str::to_string),
+        last_event_ms: table.last_event_ms(),
     })
 }
