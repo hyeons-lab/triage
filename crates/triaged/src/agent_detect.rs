@@ -1349,12 +1349,11 @@ pub(crate) fn is_path_safe_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// Transcript path derived from an argv-carried conversation id. Only
-/// Claude's store is deterministic from the id (so argv observations
-/// still get a staleness-checkable path), and only path-safe ids derive
-/// one: the id comes straight from argv, so a hostile or display-name id
-/// must never escape the project directory. The id itself is still kept
-/// for resume argv.
+/// Transcript path derived from an argv-carried conversation id. Claude and
+/// Antigravity have deterministic stores from the id (so argv observations get a
+/// staleness-checkable path), and only path-safe ids derive one: the id comes
+/// straight from argv, so a hostile or display-name id must never escape the
+/// store directory. The id itself is still kept for resume argv.
 fn argv_transcript_path(
     kind: AgentKind,
     id: &str,

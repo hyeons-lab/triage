@@ -59,6 +59,29 @@ enum ControlCmd {
     Shutdown,
 }
 
+struct OutputStop {
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl OutputStop {
+    fn new() -> Arc<Self> {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Arc::new(Self { tx })
+    }
+
+    fn trigger(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+}
+
 /// Shared handle retained by `ActorState` for handover extraction, Phase-3
 /// detach, and Phase-2 abort revocation.
 pub(crate) struct WindowsShimHandle {
@@ -73,7 +96,8 @@ pub(crate) struct WindowsShimHandle {
     exited_code: Mutex<Option<u32>>,
     ctrl_tx: Mutex<Option<mpsc::Sender<ControlCmd>>>,
     out_tx: Mutex<Option<mpsc::SyncSender<OutputEvent>>>,
-    output_stop: Mutex<Arc<AtomicBool>>,
+    output_stop: Mutex<Arc<OutputStop>>,
+    output_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     detached: AtomicBool,
 }
 
@@ -121,16 +145,31 @@ impl WindowsShimHandle {
         self.detached.load(Ordering::Acquire)
     }
 
-    /// Tell the shim the daemon is detaching cleanly at `acked_offset` without
-    /// terminating the child process.
-    pub(crate) fn detach_and_ack(&self, acked_offset: u64) -> Result<()> {
-        if self.detached.swap(true, Ordering::AcqRel) {
-            return Ok(());
-        }
+    /// Stop the background shim output stream and join `output_worker` so all
+    /// already-buffered bytes flush cleanly through `ShimPtyReader` before sampling
+    /// `last_output_offset`.
+    pub(crate) fn stop_output_stream(&self) {
         self.output_stop
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .store(true, Ordering::Release);
+            .trigger();
+        let _ = self.out_tx.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(handle) = self
+            .output_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    /// Notify the shim that the daemon is detaching cleanly at `acked_offset` and
+    /// close the control worker without terminating the child process.
+    pub(crate) fn send_detach_and_close_control(&self, acked_offset: u64) -> Result<()> {
+        if self.detached.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         let res = self.send_control(ControlRequest::Detach { acked_offset }, SHIM_RPC_TIMEOUT);
         if let Some(tx) = self
             .ctrl_tx
@@ -140,7 +179,6 @@ impl WindowsShimHandle {
         {
             let _ = tx.send(ControlCmd::Shutdown);
         }
-        let _ = self.out_tx.lock().unwrap_or_else(|p| p.into_inner()).take();
         match res? {
             ControlResponse::Ok => Ok(()),
             ControlResponse::Err(msg) => bail!("shim detach failed: {msg}"),
@@ -166,18 +204,27 @@ impl WindowsShimHandle {
             ControlResponse::Err(msg) => bail!("shim revoke_handover failed: {msg}"),
             other => bail!("unexpected revoke_handover response: {other:?}"),
         }
-        // Old control and output tasks are invalidated by RevokeHandover; reconnect both
-        // immediately so the live actor keeps streaming without observing EOF.
-        let (new_ctrl_tx, _status) =
-            connect_control_worker(&self.pipe_name, new_token, new_generation)?;
-        let resume_from = self.received_offset.load(Ordering::Acquire);
+        // Old control and output tasks are invalidated by RevokeHandover; stop and
+        // join the old output worker BEFORE sampling received_offset so the new
+        // worker never duplicates bytes.
         let old_stop = {
             let mut guard = self.output_stop.lock().unwrap_or_else(|p| p.into_inner());
             let prev = Arc::clone(&guard);
-            *guard = Arc::new(AtomicBool::new(false));
+            *guard = OutputStop::new();
             prev
         };
-        old_stop.store(true, Ordering::Release);
+        old_stop.trigger();
+        if let Some(old_worker) = self
+            .output_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = old_worker.join();
+        }
+        let resume_from = self.received_offset.load(Ordering::Acquire);
+        let (new_ctrl_tx, _status) =
+            connect_control_worker(&self.pipe_name, new_token, new_generation)?;
         let new_stop = Arc::clone(&self.output_stop.lock().unwrap_or_else(|p| p.into_inner()));
         let out_tx_opt = self
             .out_tx
@@ -185,7 +232,7 @@ impl WindowsShimHandle {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(out_tx) = out_tx_opt {
-            spawn_output_worker(
+            let worker = spawn_output_worker(
                 self.pipe_name.clone(),
                 new_token,
                 new_generation,
@@ -194,6 +241,7 @@ impl WindowsShimHandle {
                 out_tx,
                 new_stop,
             )?;
+            *self.output_worker.lock().unwrap_or_else(|p| p.into_inner()) = Some(worker);
         }
         *self.auth_token.lock().unwrap_or_else(|p| p.into_inner()) = new_token;
         self.generation.store(new_generation, Ordering::Release);
@@ -355,6 +403,40 @@ fn connect_control_worker(
     Ok((cmd_tx, ack))
 }
 
+fn is_shim_process_alive(
+    shim_pid: u32,
+    expected_identity: Option<HandoverProcessIdentity>,
+) -> bool {
+    let Some(current) = process_birth_identity(shim_pid) else {
+        return false;
+    };
+    expected_identity.is_none_or(|expected| current == expected.started_at)
+}
+
+async fn send_output_event(
+    out_tx: &mpsc::SyncSender<OutputEvent>,
+    mut event: OutputEvent,
+    stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    loop {
+        if *stop_rx.borrow() {
+            return false;
+        }
+        match out_tx.try_send(event) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                event = returned;
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|&stopped| stopped) => return false,
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+        }
+    }
+}
+
 fn spawn_output_worker(
     pipe_name: String,
     auth_token: [u8; 32],
@@ -362,10 +444,10 @@ fn spawn_output_worker(
     resume: ResumeMode,
     handle: Arc<WindowsShimHandle>,
     out_tx: mpsc::SyncSender<OutputEvent>,
-    stop: Arc<AtomicBool>,
-) -> Result<()> {
+    stop: Arc<OutputStop>,
+) -> Result<std::thread::JoinHandle<()>> {
     let (ready_tx, ready_rx) = mpsc::channel();
-    std::thread::Builder::new()
+    let join_handle = std::thread::Builder::new()
         .name(format!("triage-shim-out-{generation}"))
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
@@ -425,19 +507,30 @@ fn spawn_output_worker(
                 }
                 let _ = ready_tx.send(Ok(()));
 
-                while !stop.load(Ordering::Acquire) {
-                    let payload = match read_frame(&mut pipe).await {
-                        Ok(Some(bytes)) => bytes,
-                        Ok(None) | Err(_) => break,
+                let mut stop_rx = stop.subscribe();
+                while !stop.is_stopped() {
+                    let payload = tokio::select! {
+                        biased;
+                        _ = stop_rx.wait_for(|&stopped| stopped) => break,
+                        res = read_frame(&mut pipe) => match res {
+                            Ok(Some(bytes)) => bytes,
+                            Ok(None) | Err(_) => break,
+                        },
                     };
+                    if stop.is_stopped() {
+                        break;
+                    }
                     let Ok(frame) = decode_output_frame(&payload) else {
                         break;
                     };
                     match frame {
                         OutputFrame::Data { end_offset, bytes } => {
-                            if out_tx
-                                .send(OutputEvent::Data { end_offset, bytes })
-                                .is_err()
+                            if !send_output_event(
+                                &out_tx,
+                                OutputEvent::Data { end_offset, bytes },
+                                &mut stop_rx,
+                            )
+                            .await
                             {
                                 break;
                             }
@@ -455,12 +548,15 @@ fn spawn_output_worker(
                                 next_offset,
                                 "shim output ring buffer dropped bytes while detached"
                             );
-                            if out_tx
-                                .send(OutputEvent::Data {
+                            if !send_output_event(
+                                &out_tx,
+                                OutputEvent::Data {
                                     end_offset: next_offset,
                                     bytes: GAP_RESET_BYTES.to_vec(),
-                                })
-                                .is_err()
+                                },
+                                &mut stop_rx,
+                            )
+                            .await
                             {
                                 break;
                             }
@@ -482,7 +578,8 @@ fn spawn_output_worker(
 
     ready_rx
         .recv_timeout(SHIM_CONNECT_TIMEOUT.saturating_add(Duration::from_secs(2)))
-        .map_err(|_| anyhow!("shim output worker failed to initialize"))?
+        .map_err(|_| anyhow!("shim output worker failed to initialize"))??;
+    Ok(join_handle)
 }
 
 enum OutputEvent {
@@ -599,7 +696,7 @@ pub(crate) fn spawn_shim_pty(
     let generation = 1u64;
     let (ctrl_tx, _ack) = connect_control_worker(&pipe_name, auth_token, generation)?;
     let (out_tx, out_rx) = mpsc::sync_channel::<OutputEvent>(128);
-    let output_stop = Arc::new(AtomicBool::new(false));
+    let output_stop = OutputStop::new();
     let handle = Arc::new(WindowsShimHandle {
         pipe_name: pipe_name.clone(),
         shim_pid,
@@ -613,10 +710,11 @@ pub(crate) fn spawn_shim_pty(
         ctrl_tx: Mutex::new(Some(ctrl_tx)),
         out_tx: Mutex::new(Some(out_tx.clone())),
         output_stop: Mutex::new(Arc::clone(&output_stop)),
+        output_worker: Mutex::new(None),
         detached: AtomicBool::new(false),
     });
 
-    spawn_output_worker(
+    let worker = spawn_output_worker(
         pipe_name,
         auth_token,
         generation,
@@ -625,6 +723,10 @@ pub(crate) fn spawn_shim_pty(
         out_tx,
         output_stop,
     )?;
+    *handle
+        .output_worker
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(worker);
 
     let master = Box::new(ShimMasterPty {
         handle: Arc::clone(&handle),
@@ -697,7 +799,7 @@ pub(crate) fn adopt_shim_pty(
         ResumeMode::FromLastDetached | ResumeMode::FromLastDelivered => info.last_output_offset,
     };
     let (out_tx, out_rx) = mpsc::sync_channel::<OutputEvent>(128);
-    let output_stop = Arc::new(AtomicBool::new(false));
+    let output_stop = OutputStop::new();
     let handle = Arc::new(WindowsShimHandle {
         pipe_name: info.pipe_name.clone(),
         shim_pid: info.shim_pid,
@@ -711,10 +813,11 @@ pub(crate) fn adopt_shim_pty(
         ctrl_tx: Mutex::new(Some(ctrl_tx)),
         out_tx: Mutex::new(Some(out_tx.clone())),
         output_stop: Mutex::new(Arc::clone(&output_stop)),
+        output_worker: Mutex::new(None),
         detached: AtomicBool::new(false),
     });
 
-    spawn_output_worker(
+    let worker = spawn_output_worker(
         info.pipe_name.clone(),
         info.auth_token,
         next_gen,
@@ -723,6 +826,10 @@ pub(crate) fn adopt_shim_pty(
         out_tx,
         output_stop,
     )?;
+    *handle
+        .output_worker
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(worker);
 
     let process_identity =
         process_birth_identity(child_pid).map(|started_at| HandoverProcessIdentity {
@@ -823,7 +930,7 @@ impl Drop for ShimMasterPty {
             .output_stop
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .store(true, Ordering::Release);
+            .trigger();
         if let Some(tx) = self
             .handle
             .ctrl_tx
@@ -936,8 +1043,8 @@ impl ChildKiller for ShimChild {
                 "unexpected shim kill response: {other:?}"
             ))),
             Err(err) => {
-                // Shim may already be dead.
-                if process_birth_identity(self.handle.shim_pid).is_none() {
+                // Shim may already be dead (check identity to avoid PID reuse).
+                if !is_shim_process_alive(self.handle.shim_pid, self.handle.shim_identity) {
                     Ok(())
                 } else {
                     Err(io::Error::other(err.to_string()))
@@ -961,8 +1068,13 @@ impl Child for ShimChild {
         {
             return Ok(Some(ExitStatus::with_exit_code(code)));
         }
-        if process_birth_identity(self.handle.shim_pid).is_none() {
-            return Ok(Some(ExitStatus::with_exit_code(0)));
+        if !is_shim_process_alive(self.handle.shim_pid, self.handle.shim_identity) {
+            *self
+                .handle
+                .exited_code
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(1);
+            return Ok(Some(ExitStatus::with_exit_code(1)));
         }
         if let Ok(ControlResponse::Status {
             exited: Some(code), ..

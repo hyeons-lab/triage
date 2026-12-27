@@ -301,13 +301,15 @@ fn upload_texture(
     sampler: &wgpu::Sampler,
     data: &TextureData,
 ) -> GpuTexture {
-    let w = data.width.max(1);
-    let h = data.height.max(1);
-    let expected = (w as usize) * (h as usize) * 4;
-    let pixels: Vec<u8> = if data.rgba8.len() == expected {
-        data.rgba8.clone()
-    } else {
-        vec![255; expected]
+    let raw_w = data.width.max(1);
+    let raw_h = data.height.max(1);
+    let (w, h, pixels) = match (raw_w as usize)
+        .checked_mul(raw_h as usize)
+        .and_then(|n| n.checked_mul(4))
+    {
+        Some(expected) if data.rgba8.len() == expected => (raw_w, raw_h, data.rgba8.clone()),
+        Some(expected) => (raw_w, raw_h, vec![255; expected]),
+        None => (1, 1, vec![255; 4]),
     };
 
     let texture = device.create_texture_with_data(

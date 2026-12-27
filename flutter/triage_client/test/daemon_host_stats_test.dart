@@ -38,10 +38,7 @@ void main() {
   });
 
   test('out-of-range percents hide their leg', () {
-    expect(
-      formatHostStats(cpuPercent: -1, batteryPercent: 87),
-      'Battery 87%',
-    );
+    expect(formatHostStats(cpuPercent: -1, batteryPercent: 87), 'Battery 87%');
     expect(formatHostStats(cpuPercent: 101), isNull);
     expect(formatHostStats(batteryPercent: 101), isNull);
   });

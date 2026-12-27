@@ -386,6 +386,7 @@ mod windows_main {
             tokio::select! {
                 _ = state.shutdown_notify.notified() => {
                     if should_exit_now(&state) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                         break;
                     }
                 }
@@ -746,8 +747,9 @@ mod windows_main {
                     }
                 }
                 ControlRequest::Kill => {
-                    state.begin_kill();
                     let _ = write_json_frame(&mut pipe, &ControlResponse::Ok).await;
+                    let _ = tokio::io::AsyncWriteExt::flush(&mut pipe).await;
+                    state.begin_kill();
                     state.shutdown_notify.notify_waiters();
                     break;
                 }

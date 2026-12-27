@@ -35,12 +35,18 @@ impl Default for OrbitCameraController {
 
 impl OrbitCameraController {
     pub fn orbit(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
         self.focus_goal = None;
         self.yaw = (self.yaw + dx * 0.0075).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch + dy * 0.0065).clamp(0.24, 1.18);
     }
 
     pub fn zoom(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
         self.focus_goal = None;
         self.distance = (self.distance + delta).clamp(self.min_distance, self.max_distance);
     }
@@ -56,6 +62,9 @@ impl OrbitCameraController {
     }
 
     pub fn set_focus(&mut self, target: Vec3, distance: f32) {
+        if !target.is_finite() || !distance.is_finite() {
+            return;
+        }
         self.focus_goal = Some((target, distance.clamp(self.min_distance, self.max_distance)));
     }
 
@@ -71,6 +80,9 @@ impl OrbitCameraController {
         let Some((goal_target, goal_dist)) = self.focus_goal else {
             return false;
         };
+        if !dt.is_finite() {
+            return true;
+        }
         let clamped_dt = dt.clamp(0.0, 0.1);
         let alpha = 1.0 - (-8.5 * clamped_dt).exp();
         self.target = self.target.lerp(goal_target, alpha);
@@ -93,7 +105,11 @@ impl OrbitCameraController {
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let safe_aspect = aspect.max(0.25);
+        let safe_aspect = if aspect.is_finite() {
+            aspect.max(0.25)
+        } else {
+            1.0
+        };
         let base_fov_y = self.fov_y_deg.to_radians();
         let fov_y = if safe_aspect < 1.0 {
             let desired_half_tan_x = (base_fov_y * 0.5).tan() * 1.20;
@@ -108,7 +124,12 @@ impl OrbitCameraController {
     }
 
     pub fn project_point(&self, world_pos: Vec3, width: f32, height: f32) -> Option<(f32, f32)> {
-        if width <= 1.0 || height <= 1.0 {
+        if !world_pos.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width <= 1.0
+            || height <= 1.0
+        {
             return None;
         }
         let vp = self.view_proj(width / height);
@@ -122,7 +143,7 @@ impl OrbitCameraController {
         }
         let sx = (ndc.x * 0.5 + 0.5) * width;
         let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * height;
-        Some((sx, sy))
+        (sx.is_finite() && sy.is_finite()).then_some((sx, sy))
     }
 
     /// Generates a normalized world-space ray from viewport pixel coordinates (`top-left` origin).
@@ -133,7 +154,13 @@ impl OrbitCameraController {
         width: f32,
         height: f32,
     ) -> Option<Ray> {
-        if width <= 1.0 || height <= 1.0 {
+        if !screen_x.is_finite()
+            || !screen_y.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width <= 1.0
+            || height <= 1.0
+        {
             return None;
         }
         let ndc_x = (screen_x / width) * 2.0 - 1.0;
@@ -147,7 +174,7 @@ impl OrbitCameraController {
         let near_world = near_clip.truncate() / near_clip.w;
         let far_world = far_clip.truncate() / far_clip.w;
         let dir = (far_world - near_world).normalize_or_zero();
-        if dir.length_squared() < 1e-6 {
+        if !near_world.is_finite() || !dir.is_finite() || dir.length_squared() < 1e-6 {
             return None;
         }
         Some(Ray {

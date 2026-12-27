@@ -296,7 +296,12 @@ mod tests {
         let mut renderer = match OffscreenEngineRenderer::new(333, 222) {
             Ok(r) => r,
             Err(err) => {
-                // Skip gracefully only if a headless CI node has no GPU adapter at all.
+                if matches!(
+                    std::env::var("TRIAGE_REQUIRE_GPU").as_deref(),
+                    Ok("1" | "true")
+                ) {
+                    panic!("TRIAGE_REQUIRE_GPU set but adapter acquisition failed: {err}");
+                }
                 eprintln!("skipping GPU test without adapter: {err}");
                 return;
             }
@@ -341,13 +346,76 @@ mod tests {
         let mut pixels = Vec::new();
         renderer.render_frame(&engine, &cam, &mut pixels).unwrap();
         assert_eq!(pixels.len(), 333 * 222 * 4);
+        let chunks = pixels.as_chunks::<4>().0;
+        assert!(chunks.iter().all(|px| px[3] == 255));
+        let unique_colors: std::collections::HashSet<[u8; 3]> =
+            chunks.iter().map(|px| [px[0], px[1], px[2]]).collect();
         assert!(
-            pixels
-                .as_chunks::<4>()
-                .0
+            unique_colors.len() > 8,
+            "expected varied shaded colors, saw {} unique colors",
+            unique_colors.len()
+        );
+        assert!(
+            chunks
                 .iter()
                 .any(|px| px[0] > 20 || px[1] > 20 || px[2] > 20)
         );
+    }
+
+    #[test]
+    fn non_finite_inputs_do_not_poison_camera_world_or_picking() {
+        let mut cam = OrbitCameraController::default();
+        let initial_yaw = cam.yaw;
+        let initial_dist = cam.distance;
+        cam.orbit(f32::NAN, 10.0);
+        cam.orbit(10.0, f32::INFINITY);
+        cam.zoom(f32::NEG_INFINITY);
+        cam.set_focus(Vec3::new(f32::NAN, 0.0, 0.0), 8.0);
+        cam.set_focus(Vec3::ZERO, f32::NAN);
+        assert_eq!(cam.yaw, initial_yaw);
+        assert_eq!(cam.distance, initial_dist);
+        assert!(cam.focus_goal().is_none());
+        assert!(
+            !cam.view_proj(f32::NAN)
+                .to_cols_array()
+                .iter()
+                .any(|v| v.is_nan())
+        );
+
+        let box_aabb = crate::picking::Aabb::from_half_extents(Vec3::ONE);
+        let bad_ray = crate::picking::Ray {
+            origin: Vec3::new(f32::NAN, 0.0, 5.0),
+            dir: Vec3::NEG_Z,
+        };
+        assert!(box_aabb.intersect_ray(&bad_ray).is_none());
+
+        let mut world = EngineWorld::new();
+        assert!(!world.step(f32::NAN));
+        assert!(cam.project_point(Vec3::ZERO, f32::NAN, 600.0).is_none());
+        assert!(cam.project_point(Vec3::NAN, 800.0, 600.0).is_none());
+        assert!(
+            cam.screen_to_ray(10.0, 10.0, f32::INFINITY, 600.0)
+                .is_none()
+        );
+        assert!(cam.screen_to_ray(f32::NAN, 10.0, 800.0, 600.0).is_none());
+    }
+
+    #[test]
+    fn decode_16bit_png_strips_to_rgba8() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[0xff, 0x00, 0x80, 0x00, 0x40, 0x00, 0xff, 0xff])
+                .unwrap();
+        }
+        let tex = crate::gltf_loader::decode_png_rgba8(&png_bytes).expect("16-bit PNG decodes");
+        assert_eq!(tex.width, 1);
+        assert_eq!(tex.height, 1);
+        assert_eq!(tex.rgba8, vec![0xff, 0x80, 0x40, 0xff]);
     }
 
     #[test]

@@ -7,12 +7,15 @@
 
   function loadModule() {
     if (!modulePromise) {
-      modulePromise = import('./office_wgpu/triage_office_wgpu.js').then(
-        async (mod) => {
+      modulePromise = import('./office_wgpu/triage_office_wgpu.js')
+        .then(async (mod) => {
           await mod.default();
           return mod;
-        },
-      );
+        })
+        .catch((err) => {
+          modulePromise = null;
+          throw err;
+        });
     }
     return modulePromise;
   }

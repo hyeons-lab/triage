@@ -56,9 +56,10 @@ const List<String> _yesNoTokens = <String>[
 String _truncateChipLabel(String digit, String text) {
   final compact = text.replaceAll(RegExp(r'\s+'), ' ').trim();
   const maxBodyLen = 22;
-  final body = compact.length <= maxBodyLen
+  final runes = compact.runes.toList(growable: false);
+  final body = runes.length <= maxBodyLen
       ? compact
-      : '${compact.substring(0, maxBodyLen - 1)}…';
+      : '${String.fromCharCodes(runes.take(maxBodyLen - 1))}…';
   return '$digit. $body';
 }
 
@@ -200,8 +201,9 @@ ApprovalPromptState? parseApprovalPrompt({
     return null;
   }
 
+  final sigHead = detectedLine ?? reason;
   final signature =
-      '$reason|${choices.map((c) => '${c.label}:${c.bytes}').join(',')}';
+      '$sigHead|${choices.map((c) => '${c.label}:${c.bytes}').join(',')}';
   return ApprovalPromptState(
     reason: reason,
     choices: choices,

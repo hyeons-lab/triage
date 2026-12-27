@@ -368,18 +368,19 @@ triaged --handover
 
 If the supervisor stops `triaged` via `SIGTERM` (`launchctl stop`, `systemctl --user stop`, user logout, or standard `kill`), `triaged` does not close PTY masters. Instead, a self-pipe signal handler wakes an internal rescue thread that immediately spawns a detached successor (`triaged --handover`) to adopt all live sessions before the old process exits.
 
-### Windows Support (no zero-downtime handover)
+### Windows Support (Handover & Rescue)
 
 The daemon runs natively on Windows: its local control plane uses a named pipe
 (`\\.\pipe\triage-<user>`) in place of the Unix domain socket, and terminal
-sessions run on ConPTY via `portable-pty`. Clients (TUI, MCP, GUI) connect the
-same way they do on macOS and Linux.
+sessions run via `triage-pty-shim.exe` backed by ConPTY (`portable-pty`) and
+named output/control pipes. Clients (TUI, MCP, GUI) connect the same way they
+do on macOS and Linux.
 
-The one capability that does not cross over is **zero-downtime handover** — it
-relies on low-level file-descriptor passing (`SCM_RIGHTS`) that is native to
-POSIX platforms. On Windows, upgrading or restarting the daemon falls back
-gracefully to Triage's robust **Session Restore** flow, which saves session
-metadata and restores shell/workspace layout structures on restart.
+Zero-downtime upgrade handover (`triaged reload`) and `CTRL_CLOSE_EVENT`
+process rescue preserve live Windows sessions across daemon restarts by keeping
+per-session `triage-pty-shim.exe` holders alive and re-attaching them via named
+pipes. If handover is unavailable or a session stops externally, Triage falls
+back to **Session Restore**, preserving session metadata and agent attachments.
 
 ## Agent Tracking & Conversation Restore
 

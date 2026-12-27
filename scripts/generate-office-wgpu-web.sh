@@ -63,7 +63,8 @@ else
   die "python3 or python is required to compute source.sha256"
 fi
 
-rustup target list --installed | grep -qx 'wasm32-unknown-unknown' ||
+installed_targets="$(rustup target list --installed)"
+grep -qx 'wasm32-unknown-unknown' <<< "$installed_targets" ||
   die "wasm32-unknown-unknown target is not installed; run: rustup target add wasm32-unknown-unknown"
 
 compute_manifest() {
@@ -104,10 +105,18 @@ if crates_dir.is_dir():
             candidates.update(p for p in crate_src.rglob("*.rs") if p.is_file())
             candidates.update(p for p in crate_src.rglob("*.wgsl") if p.is_file())
 
+binary_assets = set()
+assets_dir = root / "assets"
+if assets_dir.is_dir():
+    binary_assets.update(p for p in assets_dir.rglob("*") if p.is_file())
+    candidates.update(binary_assets)
+
 lines = [f"wasm-bindgen-version={pin}"]
 for path in sorted(candidates, key=lambda p: p.relative_to(root).as_posix()):
     rel = path.relative_to(root).as_posix()
-    raw = path.read_bytes().replace(b"\r\n", b"\n")
+    raw = path.read_bytes()
+    if path not in binary_assets:
+        raw = raw.replace(b"\r\n", b"\n")
     digest = hashlib.sha256(raw).hexdigest()
     lines.append(f"{digest}  {rel}")
 

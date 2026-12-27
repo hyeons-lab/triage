@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
-use triage_engine3d::renderer::{EnginePassTargets, EngineRenderer};
+use triage_engine3d::renderer::{EnginePassTargets, EngineRenderer, select_msaa_sample_count};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::camera::OrbitCamera;
@@ -9,16 +9,14 @@ use crate::camera::OrbitCamera;
 use crate::office_scene::OfficeSceneGraph;
 
 pub const MAX_OFFSCREEN_EDGE: u32 = 1600;
-#[cfg(not(target_arch = "wasm32"))]
-const MSAA_SAMPLE_COUNT: u32 = 4;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct RenderTargets {
     width: u32,
     height: u32,
     padded_bytes_per_row: u32,
-    _msaa_texture: wgpu::Texture,
-    msaa_view: wgpu::TextureView,
+    _msaa_texture: Option<wgpu::Texture>,
+    msaa_view: Option<wgpu::TextureView>,
     resolve_texture: wgpu::Texture,
     resolve_view: wgpu::TextureView,
     _depth_texture: wgpu::Texture,
@@ -30,6 +28,7 @@ struct RenderTargets {
 pub struct OffscreenWgpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    sample_count: u32,
     engine_renderer: EngineRenderer,
     targets: RenderTargets,
 }
@@ -58,18 +57,15 @@ impl OffscreenWgpuRenderer {
         }))
         .map_err(|e| format!("failed to create wgpu device: {e}"))?;
 
-        let engine_renderer = EngineRenderer::new(
-            &adapter,
-            &device,
-            &queue,
-            wgpu::TextureFormat::Bgra8UnormSrgb,
-            MSAA_SAMPLE_COUNT,
-        );
-        let targets = create_targets(&device, safe_w, safe_h);
+        let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let sample_count = select_msaa_sample_count(&adapter, format);
+        let engine_renderer = EngineRenderer::new(&adapter, &device, &queue, format, sample_count);
+        let targets = create_targets(&device, safe_w, safe_h, sample_count);
 
         Ok(Self {
             device,
             queue,
+            sample_count,
             engine_renderer,
             targets,
         })
@@ -87,7 +83,7 @@ impl OffscreenWgpuRenderer {
         if safe_w == self.targets.width && safe_h == self.targets.height {
             return;
         }
-        self.targets = create_targets(&self.device, safe_w, safe_h);
+        self.targets = create_targets(&self.device, safe_w, safe_h, self.sample_count);
     }
 
     pub fn render_frame(
@@ -111,8 +107,16 @@ impl OffscreenWgpuRenderer {
             &EnginePassTargets {
                 width: self.targets.width,
                 height: self.targets.height,
-                color_view: &self.targets.msaa_view,
-                resolve_view: Some(&self.targets.resolve_view),
+                color_view: self
+                    .targets
+                    .msaa_view
+                    .as_ref()
+                    .unwrap_or(&self.targets.resolve_view),
+                resolve_view: self
+                    .targets
+                    .msaa_view
+                    .as_ref()
+                    .map(|_| &self.targets.resolve_view),
                 depth_view: &self.targets.depth_view,
             },
         );
@@ -190,25 +194,35 @@ pub(crate) fn select_surface_format(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn create_targets(device: &wgpu::Device, width: u32, height: u32) -> RenderTargets {
+fn create_targets(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> RenderTargets {
     let extent = wgpu::Extent3d {
         width,
         height,
         depth_or_array_layers: 1,
     };
 
-    let msaa_texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("office_msaa_color"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: MSAA_SAMPLE_COUNT,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let msaa_view = msaa_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let (msaa_texture, msaa_view) = if sample_count > 1 {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("office_msaa_color"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (Some(tex), Some(view))
+    } else {
+        (None, None)
+    };
 
     let resolve_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("office_resolve_color"),
@@ -227,7 +241,7 @@ fn create_targets(device: &wgpu::Device, width: u32, height: u32) -> RenderTarge
         label: Some("office_depth"),
         size: extent,
         mip_level_count: 1,
-        sample_count: MSAA_SAMPLE_COUNT,
+        sample_count,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -271,7 +285,12 @@ mod tests {
         let mut renderer = match OffscreenWgpuRenderer::new(333, 222) {
             Ok(r) => r,
             Err(err) => {
-                // Skip gracefully only if a headless CI node has no GPU adapter at all.
+                if matches!(
+                    std::env::var("TRIAGE_REQUIRE_GPU").as_deref(),
+                    Ok("1" | "true")
+                ) {
+                    panic!("TRIAGE_REQUIRE_GPU set but adapter acquisition failed: {err}");
+                }
                 eprintln!("skipping GPU test without adapter: {err}");
                 return;
             }
@@ -305,6 +324,18 @@ mod tests {
         let mut pixels = Vec::new();
         renderer.render_frame(&scene, &cam, &mut pixels).unwrap();
         assert_eq!(pixels.len(), 333 * 222 * 4);
+        assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        let unique_colors: std::collections::HashSet<[u8; 3]> = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| [px[0], px[1], px[2]])
+            .collect();
+        assert!(
+            unique_colors.len() > 8,
+            "expected varied shaded colors, saw {} unique colors",
+            unique_colors.len()
+        );
         assert!(pixels.iter().any(|&b| b > 40));
     }
 

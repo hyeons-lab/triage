@@ -2264,12 +2264,14 @@ async fn handle_handover_server_windows(
 
     tracing::info!("Received adoption sync byte (0x01). Initiating Windows Phase 3 commit...");
 
+    manager.freeze_chat_for_handover();
     if let Err(error) = async {
         pipe.write_all(&[HANDOVER_COMMIT_BYTE]).await?;
         pipe.flush().await
     }
     .await
     {
+        manager.unfreeze_chat_handover();
         tracing::warn!(%error, "failed writing Windows commit byte (0x03); aborting and revoking");
         let mgr = Arc::clone(manager);
         let _ = tokio::task::spawn_blocking(move || mgr.revoke_aborted_handover()).await;

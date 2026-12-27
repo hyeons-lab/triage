@@ -460,13 +460,13 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
     //
     // The way to shrink the wait is to make the restore itself cheaper or lazy,
     // not to move it past the commit point.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let manager = if has_inherited_sessions {
         Arc::new(SessionManager::new_for_handover())
     } else {
         Arc::new(SessionManager::default())
     };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let manager = Arc::new(SessionManager::default());
 
     // Arm the rescue as soon as a manager exists, which is deliberately *before*
@@ -673,6 +673,13 @@ fn run(invocation: Invocation) -> anyhow::Result<()> {
             state.sessions.len()
         );
         manager.adopt_windows_sessions(state, deltas)?;
+        if let Err(error) = manager.reload_chat_from_disk() {
+            tracing::error!(
+                ?error,
+                "failed reloading persisted chat state after Windows handover"
+            );
+        }
+        manager.seed_activity_from_live_sessions();
         let snippet_manager = Arc::clone(&manager);
         if let Err(error) = std::thread::Builder::new()
             .name("triage-snippet-seed".into())

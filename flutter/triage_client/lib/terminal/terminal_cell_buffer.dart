@@ -523,6 +523,10 @@ class TerminalCellBuffer extends ChangeNotifier {
               TerminalCellLine.blank(_viewWidth),
         );
       }
+      _primaryScrollbackRows -= pullCount;
+      _pruneTailScrollbackPages(
+        _primaryTrimmedTopRows + _primaryScrollbackRows,
+      );
     }
     final trailingBlanks = max(0, nextRows - pullCount - oldHeight);
     _viewportLines = <TerminalCellLine>[

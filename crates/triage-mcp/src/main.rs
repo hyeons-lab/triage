@@ -302,9 +302,9 @@ impl<A: SessionApi, H: HostBackend> McpServer<A, H> {
                 .hosts
                 .connect(&host_name)
                 .with_context(|| format!("connecting to remote Triage host {host_name:?}"))?;
-            self.dispatch_session_tool(&remote, name, arguments)
+            self.dispatch_session_tool(&remote, name, arguments, true)
         } else {
-            self.dispatch_session_tool(&self.api, name, arguments)
+            self.dispatch_session_tool(&self.api, name, arguments, false)
         }
     }
 
@@ -313,6 +313,7 @@ impl<A: SessionApi, H: HostBackend> McpServer<A, H> {
         api: &impl SessionApi,
         name: &str,
         arguments: Value,
+        is_remote: bool,
     ) -> std::result::Result<Value, ToolCallError> {
         match name {
             "list_sessions" => {
@@ -323,6 +324,7 @@ impl<A: SessionApi, H: HostBackend> McpServer<A, H> {
                 api,
                 self.templates_dir.as_deref(),
                 arguments,
+                is_remote,
             )?),
             "shutdown_session" => tool_result(shutdown_session(api, arguments)?),
             "snapshot_session" => tool_result(snapshot_session(api, arguments)?),
@@ -1048,21 +1050,6 @@ fn tool_definitions() -> Value {
     ]) else {
         unreachable!();
     };
-    for tool in &mut tools {
-        if let Some(props) = tool
-            .pointer_mut("/inputSchema/properties")
-            .and_then(Value::as_object_mut)
-        {
-            props.insert(
-                "host".to_string(),
-                json!({
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Optional configured host name from ~/.config/triage/hosts.toml (or \"local\" for this machine)."
-                }),
-            );
-        }
-    }
     tools.push(json!({
         "name": "list_templates",
         "title": "List Role Templates",
@@ -1109,7 +1096,7 @@ fn tool_definitions() -> Value {
                 json!({
                     "type": "string",
                     "minLength": 1,
-                    "description": "Optional remote host name from list_hosts (defaults to local)."
+                    "description": "Optional configured host name from ~/.config/triage/hosts.toml (or \"local\" for this machine)."
                 }),
             );
         }
@@ -1173,6 +1160,7 @@ fn start_session(
     api: &impl SessionApi,
     templates_dir: Option<&Path>,
     arguments: Value,
+    is_remote: bool,
 ) -> std::result::Result<Value, ToolCallError> {
     let raw_map = arguments_object(&arguments)?;
     let explicit_null_cwd = raw_map.get("cwd").is_some_and(Value::is_null);
@@ -1196,19 +1184,7 @@ fn start_session(
         }
     }
     if let Some(raw_cwd) = arguments.cwd.as_deref() {
-        if raw_cwd.trim().is_empty() || raw_cwd.contains('\0') {
-            return Err(JsonRpcError::invalid_params(
-                "cwd must be an absolute path without NUL bytes",
-            )
-            .into());
-        }
-        let parsed = normalize_cwd(PathBuf::from(raw_cwd))?;
-        if !parsed.is_absolute() {
-            return Err(JsonRpcError::invalid_params(
-                "cwd must be an absolute path without NUL bytes",
-            )
-            .into());
-        }
+        validate_start_session_cwd(raw_cwd, is_remote)?;
     }
     if arguments.args.iter().any(|arg| arg.contains('\0')) {
         return Err(
@@ -1249,17 +1225,7 @@ fn start_session(
             JsonRpcError::invalid_params("command and args must not contain NUL bytes").into(),
         );
     }
-    if resolved.cwd.contains('\0') {
-        return Err(
-            JsonRpcError::invalid_params("cwd must be an absolute path without NUL bytes").into(),
-        );
-    }
-    let cwd = normalize_cwd(PathBuf::from(&resolved.cwd))?;
-    if !cwd.is_absolute() {
-        return Err(
-            JsonRpcError::invalid_params("cwd must be an absolute path without NUL bytes").into(),
-        );
-    }
+    let cwd = validate_start_session_cwd(&resolved.cwd, is_remote)?;
     let parent_session_id = arguments
         .parent_session_id
         .map(SessionId::new)
@@ -1291,6 +1257,45 @@ fn session_size_for_grid(rows: usize, cols: usize) -> SessionSize {
         pixel_height,
         dpi: SessionSize::default().dpi,
     }
+}
+
+fn is_remote_absolute_cwd(raw: &str) -> bool {
+    if raw.starts_with('/') || raw.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn validate_start_session_cwd(
+    raw_cwd: &str,
+    is_remote: bool,
+) -> std::result::Result<PathBuf, ToolCallError> {
+    let trimmed = raw_cwd.trim();
+    if trimmed.is_empty() || raw_cwd.contains('\0') {
+        return Err(
+            JsonRpcError::invalid_params("cwd must be an absolute path without NUL bytes").into(),
+        );
+    }
+    if is_remote {
+        if !is_remote_absolute_cwd(trimmed) {
+            return Err(JsonRpcError::invalid_params(
+                "cwd must be an absolute path without NUL bytes",
+            )
+            .into());
+        }
+        return Ok(PathBuf::from(trimmed));
+    }
+    let parsed = normalize_cwd(PathBuf::from(raw_cwd))?;
+    if !parsed.is_absolute() {
+        return Err(
+            JsonRpcError::invalid_params("cwd must be an absolute path without NUL bytes").into(),
+        );
+    }
+    Ok(parsed)
 }
 
 fn normalize_cwd(cwd: PathBuf) -> std::result::Result<PathBuf, ToolCallError> {
@@ -5107,5 +5112,23 @@ mod tests {
                 "mentions": ["x".repeat(193)],
             }),
         );
+
+        let api = RecordingApi::new();
+        let remote_win = start_session(
+            &api,
+            None,
+            json!({ "command": "cmd.exe", "cwd": r"C:\Users\dev\repo" }),
+            true,
+        )
+        .expect("remote Windows cwd must succeed from any host");
+        assert!(remote_win.get("session_id").is_some());
+        let remote_posix = start_session(
+            &api,
+            None,
+            json!({ "command": "bash", "cwd": "/home/dev/repo" }),
+            true,
+        )
+        .expect("remote POSIX cwd must succeed from any host");
+        assert!(remote_posix.get("session_id").is_some());
     }
 }

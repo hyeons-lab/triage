@@ -2048,3 +2048,85 @@ fn phase3_error_wakes_concurrent_launch_waiter() {
 
     let _ = std::fs::remove_dir(&state_path);
 }
+
+#[test]
+fn cleanup_waits_for_in_flight_launch_and_leaves_group_closing_if_launch_remains_inflight() {
+    let h = Harness::new();
+    let g = h.group();
+    let w = h.spawn(h.request(&g, "inflight", &h.root));
+    h.update(&g, &w, WorkerPhase::Ready, None).unwrap();
+
+    // Case 1: An in-flight launch that drains before CLEANUP_BUDGET clears is waited on
+    // and the worker's live session is still closed cleanly.
+    {
+        let mut guard = h.manager.worker_registry.lock().unwrap();
+        let reg = guard.as_mut().unwrap();
+        reg.groups[0].workers[0].phase = WorkerPhase::Launching;
+        reg.launches_in_flight.insert(w.task_id.clone());
+    }
+    let mgr = Arc::clone(&h.manager);
+    let tid = w.task_id.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(LifecycleDuration::from_millis(80));
+        let mut guard = mgr.worker_registry.lock().unwrap();
+        if let Ok(reg) = guard.as_mut() {
+            reg.launches_in_flight.remove(&tid);
+        }
+        drop(guard);
+        mgr.worker_launch_signal.notify_all();
+    });
+
+    let report = match h
+        .manager
+        .worker_operation(WorkerRequest::Cleanup(CleanupWorkerGroup {
+            group_id: g.group_id.clone(),
+            subtree_session_id: None,
+        }))
+        .unwrap()
+    {
+        WorkerResponse::Cleanup(r) => r,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    releaser.join().unwrap();
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    assert_eq!(report.group.phase, WorkerGroupPhase::Closed);
+    assert!(report.group.workers[0].session_closed);
+    assert!(!h.manager.identity_exists(&w.session).unwrap());
+
+    // Case 2: If a launch remains in flight past the cleanup budget, cleanup reports
+    // the worker error and leaves the group Closing (not Closed) with session_closed false.
+    let h2 = Harness::new();
+    let g2 = h2.group();
+    let w2 = h2.spawn(h2.request(&g2, "stuck", &h2.root));
+    h2.update(&g2, &w2, WorkerPhase::Ready, None).unwrap();
+    {
+        let mut guard = h2.manager.worker_registry.lock().unwrap();
+        let reg = guard.as_mut().unwrap();
+        let gi = reg.group_index(&g2.group_id).unwrap();
+        reg.groups[gi].workers[0].phase = WorkerPhase::Launching;
+        reg.launches_in_flight.insert(w2.task_id.clone());
+    }
+    let stuck_report = match h2
+        .manager
+        .cleanup_worker_group_with_budget(
+            CleanupWorkerGroup {
+                group_id: g2.group_id.clone(),
+                subtree_session_id: None,
+            },
+            LifecycleDuration::from_millis(25),
+        )
+        .unwrap()
+    {
+        WorkerResponse::Cleanup(r) => r,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(stuck_report.group.phase, WorkerGroupPhase::Closing);
+    assert!(!stuck_report.group.workers[0].session_closed);
+    assert_eq!(
+        stuck_report
+            .errors
+            .get(&w2.session.session_id.to_string())
+            .map(String::as_str),
+        Some("worker launch still in flight; retry cleanup")
+    );
+}

@@ -857,18 +857,23 @@ class _TerminalPaneState extends State<TerminalPane>
     } else if (!sessionSwapped &&
         (oldWidget.pendingApproval != widget.pendingApproval ||
             oldWidget.pendingApprovalReason != widget.pendingApprovalReason)) {
-      _dismissedApprovalSignature = null;
+      if (widget.pendingApproval && !oldWidget.pendingApproval) {
+        _dismissedApprovalSignature = null;
+      }
       if (widget.pendingApproval) {
         _approvalClearDebounceTimer?.cancel();
         _approvalClearDebounceTimer = null;
         final raw = _evaluateRawApprovalPrompt();
-        _retainedApprovalPrompt = raw;
+        if (raw?.signature != _dismissedApprovalSignature) {
+          _retainedApprovalPrompt = raw;
+        }
         _lastObservedApprovalSignature = raw?.signature;
       } else if (_evaluateRawApprovalPrompt() == null) {
         _approvalClearDebounceTimer?.cancel();
         _approvalClearDebounceTimer = null;
         _retainedApprovalPrompt = null;
         _lastObservedApprovalSignature = null;
+        _dismissedApprovalSignature = null;
       }
     }
     if (sessionSwapped) {
@@ -952,7 +957,8 @@ class _TerminalPaneState extends State<TerminalPane>
       }
     }
     if (!oldWidget.isExited && widget.isExited) {
-      _disarmCtrl();
+      _ctrlArmed = false;
+      _altArmed = false;
       _mobileAutoSpace.reset();
       _cancelActiveMouseReport();
       _activePointers.clear();
@@ -1047,6 +1053,11 @@ class _TerminalPaneState extends State<TerminalPane>
     }
     if (wasRegisteredOwner && !_sessionDestroyed) {
       _saveScrollOffset();
+      if (_composerController.text.isEmpty) {
+        _sessionDrafts.remove(widget.terminalId);
+      } else {
+        _sessionDrafts[widget.terminalId] = _composerController.text;
+      }
     }
     _unbindTerminal(_terminal);
     _unbindController();
@@ -1775,10 +1786,12 @@ class _TerminalPaneState extends State<TerminalPane>
   void _launchTerminalLink(TerminalLink link) {
     final handler = widget.onOpenUrl ?? openExternalUri;
     unawaited(
-      Future<void>.sync(() => handler(link.uri))
-          .catchError((Object error, StackTrace stack) {
-            tdbg('link', 'openExternalUri failed for ${link.uri}: $error');
-          }),
+      Future<void>.sync(() => handler(link.uri)).catchError((
+        Object error,
+        StackTrace stack,
+      ) {
+        tdbg('link', 'openExternalUri failed for ${link.uri}: $error');
+      }),
     );
   }
 
@@ -2561,7 +2574,7 @@ class _TerminalPaneState extends State<TerminalPane>
     _disarmAlt();
   }
 
-  void _sendAccessory(String bytes) {
+  void _sendAccessory(String bytes, {bool applyModifiers = true}) {
     if (!mounted || widget.isExited || !_isRouteCurrentAndUnobscured) return;
     _flushImeComposing();
     _clearSavedSessionScroll(widget.terminalId);
@@ -2570,10 +2583,10 @@ class _TerminalPaneState extends State<TerminalPane>
       _snapToBottom(_scrollController.position);
     }
     var effective = bytes;
-    if (_ctrlArmed && effective.length == 1) {
+    if (applyModifiers && _ctrlArmed && effective.length == 1) {
       effective = controlByteForChar(effective) ?? effective;
     }
-    if (_altArmed) {
+    if (applyModifiers && _altArmed) {
       effective = switch (effective) {
         '\x1b[A' => '\x1b[1;3A',
         '\x1b[B' => '\x1b[1;3B',
@@ -2584,7 +2597,9 @@ class _TerminalPaneState extends State<TerminalPane>
       };
     }
     widget.controller.sendInput(effective);
-    _disarmModifiers();
+    if (applyModifiers) {
+      _disarmModifiers();
+    }
     _mobileAutoSpace.reset();
   }
 
@@ -3984,7 +3999,7 @@ class _TerminalPaneState extends State<TerminalPane>
     _retainedApprovalPrompt = null;
     _dismissedApprovalSignature = prompt.signature;
     if (choice.bytes.isNotEmpty) {
-      _sendAccessory(choice.bytes);
+      _sendAccessory(choice.bytes, applyModifiers: false);
     }
     setState(() {});
   }

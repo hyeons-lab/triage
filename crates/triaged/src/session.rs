@@ -39,7 +39,7 @@ use triage_core::chat::{
     ChatSearchRequest, ChatSendMessageRequest, ChatSendMessageResponse, ChatSignalRequest,
     ChatSignalResponse, ChatWaitRequest, ChatWaitResponse,
 };
-use triage_core::judge::{JudgeDecision, JudgeSource, JudgeVerdict};
+use triage_core::judge::{JudgeDecision, JudgeVerdict};
 use triage_core::session::{
     AttachSessionRequest, AttachSessionResponse, ClientId, CompletedSession,
     FetchTerminalRowsRequest, FetchTerminalRowsResponse, InputControllerKind, InputLeaseRequest,
@@ -232,11 +232,25 @@ pub struct SessionActor {
     clean_exit: Arc<AtomicBool>,
 }
 
-#[derive(Debug, Default)]
+static NEXT_ACTOR_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
 struct ActorLifecycleShared {
+    actor_token: u64,
     draft_updated_ms: AtomicU64,
     judge_pending_approval: AtomicBool,
     shutdown_completed: AtomicBool,
+}
+
+impl Default for ActorLifecycleShared {
+    fn default() -> Self {
+        Self {
+            actor_token: NEXT_ACTOR_TOKEN.fetch_add(1, Ordering::Relaxed),
+            draft_updated_ms: AtomicU64::new(0),
+            judge_pending_approval: AtomicBool::new(false),
+            shutdown_completed: AtomicBool::new(false),
+        }
+    }
 }
 
 impl ActorLifecycleShared {
@@ -287,7 +301,7 @@ impl SessionStateSignal {
 
 #[derive(Debug, Clone, Default)]
 struct ActorLifecycleHooks {
-    exit_notify_tx: Option<Sender<SessionId>>,
+    exit_notify_tx: Option<Sender<(SessionId, u64)>>,
     state_signal: Option<Arc<SessionStateSignal>>,
 }
 
@@ -610,11 +624,14 @@ pub struct SessionManager {
     activity_persistence_started: AtomicBool,
     /// Per-session pending approval reason recorded when the judge asks for confirmation.
     pending_approvals: Mutex<HashMap<SessionId, String>>,
-    /// Exited child notifications sent by actors when PTY output closes or exits.
-    exit_notify_tx: Sender<SessionId>,
-    exit_notify_rx: Mutex<Receiver<SessionId>>,
+    /// Exited child notifications sent by actors when PTY output closes or exits:
+    /// `(session_id, actor_token)` so a queued event from a prior actor cannot
+    /// match a restored actor.
+    exit_notify_tx: Sender<(SessionId, u64)>,
+    exit_notify_rx: Mutex<Receiver<(SessionId, u64)>>,
     lifecycle_monitor_started: AtomicBool,
-    processed_exit_events: Mutex<HashSet<SessionId>>,
+    processed_exit_events: Mutex<HashSet<(SessionId, u64)>>,
+    latest_actor_tokens: Mutex<HashMap<SessionId, u64>>,
     shutdown_initiated_ids: Mutex<HashSet<SessionId>>,
     activity_hub: Mutex<crate::activity::ActivityHub>,
     activity_poller_started: AtomicBool,
@@ -1024,6 +1041,7 @@ impl SessionManager {
             exit_notify_rx: Mutex::new(exit_notify_rx),
             lifecycle_monitor_started: AtomicBool::new(false),
             processed_exit_events: Mutex::new(HashSet::new()),
+            latest_actor_tokens: Mutex::new(HashMap::new()),
             shutdown_initiated_ids: Mutex::new(HashSet::new()),
             activity_hub: Mutex::new(crate::activity::ActivityHub::default()),
             activity_poller_started: AtomicBool::new(false),
@@ -1517,9 +1535,15 @@ impl SessionManager {
         let (parent_session_id, outlive_parent) = self.lineage_for(session_id);
         snapshot.parent_session_id = parent_session_id;
         snapshot.outlive_parent = outlive_parent;
-        let approval_reason = self.pending_approval_reason_for(session_id, &snapshot.visible_rows);
-        snapshot.pending_approval = approval_reason.is_some();
-        snapshot.pending_approval_reason = approval_reason;
+        if snapshot.exited {
+            snapshot.pending_approval = false;
+            snapshot.pending_approval_reason = None;
+        } else {
+            let approval_reason =
+                self.pending_approval_reason_for(session_id, &snapshot.visible_rows);
+            snapshot.pending_approval = approval_reason.is_some();
+            snapshot.pending_approval_reason = approval_reason;
+        }
         snapshot
     }
 
@@ -1687,50 +1711,86 @@ impl SessionManager {
         }
     }
 
+    fn record_live_actor_token(&self, session_id: &SessionId, actor_token: u64) {
+        self.latest_actor_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_id.clone(), actor_token);
+    }
+
     fn process_exit_notifications(&self) {
-        let exited_ids: Vec<SessionId> = {
+        let exited_events: Vec<(SessionId, u64)> = {
             let Ok(rx) = self.exit_notify_rx.lock() else {
                 return;
             };
-            let mut ids = Vec::new();
-            while let Ok(id) = rx.try_recv() {
-                ids.push(id);
+            let mut events = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
             }
-            ids
+            events
         };
-        if exited_ids.is_empty() {
+        if exited_events.is_empty() {
             return;
         }
-        for exited_id in exited_ids {
-            {
-                let mut processed = self
-                    .processed_exit_events
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                if !processed.insert(exited_id.clone()) {
-                    continue;
-                }
-            }
+        for (exited_id, actor_token) in exited_events {
             let was_shutdown = self
                 .shutdown_initiated_ids
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(&exited_id);
-            let (parent_id, actor_tx) = {
+            let mut defer_for_restore = false;
+            let (matches_actor, parent_id, actor_tx) = {
                 let Ok(sessions) = self.sessions() else {
                     continue;
                 };
                 match sessions.get(&exited_id) {
                     Some(ManagedSession::Live { actor, launch, .. }) => {
-                        (launch.parent_session_id.clone(), Some(actor.tx.clone()))
+                        if actor.lifecycle.actor_token != actor_token {
+                            (false, None, None)
+                        } else {
+                            (
+                                true,
+                                launch.parent_session_id.clone(),
+                                Some(actor.tx.clone()),
+                            )
+                        }
                     }
-                    Some(ManagedSession::Historical { session, .. })
-                    | Some(ManagedSession::Restoring { session, .. }) => {
-                        (session.persisted.parent_session_id.clone(), None)
+                    Some(ManagedSession::Restoring { .. }) => {
+                        defer_for_restore = true;
+                        (false, None, None)
                     }
-                    None => (None, None),
+                    Some(ManagedSession::Historical { session, .. }) => {
+                        let latest_token = self
+                            .latest_actor_tokens
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&exited_id)
+                            .copied();
+                        if latest_token.is_some_and(|latest| latest != actor_token) {
+                            (false, None, None)
+                        } else {
+                            (true, session.persisted.parent_session_id.clone(), None)
+                        }
+                    }
+                    None => (false, None, None),
                 }
             };
+            if defer_for_restore {
+                let _ = self.exit_notify_tx.send((exited_id, actor_token));
+                continue;
+            }
+            if !matches_actor {
+                continue;
+            }
+            {
+                let mut processed = self
+                    .processed_exit_events
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !processed.insert((exited_id.clone(), actor_token)) {
+                    continue;
+                }
+            }
             self.clear_pending_approval(&exited_id);
             if !was_shutdown && let Some(parent_id) = parent_id {
                 let tail = actor_tx
@@ -2309,11 +2369,7 @@ impl SessionManager {
                 // Only record as a blocking approval when the judge is actively
                 // enabled on this session; when judging is disabled or off,
                 // screen confirmation prompt detection handles prompts directly.
-                if !verdict.is_unjudged_tool()
-                    && (verdict.source != JudgeSource::Fallback
-                        || (!verdict.reason.starts_with("judging is disabled")
-                            && !verdict.reason.starts_with("judging is off")))
-                {
+                if verdict.is_blocking_ask() {
                     self.record_pending_approval(&request.session_id, verdict.reason.clone());
                 }
             }
@@ -4702,6 +4758,7 @@ impl SessionManager {
         }
         let _ = self.persist_manifest(&sessions);
         drop(sessions);
+        self.reload_workers();
         if !errors.is_empty() {
             tracing::warn!(errors = ?errors, "some Windows handover sessions failed to adopt");
         }
@@ -4792,9 +4849,13 @@ impl SessionManager {
             None
         } else {
             let cwd = output.replay_tail(replay_len, &replay)?;
-            output.output_seq = h_sess.output_seq;
-            output.logged_output_seq = h_sess.logged_output_seq();
-            output.logged_tail_bytes = h_sess.logged_tail_bytes().min(output.bytes_logged);
+            output.output_seq = output.output_seq.max(h_sess.output_seq);
+            if let Some(seq) = h_sess.logged_output_seq {
+                output.logged_output_seq = seq;
+            }
+            if let Some(tail_bytes) = h_sess.logged_tail_bytes {
+                output.logged_tail_bytes = tail_bytes.min(output.bytes_logged);
+            }
             cwd
         };
         replay_gate.enable(spawned.writer)?;
@@ -4858,6 +4919,7 @@ impl SessionManager {
         let actor_clean_exit = Arc::clone(&clean_exit);
         let lifecycle = Arc::new(ActorLifecycleShared::default());
         let actor_lifecycle = Arc::clone(&lifecycle);
+        let lifecycle_hooks = self.actor_lifecycle_hooks();
 
         let worker = thread::Builder::new()
             .name("session-actor-worker".into())
@@ -4894,8 +4956,8 @@ impl SessionManager {
                     event_log: VecDeque::new(),
                     next_event_seq: 1,
                     lifecycle: actor_lifecycle,
-                    exit_notify_tx: None,
-                    state_signal: None,
+                    exit_notify_tx: lifecycle_hooks.exit_notify_tx,
+                    state_signal: lifecycle_hooks.state_signal,
                     windows_shim: actor_shim,
                 };
                 run_actor(state, command_rx, output_rx);
@@ -4915,6 +4977,7 @@ impl SessionManager {
             clean_exit,
             windows_shim: Some(spawned.handle),
         };
+        let actor_token = actor.lifecycle.actor_token;
         sessions.insert(
             h_sess.id.clone(),
             ManagedSession::Live {
@@ -4927,6 +4990,7 @@ impl SessionManager {
                 agent_observed: false,
             },
         );
+        self.record_live_actor_token(&h_sess.id, actor_token);
         for (client, bytes) in std::mem::take(&mut h_sess.parked_input) {
             self.park_input_at(&h_sess.id, &client, bytes, Instant::now());
         }
@@ -4968,29 +5032,63 @@ impl SessionManager {
         };
         let mut recovered = 0usize;
         for entry in entries {
-            let (last_activity_ms, last_input_ms, agent, lease) =
-                match sessions.get(&entry.session_id) {
-                    Some(ManagedSession::Historical { session, lease }) => (
-                        session.persisted.last_activity_ms,
-                        session.persisted.last_input_ms,
-                        session.persisted.agent.clone(),
-                        lease.clone(),
-                    ),
-                    Some(ManagedSession::Live { .. }) => continue,
-                    _ => (0, 0, None, InputLeaseState::default()),
-                };
+            let (
+                instance_id,
+                output_seq,
+                bytes_logged,
+                logged_output_seq,
+                logged_tail_bytes,
+                last_activity_ms,
+                last_input_ms,
+                agent,
+                lease,
+                parent_session_id,
+                outlive_parent,
+            ) = match sessions.get(&entry.session_id) {
+                Some(ManagedSession::Historical { session, lease }) => (
+                    if session.persisted.instance_id.is_empty() {
+                        new_session_instance()
+                    } else {
+                        session.persisted.instance_id.clone()
+                    },
+                    session.persisted.output_seq,
+                    session.persisted.bytes_logged,
+                    (session.persisted.output_seq > 0).then_some(session.persisted.output_seq),
+                    (session.persisted.bytes_logged > 0).then_some(session.persisted.bytes_logged),
+                    session.persisted.last_activity_ms,
+                    session.persisted.last_input_ms,
+                    session.persisted.agent.clone(),
+                    lease.clone(),
+                    session.persisted.parent_session_id.clone(),
+                    session.persisted.outlive_parent,
+                ),
+                Some(ManagedSession::Live { .. }) => continue,
+                _ => (
+                    new_session_instance(),
+                    0,
+                    0,
+                    None,
+                    None,
+                    0,
+                    0,
+                    None,
+                    InputLeaseState::default(),
+                    None,
+                    false,
+                ),
+            };
             let mut h_sess = crate::handover::HandoverSession {
                 id: entry.session_id.clone(),
-                instance_id: new_session_instance(),
+                instance_id,
                 command: entry.command,
                 args: entry.args,
                 cwd: entry.cwd,
                 size: entry.size,
                 log_path: entry.log_path,
-                output_seq: 0,
-                bytes_logged: 0,
-                logged_output_seq: None,
-                logged_tail_bytes: None,
+                output_seq,
+                bytes_logged,
+                logged_output_seq,
+                logged_tail_bytes,
                 pid: entry.windows_shim.shim_pid,
                 process_identity: entry.windows_shim.shim_identity,
                 last_activity_ms,
@@ -5000,8 +5098,8 @@ impl SessionManager {
                 parked_input: Vec::new(),
                 agent,
                 terminal_modes: None,
-                parent_session_id: None,
-                outlive_parent: false,
+                parent_session_id,
+                outlive_parent,
                 windows_shim: Some(entry.windows_shim.clone()),
             };
             match self.adopt_one_windows_session(
@@ -5052,19 +5150,37 @@ impl SessionManager {
 
     /// Best-effort flush + detach used by Windows console shutdown rescue so
     /// live shims survive `CTRL_CLOSE_EVENT` and can be re-adopted immediately
-    /// by the detached replacement daemon.
+    /// by the detached replacement daemon. Returns `true` when at least one
+    /// live session was detached or lock contention prevented confirming zero
+    /// live sessions.
     #[cfg(windows)]
-    pub(crate) fn detach_windows_sessions_for_rescue(&self, budget: Duration) {
-        let senders: Vec<Sender<ActorCommand>> = match self.sessions.try_lock() {
-            Ok(sessions) => sessions
-                .values()
-                .filter_map(|managed| match managed {
-                    ManagedSession::Live { actor, .. } => Some(actor.tx.clone()),
-                    _ => None,
-                })
-                .collect(),
-            Err(_) => return,
+    pub(crate) fn detach_windows_sessions_for_rescue(&self, budget: Duration) -> bool {
+        let lock_deadline = Instant::now() + budget.min(Duration::from_millis(250));
+        let senders: Option<Vec<Sender<ActorCommand>>> = loop {
+            match self.sessions.try_lock() {
+                Ok(sessions) => {
+                    break Some(
+                        sessions
+                            .values()
+                            .filter_map(|managed| match managed {
+                                ManagedSession::Live { actor, .. } => Some(actor.tx.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                    );
+                }
+                Err(_) if Instant::now() < lock_deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break None,
+            }
         };
+        let Some(senders) = senders else {
+            return true;
+        };
+        if senders.is_empty() {
+            return false;
+        }
         let mut pending = Vec::new();
         for tx in senders {
             let (resp_tx, resp_rx) = mpsc::channel();
@@ -5083,13 +5199,24 @@ impl SessionManager {
             }
             let _ = rx.recv_timeout(remaining);
         }
-        if let Ok(mut sessions) = self.sessions.try_lock() {
-            for (_, managed) in sessions.drain() {
-                if let ManagedSession::Live { actor, .. } = managed {
-                    actor.detach();
+        let drain_deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match self.sessions.try_lock() {
+                Ok(mut sessions) => {
+                    for (_, managed) in sessions.drain() {
+                        if let ManagedSession::Live { actor, .. } = managed {
+                            actor.detach();
+                        }
+                    }
+                    break;
                 }
+                Err(_) if Instant::now() < drain_deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
             }
         }
+        true
     }
 
     #[cfg(any(unix, windows))]
@@ -5496,6 +5623,7 @@ impl SessionManager {
             clean_exit,
         };
 
+        let actor_token = actor.lifecycle.actor_token;
         sessions.insert(
             h_sess.id.clone(),
             ManagedSession::Live {
@@ -5511,6 +5639,7 @@ impl SessionManager {
                 agent_observed: false,
             },
         );
+        self.record_live_actor_token(&h_sess.id, actor_token);
 
         // Re-park whatever the outgoing daemon had parked for denied
         // clients, with a fresh TTL stamp: the bytes get a full window in
@@ -6611,6 +6740,7 @@ impl SessionApi for SessionManager {
             }
             bail!("session {} is no longer being restored", request.session_id);
         };
+        let actor_token = actor.lifecycle.actor_token;
         sessions.insert(
             request.session_id.clone(),
             ManagedSession::Live {
@@ -6648,11 +6778,8 @@ impl SessionApi for SessionManager {
             }
             return Err(error);
         }
+        self.record_live_actor_token(&request.session_id, actor_token);
         drop(sessions);
-        self.processed_exit_events
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&request.session_id);
         self.clear_pending_approval(&request.session_id);
         self.state_signal.notify();
 
@@ -6974,8 +7101,14 @@ impl SessionApi for SessionManager {
                                 } else {
                                     now_ms.saturating_sub(probe.last_activity_ms)
                                 };
-                                let approval_reason = self
-                                    .pending_approval_reason_for(&session_id, &probe.visible_rows);
+                                let approval_reason = if probe.exited {
+                                    None
+                                } else {
+                                    self.pending_approval_reason_for(
+                                        &session_id,
+                                        &probe.visible_rows,
+                                    )
+                                };
                                 let pending_approval = approval_reason.is_some();
                                 let matched_output = request
                                     .output_contains
@@ -9832,7 +9965,7 @@ struct ActorState {
     event_log: VecDeque<SessionEventEnvelope>,
     next_event_seq: u64,
     lifecycle: Arc<ActorLifecycleShared>,
-    exit_notify_tx: Option<Sender<SessionId>>,
+    exit_notify_tx: Option<Sender<(SessionId, u64)>>,
     state_signal: Option<Arc<SessionStateSignal>>,
     #[cfg(windows)]
     windows_shim: Option<Arc<crate::windows_shim::WindowsShimHandle>>,
@@ -10304,20 +10437,63 @@ impl ActorState {
         })
     }
 
+    #[cfg(any(windows, test))]
+    fn drain_output_for_windows_detach(&mut self, output_rx: &Receiver<ActorMessage>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            while let Ok(message) = output_rx.try_recv() {
+                match message {
+                    ActorMessage::Output(_) => self.handle_output(message),
+                    ActorMessage::OutputClosed(_) => return,
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            match output_rx.recv_timeout(remaining) {
+                Ok(message @ ActorMessage::Output(_)) => self.handle_output(message),
+                Ok(ActorMessage::OutputClosed(_)) | Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => return,
+            }
+        }
+    }
+
     #[cfg(windows)]
-    fn commit_detach_windows(&mut self) -> Result<crate::handover::Phase3SessionDelta> {
+    fn drain_and_detach_windows_shim(
+        &mut self,
+        shim: &crate::windows_shim::WindowsShimHandle,
+        output_rx: &Receiver<ActorMessage>,
+    ) -> Result<u64> {
+        // Stop the shim output worker and flush every buffered chunk through
+        // `ShimPtyReader` into `output_rx` BEFORE reading `last_output_offset`,
+        // because `ShimPtyReader::read` advances `last_output_offset` ahead of
+        // actor ingestion.
+        shim.stop_output_stream();
+        if !self.output_closed {
+            self.drain_output_for_windows_detach(output_rx);
+        }
         self.output.flush_pending_translated_bytes();
         let _ = self.output.log.flush();
+        let last_output_offset = shim.last_output_offset();
+        shim.send_detach_and_close_control(last_output_offset)?;
+        Ok(last_output_offset)
+    }
+
+    #[cfg(windows)]
+    fn commit_detach_windows(
+        &mut self,
+        output_rx: &Receiver<ActorMessage>,
+    ) -> Result<crate::handover::Phase3SessionDelta> {
         let id = self
             .event_session_id
             .clone()
             .ok_or_else(|| anyhow!("unmanaged actor cannot commit Windows detach"))?;
         let shim = self
             .windows_shim
-            .as_ref()
+            .clone()
             .ok_or_else(|| anyhow!("session has no Windows PTY shim handle"))?;
-        let last_output_offset = shim.last_output_offset();
-        shim.detach_and_ack(last_output_offset)?;
+        let last_output_offset = self.drain_and_detach_windows_shim(&shim, output_rx)?;
         Ok(crate::handover::Phase3SessionDelta {
             id,
             output_seq: self.output.output_seq,
@@ -10821,8 +10997,10 @@ impl ActorState {
             }
             #[cfg(windows)]
             ActorCommand::CommitDetachWindows { response } => {
-                let _ = response.send(self.commit_detach_windows());
-                false
+                let res = self.commit_detach_windows(output_rx);
+                let stop = self.windows_shim.is_some();
+                let _ = response.send(res);
+                stop
             }
             #[cfg(windows)]
             ActorCommand::RevokeWindowsHandover { response } => {
@@ -10831,15 +11009,20 @@ impl ActorState {
             }
             #[cfg(windows)]
             ActorCommand::FlushDetachWindowsForRescue { response } => {
-                self.output.flush_pending_translated_bytes();
-                let _ = self.output.log.flush();
-                let acked = self.windows_shim.as_ref().map(|shim| {
-                    let offset = shim.last_output_offset();
-                    let _ = shim.detach_and_ack(offset);
-                    offset
-                });
+                let acked = if let Some(shim) = self.windows_shim.clone() {
+                    let offset = match self.drain_and_detach_windows_shim(&shim, output_rx) {
+                        Ok(offset) => offset,
+                        Err(_) => shim.last_output_offset(),
+                    };
+                    Some(offset)
+                } else {
+                    self.output.flush_pending_translated_bytes();
+                    let _ = self.output.log.flush();
+                    None
+                };
+                let stop = acked.is_some();
                 let _ = response.send(acked);
-                false
+                stop
             }
             ActorCommand::TakeUnrecoveredLoss { response } => {
                 let _ = response.send(std::mem::take(&mut self.output.unlogged_bytes));
@@ -11308,7 +11491,7 @@ impl ActorState {
                 completed,
             });
             if let Some(tx) = &self.exit_notify_tx {
-                let _ = tx.send(session_id);
+                let _ = tx.send((session_id, self.lifecycle.actor_token));
             }
         }
         self.notify_state_signal();
@@ -15876,6 +16059,7 @@ impl SessionManager {
             self.actor_lifecycle_hooks(),
         )?;
         let actor_tx = actor.tx.clone();
+        let actor_token = actor.lifecycle.actor_token;
         let last_activity_ms = actor.last_activity_ms();
         let last_input_ms = actor.last_input_ms();
         let initial_cwd = last_known_cwd.clone();
@@ -15933,6 +16117,7 @@ impl SessionManager {
             }
             return Err(error);
         }
+        self.record_live_actor_token(&session_id, actor_token);
         drop(sessions);
 
         // Managed launches must not wait on an actor while holding the worker registry.
@@ -16233,6 +16418,10 @@ impl SessionManager {
         self.forget_judge_override(&session_id);
         self.clear_pending_approval(&session_id);
         self.processed_exit_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(id, _)| id != &session_id);
+        self.latest_actor_tokens
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&session_id);
@@ -28073,35 +28262,101 @@ mod tests {
         );
 
         // 3. Human unsubmitted draft blocks agent writes even without confirmation prompt.
+        // Start a non-interactive simulated agent session (not a foreground root shell) so wake
+        // has a genuine positive control before adding draft/approval guards.
         let draft_target = manager
-            .start_session(StartSessionRequest::new(long_running_shell_command()))
+            .start_session(shell_command_request(
+                "printf 'claude> '; sleep 30",
+                "echo claude> & ping -n 30 127.0.0.1 >nul",
+                true,
+            ))
             .expect("start draft target");
+        let draft_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = manager
+                .snapshot_session(draft_target.clone())
+                .expect("snap");
+            if snap.visible_rows.iter().any(|row| row.contains("claude>")) {
+                break;
+            }
+            assert!(
+                Instant::now() < draft_deadline,
+                "timed out waiting for claude> prompt on draft target"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let clean_wake = manager
+            .send_session_message_with_options(
+                SendSessionMessageRequest::new(
+                    sender.clone(),
+                    draft_target.clone(),
+                    "positive-control".to_string(),
+                )
+                .with_wake(true),
+            )
+            .expect("send clean positive control");
+        assert!(
+            clean_wake.woke,
+            "wake positive control must succeed when no draft or approval guard is active"
+        );
+        // Clear WAKE_NUDGE_COOLDOWN before re-testing wake against draft guard? Actually
+        // check draft blocking via write_input AND verify draft blocks wake without cooldown masking.
+        let draft_wake_target = manager
+            .start_session(shell_command_request(
+                "printf 'claude> '; sleep 30",
+                "echo claude> & ping -n 30 127.0.0.1 >nul",
+                true,
+            ))
+            .expect("start draft wake target");
+        let draft_wake_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = manager
+                .snapshot_session(draft_wake_target.clone())
+                .expect("snap");
+            if snap.visible_rows.iter().any(|row| row.contains("claude>")) {
+                break;
+            }
+            assert!(
+                Instant::now() < draft_wake_deadline,
+                "timed out waiting for claude> prompt on draft wake target"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+
         let human_client = ClientId::new("human-tui").expect("client id");
-        manager
-            .acquire_input_lease(InputLeaseRequest {
-                session_id: draft_target.clone(),
-                client_id: human_client.clone(),
-                kind: InputControllerKind::Interactive,
-            })
-            .expect("acquire human lease");
-        manager
-            .write_input(WriteInputRequest {
-                session_id: draft_target.clone(),
-                client_id: human_client.clone(),
-                bytes: b"partial prompt".to_vec(),
-            })
-            .expect("write human draft");
+        for sid in [&draft_target, &draft_wake_target] {
+            manager
+                .acquire_input_lease(InputLeaseRequest {
+                    session_id: sid.clone(),
+                    client_id: human_client.clone(),
+                    kind: InputControllerKind::Interactive,
+                })
+                .expect("acquire human lease");
+            manager
+                .write_input(WriteInputRequest {
+                    session_id: sid.clone(),
+                    client_id: human_client.clone(),
+                    bytes: b"partial prompt".to_vec(),
+                })
+                .expect("write human draft");
+        }
 
         let draft_wake = manager
             .send_session_message_with_options(
-                SendSessionMessageRequest::new(sender, draft_target.clone(), "check".to_string())
-                    .with_wake(true),
+                SendSessionMessageRequest::new(
+                    sender,
+                    draft_wake_target.clone(),
+                    "check".to_string(),
+                )
+                .with_wake(true),
             )
             .expect("send while draft active");
         assert!(
             !draft_wake.woke,
             "wake must respect unsubmitted human draft"
         );
+        let _ = manager.shutdown_session(draft_wake_target);
 
         manager
             .acquire_input_lease(InputLeaseRequest {
@@ -29388,6 +29643,303 @@ mod tests {
         assert!(s.raw_output_prefix.is_empty());
     }
 
+    #[test]
+    fn exited_session_overlay_clears_pending_approval() {
+        let log_dir = unique_log_dir();
+        let manager = SessionManager::new(SessionManagerConfig::new(log_dir.clone()));
+        let sid = SessionId::new("exited-approval-test").unwrap();
+        manager.record_pending_approval(&sid, "Edit file?".to_string());
+
+        let mut exited_snap = SessionSnapshot {
+            output_seq: 0,
+            bytes_logged: 0,
+            size: SessionSize::default(),
+            styled_rows: Vec::new(),
+            styled_rows_start: 0,
+            visible_rows: vec!["Proceed? [y/N]".to_string()],
+            cursor: TerminalCursor {
+                row: 0,
+                col: 0,
+                visible: true,
+            },
+            current_working_directory: None,
+            context: None,
+            bracketed_paste_enabled: false,
+            exited: true,
+            exited_live: false,
+            raw_output: Vec::new(),
+            raw_output_start: 0,
+            raw_output_prefix: Vec::new(),
+            snippet: None,
+            snippet_detail: None,
+            agent: None,
+            parent_session_id: None,
+            outlive_parent: false,
+            pending_approval: false,
+            pending_approval_reason: None,
+        };
+        let _ = &mut exited_snap;
+
+        let overlaid = manager.overlay_manager_fields(exited_snap, &sid);
+        assert!(overlaid.exited);
+        assert!(!overlaid.pending_approval);
+        assert!(overlaid.pending_approval_reason.is_none());
+
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn wait_for_sessions_exited_live_session_clears_pending_approval() {
+        let log_dir = unique_log_dir();
+        let manager = SessionManager::new(SessionManagerConfig::new(log_dir.clone()));
+        let sid = manager
+            .start_session(shell_command_request(
+                "echo Proceed?; exit 0",
+                "echo Proceed?& exit 0",
+                false,
+            ))
+            .expect("start short-lived session");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let live_done = manager
+                .snapshot_session(sid.clone())
+                .map(|s| s.exited)
+                .unwrap_or(true);
+            if live_done || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        manager.record_pending_approval(&sid, "Edit file?".to_string());
+        let resp = manager
+            .wait_for_sessions(WaitForSessionsRequest {
+                session_ids: vec![sid.clone()],
+                mode: WaitForSessionsMode::Any,
+                idle_ms: 0,
+                output_contains: None,
+                for_inbox_session_id: None,
+                timeout_ms: 1000,
+            })
+            .expect("wait_for_sessions");
+        let status = resp.sessions.into_iter().next().expect("session status");
+        assert!(status.exited);
+        assert_eq!(status.outcome, SessionWaitOutcome::Exited);
+        assert!(!status.pending_approval);
+        assert!(status.pending_approval_reason.is_none());
+
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn stale_exit_notification_from_prior_actor_ignored_after_restore() {
+        let log_dir = unique_log_dir();
+        let manager = SessionManager::new(SessionManagerConfig::new(log_dir.clone()));
+
+        let parent = manager
+            .start_session(StartSessionRequest::new(long_running_shell_command()))
+            .expect("start parent");
+        let mut child_req = StartSessionRequest::new(long_running_shell_command());
+        child_req.parent_session_id = Some(parent.clone());
+        let child = manager.start_session(child_req).expect("start child");
+
+        // Exit the first interactive child cleanly so it is restorable, pushing
+        // `(child, token_1)` into `exit_notify_rx` without running
+        // `process_exit_notifications()` yet.
+        let child1_tx = {
+            let sessions = manager.sessions().expect("sessions");
+            match sessions.get(&child) {
+                Some(ManagedSession::Live { actor, .. }) => actor.tx.clone(),
+                _ => panic!("expected live child"),
+            }
+        };
+        request_write_input(&child1_tx, b"exit 0\n".to_vec()).expect("exit first child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !manager
+            .snapshot_session(child.clone())
+            .expect("snapshot child")
+            .exited
+        {
+            if Instant::now() >= deadline {
+                panic!("first child failed to exit");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Restore `child` directly with a new live interactive shell while the
+        // first actor's exit notification is still queued.
+        let restored = manager
+            .restore_session(RestoreSessionRequest {
+                session_id: child.clone(),
+                size: SessionSize::default(),
+            })
+            .expect("restore child session");
+        assert!(!restored.exited);
+
+        // Processing queued exit notifications must ignore the stale token from the
+        // superseded actor: no false `[worker exited]` inbox message to parent.
+        manager.process_exit_notifications();
+        let inbox_before = manager
+            .receive_session_messages(parent.clone())
+            .expect("receive parent inbox");
+        assert!(
+            inbox_before.is_empty(),
+            "stale exit notification emitted false alert: {inbox_before:?}"
+        );
+
+        // Trigger a genuine exit on the restored actor and confirm its newer token IS processed.
+        let child2_tx = {
+            let sessions = manager.sessions().expect("sessions");
+            match sessions.get(&child) {
+                Some(ManagedSession::Live { actor, .. }) => actor.tx.clone(),
+                _ => panic!("expected restored live child"),
+            }
+        };
+        request_write_input(&child2_tx, b"exit 0\n".to_vec()).expect("exit restored child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !manager
+            .snapshot_session(child.clone())
+            .expect("snapshot restored child")
+            .exited
+        {
+            if Instant::now() >= deadline {
+                panic!("restored child failed to exit");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        manager.process_exit_notifications();
+        let inbox_after = manager
+            .receive_session_messages(parent.clone())
+            .expect("receive parent inbox after real exit");
+        assert!(
+            inbox_after
+                .iter()
+                .any(|m| m.body.contains("[worker exited]")),
+            "expected real exit alert for restored actor, got {inbox_after:?}"
+        );
+
+        let _ = manager.shutdown_session(parent);
+        let _ = manager.shutdown_session(child);
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn drain_output_for_windows_detach_ingests_buffered_chunks_without_marking_exited() {
+        let log_dir = unique_log_dir();
+        let log_path = log_dir.join("detach-drain.log");
+        let (command, args) = if cfg!(windows) {
+            (
+                "cmd.exe".to_string(),
+                vec!["/C".to_string(), "ping -n 5 127.0.0.1 >nul".to_string()],
+            )
+        } else {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "sleep 5".to_string()],
+            )
+        };
+        let runtime = spawn_pty_runtime(
+            SessionConfig {
+                command,
+                args,
+                cwd: None,
+                size: SessionSize::default(),
+                log_path: log_path.clone(),
+                session_id: None,
+            },
+            LogInitialization::Truncate,
+        )
+        .expect("spawn pty runtime");
+        let PtyRuntime {
+            master,
+            child,
+            process_identity,
+            reader: _reader,
+            writer,
+            output,
+            size,
+            current_working_directory,
+            #[cfg(windows)]
+                windows_shim: _windows_shim,
+        } = runtime;
+
+        let (writer_tx, _writer_rx) = mpsc::sync_channel(1);
+        let mut state = ActorState {
+            child_exited: Arc::new(AtomicBool::new(false)),
+            master,
+            child,
+            process_identity,
+            _writer: writer,
+            writer_tx,
+            output,
+            size,
+            exited: false,
+            exited_flag: Arc::new(AtomicBool::new(false)),
+            output_closed: false,
+            exit_broadcasted: false,
+            current_working_directory,
+            context: None,
+            is_interactive_shell: false,
+            event_session_id: Some(SessionId::new("detach-drain-test").expect("session id")),
+            dirty_tx: None,
+            last_activity_ms: Arc::new(AtomicU64::new(1)),
+            last_input_ms: Arc::new(AtomicU64::new(0)),
+            clean_exit: Arc::new(AtomicBool::new(false)),
+            cwd_update_tx: None,
+            agent_update_tx: None,
+            agent_tracker: crate::agent_detect::FgAgentTracker::seeded(None),
+            global_senders: None,
+            context_resend_pending: false,
+            last_context_broadcast: None,
+            last_cwd_poll: None,
+            subscribers: Vec::new(),
+            event_log: VecDeque::new(),
+            next_event_seq: 1,
+            lifecycle: Arc::default(),
+            exit_notify_tx: None,
+            state_signal: None,
+            #[cfg(windows)]
+            windows_shim: _windows_shim,
+        };
+
+        let (output_tx, output_rx) = mpsc::sync_channel(8);
+        output_tx
+            .send(ActorMessage::Output(b"chunk-one\r\n".to_vec()))
+            .expect("send chunk 1");
+        output_tx
+            .send(ActorMessage::Output(b"chunk-two\r\n".to_vec()))
+            .expect("send chunk 2");
+        output_tx
+            .send(ActorMessage::OutputClosed(Ok(())))
+            .expect("send OutputClosed");
+        drop(output_tx);
+
+        state.drain_output_for_windows_detach(&output_rx);
+        state.output.flush_pending_translated_bytes();
+        let _ = state.output.log.flush();
+
+        assert!(!state.exited, "detach drain must not mark actor exited");
+        assert!(
+            !state.output_closed,
+            "detach drain must not set output_closed via handle_output(OutputClosed)"
+        );
+        assert!(state.output.output_seq >= 2);
+        let logged = fs::read_to_string(&log_path).expect("read drained log");
+        assert!(
+            logged.contains("chunk-one"),
+            "missing chunk-one in {logged:?}"
+        );
+        assert!(
+            logged.contains("chunk-two"),
+            "missing chunk-two in {logged:?}"
+        );
+
+        let _ = state.child.kill();
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
     #[cfg(windows)]
     #[test]
     fn dropping_session_manager_terminates_windows_pty_shim() {
@@ -29429,6 +29981,61 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+
+        let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn commit_detach_windows_drains_buffered_output_before_ack() {
+        if crate::windows_shim::locate_shim_binary().is_none() {
+            return;
+        }
+
+        let log_dir = unique_log_dir();
+        let manager = SessionManager::new(SessionManagerConfig::new(log_dir.clone()));
+        let session_id = manager
+            .start_session(shell_command_request(
+                "true",
+                "echo DRAIN_ACK_MARKER && ping -n 5 127.0.0.1 >nul",
+                false,
+            ))
+            .expect("start Windows session");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = manager
+                .snapshot_session(session_id.clone())
+                .expect("snapshot");
+            if snap
+                .visible_rows
+                .iter()
+                .any(|row| row.contains("DRAIN_ACK_MARKER"))
+                || Instant::now() >= deadline
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let cmd_tx = {
+            let sessions = manager.sessions().expect("sessions lock");
+            match sessions.get(&session_id) {
+                Some(ManagedSession::Live { actor, .. }) => actor.tx.clone(),
+                _ => panic!("expected live session"),
+            }
+        };
+        let (resp_tx, resp_rx) = mpsc::channel();
+        cmd_tx
+            .send(ActorCommand::CommitDetachWindows { response: resp_tx })
+            .expect("send CommitDetachWindows");
+        let delta = resp_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recv CommitDetachWindows response")
+            .expect("commit_detach_windows result");
+        assert!(delta.last_output_offset > 0);
+        assert!(delta.output_seq > 0);
+        assert!(delta.bytes_logged > 0);
 
         let _ = fs::remove_dir_all(&log_dir);
     }

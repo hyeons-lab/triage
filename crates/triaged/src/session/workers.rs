@@ -107,7 +107,7 @@ impl SessionManager {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn reload_workers(&self) {
         let mut guard = self
             .worker_registry
@@ -646,8 +646,18 @@ impl SessionManager {
     }
 
     fn cleanup_worker_group(&self, request: CleanupWorkerGroup) -> Result<WorkerResponse> {
-        // Phase 1: commit Closing/Cancelled state and snapshot target sessions under the lock.
-        let (targets, mut group_snapshot, has_pending) = {
+        self.cleanup_worker_group_with_budget(request, CLEANUP_BUDGET)
+    }
+
+    pub(crate) fn cleanup_worker_group_with_budget(
+        &self,
+        request: CleanupWorkerGroup,
+        budget: std::time::Duration,
+    ) -> Result<WorkerResponse> {
+        let deadline = std::time::Instant::now() + budget;
+        // Phase 1: commit Closing/Cancelled state, wait for any in-flight launches
+        // in the selected set to settle, and snapshot target sessions under lock.
+        let (targets, still_in_flight, mut group_snapshot, has_pending) = {
             let mut guard = self
                 .worker_registry
                 .lock()
@@ -656,75 +666,122 @@ impl SessionManager {
                 !self.handover_in_flight(),
                 "a handover is in progress; retry after the daemon swap"
             );
+            let mut selected = HashSet::new();
+            {
+                let registry = guard
+                    .as_mut()
+                    .map_err(|e| anyhow!("worker registry unavailable: {e}"))?;
+                let i = registry.group_index(&request.group_id)?;
+                let group = &registry.groups[i];
+                if let Some(id) = &request.subtree_session_id {
+                    ensure!(
+                        group.workers.iter().any(|w| w.session.session_id == *id),
+                        "subtree must be a worker in this group; root cleanup is forbidden"
+                    );
+                    selected.insert(id.clone());
+                    loop {
+                        let previous = selected.len();
+                        for worker in &group.workers {
+                            if selected.contains(&worker.parent.session_id) {
+                                selected.insert(worker.session.session_id.clone());
+                            }
+                        }
+                        if previous == selected.len() {
+                            break;
+                        }
+                    }
+                } else {
+                    selected.extend(group.workers.iter().map(|w| w.session.session_id.clone()));
+                }
+                let mut next = registry.clone();
+                if request.subtree_session_id.is_none() {
+                    next.groups[i].phase = WorkerGroupPhase::Closing;
+                }
+                for worker in &mut next.groups[i].workers {
+                    if selected.contains(&worker.session.session_id) && !worker.phase.is_terminal()
+                    {
+                        worker.phase = WorkerPhase::Cancelled;
+                    }
+                }
+                for worker in &next.groups[i].workers {
+                    if selected.contains(&worker.session.session_id) {
+                        next.launches.remove(&worker.task_id);
+                    }
+                }
+                // Commit cancellation before terminating processes or waiting on in-flight
+                // launches so concurrent commit_group_worker_launch aborts and failed
+                // cleanups stay safely retryable.
+                self.save_workers(registry, next)?;
+            }
+
+            loop {
+                let waiting_for_launch = guard
+                    .as_ref()
+                    .ok()
+                    .and_then(|reg| reg.group_index(&request.group_id).ok().map(|i| (reg, i)))
+                    .is_some_and(|(reg, i)| {
+                        reg.groups[i].workers.iter().any(|w| {
+                            selected.contains(&w.session.session_id)
+                                && reg.launches_in_flight.contains(&w.task_id)
+                        })
+                    });
+                if !waiting_for_launch {
+                    break;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next_guard, wait_res) = self
+                    .worker_launch_signal
+                    .wait_timeout(guard, deadline.saturating_duration_since(now))
+                    .map_err(|_| anyhow!("worker registry lock poisoned"))?;
+                guard = next_guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+
             let registry = guard
                 .as_mut()
                 .map_err(|e| anyhow!("worker registry unavailable: {e}"))?;
             let i = registry.group_index(&request.group_id)?;
-            let group = &registry.groups[i];
-            let mut selected = HashSet::new();
-            if let Some(id) = &request.subtree_session_id {
-                ensure!(
-                    group.workers.iter().any(|w| w.session.session_id == *id),
-                    "subtree must be a worker in this group; root cleanup is forbidden"
-                );
-                selected.insert(id.clone());
-                loop {
-                    let previous = selected.len();
-                    for worker in &group.workers {
-                        if selected.contains(&worker.parent.session_id) {
-                            selected.insert(worker.session.session_id.clone());
-                        }
-                    }
-                    if previous == selected.len() {
-                        break;
-                    }
+            let mut targets = Vec::new();
+            let mut still_in_flight = Vec::new();
+            for worker in registry.groups[i].workers.iter().rev() {
+                if !selected.contains(&worker.session.session_id) || worker.session_closed {
+                    continue;
                 }
-            } else {
-                selected.extend(group.workers.iter().map(|w| w.session.session_id.clone()));
-            }
-            let mut next = registry.clone();
-            if request.subtree_session_id.is_none() {
-                next.groups[i].phase = WorkerGroupPhase::Closing;
-            }
-            for worker in &mut next.groups[i].workers {
-                if selected.contains(&worker.session.session_id) && !worker.phase.is_terminal() {
-                    worker.phase = WorkerPhase::Cancelled;
+                if registry.launches_in_flight.contains(&worker.task_id) {
+                    still_in_flight.push(worker.session.session_id.to_string());
+                } else {
+                    targets.push((worker.task_id.clone(), worker.session.clone()));
                 }
             }
-            for worker in &next.groups[i].workers {
-                if selected.contains(&worker.session.session_id) {
-                    next.launches.remove(&worker.task_id);
-                }
-            }
-            let targets = next.groups[i]
-                .workers
-                .iter()
-                .rev()
-                .filter(|worker| {
-                    selected.contains(&worker.session.session_id) && !worker.session_closed
-                })
-                .map(|worker| (worker.task_id.clone(), worker.session.clone()))
-                .collect::<Vec<_>>();
             if targets.is_empty()
+                && still_in_flight.is_empty()
                 && (request.subtree_session_id.is_none()
-                    || next.groups[i].phase == WorkerGroupPhase::Closing)
-                && next.groups[i].workers.iter().all(|w| w.session_closed)
+                    || registry.groups[i].phase == WorkerGroupPhase::Closing)
+                && registry.groups[i].workers.iter().all(|w| w.session_closed)
+                && registry.groups[i].phase != WorkerGroupPhase::Closed
             {
+                let mut next = registry.clone();
                 next.groups[i].phase = WorkerGroupPhase::Closed;
+                self.save_workers(registry, next)?;
             }
-            // Commit cancellation before terminating processes so failed cleanup is safely retryable.
-            self.save_workers(registry, next)?;
             let snapshot = registry.groups[i].clone();
             let has_targets = !targets.is_empty();
-            (targets, snapshot, has_targets)
+            (targets, still_in_flight, snapshot, has_targets)
         };
 
         // Phase 2: terminate selected sessions off-lock so other groups can update concurrently.
         let mut closed = Vec::new();
         let mut newly_closed_tasks = HashSet::new();
         let mut errors = BTreeMap::new();
+        for sid in still_in_flight {
+            errors.insert(sid, "worker launch still in flight; retry cleanup".into());
+        }
         if has_pending {
-            let deadline = std::time::Instant::now() + CLEANUP_BUDGET;
             for (task_id, identity) in targets {
                 if self.session_awaits_adoption(&identity.session_id) {
                     errors.insert(

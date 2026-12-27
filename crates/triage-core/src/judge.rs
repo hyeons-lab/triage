@@ -172,6 +172,8 @@ pub struct JudgeVerdict {
     /// recorded in the audit log. Rule-sourced verdicts name the rule; model
     /// verdicts say so, since the model is not asked to explain itself.
     pub reason: String,
+    #[serde(default)]
+    pub unjudged_tool: bool,
 }
 
 impl JudgeVerdict {
@@ -182,6 +184,18 @@ impl JudgeVerdict {
             decision: JudgeDecision::Ask,
             source: JudgeSource::Fallback,
             reason: reason.into(),
+            unjudged_tool: false,
+        }
+    }
+
+    /// Verdict for a tool outside the judge's domain rather than an active safety
+    /// block or model decision.
+    pub fn unjudged_tool(tool_name: impl std::fmt::Display) -> Self {
+        Self {
+            decision: JudgeDecision::Ask,
+            source: JudgeSource::Fallback,
+            reason: format!("tool {tool_name} is not judged"),
+            unjudged_tool: true,
         }
     }
 
@@ -193,17 +207,26 @@ impl JudgeVerdict {
             decision: JudgeDecision::Deny,
             source: JudgeSource::DenyRule,
             reason: format!("blocked by deny rule: {rule}"),
+            unjudged_tool: false,
         }
     }
 
     /// True when this fallback verdict came from a tool outside the judge's
-    /// domain (`"tool <name> is not judged"`) rather than an active safety block
-    /// or model decision.
+    /// domain rather than an active safety block or model decision.
     pub fn is_unjudged_tool(&self) -> bool {
-        self.decision == JudgeDecision::Ask
+        self.unjudged_tool
+            && self.decision == JudgeDecision::Ask
             && self.source == JudgeSource::Fallback
-            && self.reason.starts_with("tool ")
-            && self.reason.ends_with(" is not judged")
+    }
+
+    /// True when an `Ask` verdict requires operator intervention (excluding
+    /// passive deferrals like unjudged tools or disabled/off judging).
+    pub fn is_blocking_ask(&self) -> bool {
+        self.decision == JudgeDecision::Ask
+            && !self.is_unjudged_tool()
+            && (self.source != JudgeSource::Fallback
+                || (!self.reason.starts_with("judging is disabled")
+                    && !self.reason.starts_with("judging is off")))
     }
 }
 
@@ -295,7 +318,14 @@ mod tests {
 
     #[test]
     fn is_unjudged_tool_matches_only_unjudged_fallback_verdicts() {
-        assert!(JudgeVerdict::fallback("tool future_tool is not judged").is_unjudged_tool());
+        let unjudged = JudgeVerdict::unjudged_tool("future_tool");
+        assert!(unjudged.is_unjudged_tool());
+        assert!(!unjudged.is_blocking_ask());
+
+        let legacy_string_fallback = JudgeVerdict::fallback("tool future_tool is not judged");
+        assert!(!legacy_string_fallback.is_unjudged_tool());
+        assert!(legacy_string_fallback.is_blocking_ask());
+
         assert!(
             !JudgeVerdict::fallback("requires manual approval: recursive forced delete")
                 .is_unjudged_tool()
@@ -305,6 +335,7 @@ mod tests {
                 decision: JudgeDecision::Ask,
                 source: JudgeSource::Model,
                 reason: "tool something is not judged".to_string(),
+                unjudged_tool: true,
             }
             .is_unjudged_tool()
         );
@@ -313,10 +344,21 @@ mod tests {
                 decision: JudgeDecision::Allow,
                 source: JudgeSource::AllowRule,
                 reason: "read-only tool call: swarm".to_string(),
+                unjudged_tool: true,
             }
             .is_unjudged_tool()
         );
         assert!(!JudgeVerdict::deny_rule("rm -rf /").is_unjudged_tool());
+        assert!(!JudgeVerdict::fallback("judging is disabled for session").is_blocking_ask());
+        assert!(!JudgeVerdict::fallback("judging is off for session").is_blocking_ask());
+        assert!(JudgeVerdict::fallback("requires manual approval: rm -rf").is_blocking_ask());
+
+        let deserialized_without_flag: JudgeVerdict = serde_json::from_str(
+            r#"{"decision":"ask","source":"fallback","reason":"tool future_tool is not judged"}"#,
+        )
+        .expect("deserialize legacy verdict");
+        assert!(!deserialized_without_flag.unjudged_tool);
+        assert!(!deserialized_without_flag.is_unjudged_tool());
     }
 
     #[test]

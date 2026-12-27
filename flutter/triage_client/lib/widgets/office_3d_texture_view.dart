@@ -205,11 +205,8 @@ Color? office3dStatusDotColor(Office3DProjectedLabel label) {
   };
 }
 
-String _clipLabelText(String text, int maxLen) {
-  if (text.length <= maxLen) return text;
-  if (maxLen <= 3) return text.substring(0, maxLen);
-  return '${text.substring(0, maxLen - 3)}...';
-}
+String _clipLabelText(String text, int maxLen) =>
+    truncateRunesWithEllipsis(text, maxLen, trimRightBeforeEllipsis: false);
 
 String _formatCompactSessionLabel(String raw, int maxLen) {
   final trimmed = raw.trim();
@@ -690,20 +687,30 @@ class Office3DTextureController {
     final w = (args['width'] as num?)?.toInt() ?? 0;
     final h = (args['height'] as num?)?.toInt() ?? 0;
     final raw = args['labels']?.toString() ?? '[]';
-    final decoded = jsonDecode(raw);
-    if (decoded is List) {
-      final labels = [
-        for (final item in decoded)
-          if (item is Map)
-            Office3DProjectedLabel.fromJson(Map<String, dynamic>.from(item)),
-      ];
-      onLabelsUpdated?.call(w, h, labels);
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        final labels = [
+          for (final item in decoded)
+            if (item is Map)
+              Office3DProjectedLabel.fromJson(Map<String, dynamic>.from(item)),
+        ];
+        onLabelsUpdated?.call(w, h, labels);
+      }
+    } catch (_) {
+      // Ignore malformed label payloads during teardown or partial FFI writes.
     }
   }
 
   Future<void> disposeTexture() async {
     _channel.setMethodCallHandler(null);
-    await _channel.invokeMethod<void>('dispose');
+    try {
+      await _channel.invokeMethod<void>('dispose');
+    } on MissingPluginException {
+      // Ignore missing platform channel during widget teardown or headless tests.
+    } on PlatformException {
+      // Ignore transient platform channel teardown errors.
+    }
   }
 
   Future<void> setPaused(bool paused) =>
@@ -728,12 +735,20 @@ class Office3DTextureController {
     required double y,
     required double viewportW,
     required double viewportH,
-  }) => _channel.invokeMethod<String>('hitTest', {
-    'x': x,
-    'y': y,
-    'viewportW': viewportW,
-    'viewportH': viewportH,
-  });
+  }) async {
+    try {
+      return await _channel.invokeMethod<String>('hitTest', {
+        'x': x,
+        'y': y,
+        'viewportW': viewportW,
+        'viewportH': viewportH,
+      });
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 
   Future<String?> setHover({
     required double x,
@@ -907,13 +922,13 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
     if (widget.resetToken != oldWidget.resetToken && _textureId != null) {
       unawaited(_controller.resetCamera());
     }
+    _pushScene();
     if ((widget.focusToken != oldWidget.focusToken ||
             widget.focusTargetId != oldWidget.focusTargetId) &&
         widget.focusTargetId != null &&
         _textureId != null) {
       unawaited(_controller.focusTarget(widget.focusTargetId!));
     }
-    _pushScene();
   }
 
   void _pushScene() {
@@ -1063,19 +1078,20 @@ class _Office3DTextureViewState extends State<Office3DTextureView>
               behavior: HitTestBehavior.opaque,
               onScaleStart: (_) => _lastScale = 1.0,
               onScaleUpdate: (details) {
-                if (details.pointerCount >= 2 &&
-                    (details.scale - _lastScale).abs() > 0.01) {
-                  final delta = (_lastScale - details.scale) * 8.0;
-                  _lastScale = details.scale;
-                  unawaited(_controller.zoom(delta));
-                } else {
-                  unawaited(
-                    _controller.orbit(
-                      details.focalPointDelta.dx,
-                      details.focalPointDelta.dy,
-                    ),
-                  );
+                if (details.pointerCount >= 2) {
+                  if ((details.scale - _lastScale).abs() > 0.01) {
+                    final delta = (_lastScale - details.scale) * 8.0;
+                    _lastScale = details.scale;
+                    unawaited(_controller.zoom(delta));
+                  }
+                  return;
                 }
+                unawaited(
+                  _controller.orbit(
+                    details.focalPointDelta.dx,
+                    details.focalPointDelta.dy,
+                  ),
+                );
               },
               onTapUp: (details) async {
                 final labelHit = _hitTestProjectedLabel(

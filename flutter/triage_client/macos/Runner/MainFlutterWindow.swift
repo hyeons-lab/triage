@@ -117,6 +117,7 @@ private final class WgpuOfficeLibrary {
     candidates.append(
       "\(Bundle.main.bundlePath)/Contents/Frameworks/libtriage_office_wgpu.dylib"
     )
+#if DEBUG
     var probe = Bundle.main.bundleURL
     for _ in 0..<8 {
       probe = probe.deletingLastPathComponent()
@@ -125,7 +126,7 @@ private final class WgpuOfficeLibrary {
       ).path
       candidates.append(devPath)
     }
-    candidates.append("libtriage_office_wgpu.dylib")
+#endif
 
     for path in candidates {
       if let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL),
@@ -176,11 +177,40 @@ private final class OfficeTextureSession: NSObject, FlutterTexture {
     super.init()
 
     let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+    notifyLock.lock()
+    defer { notifyLock.unlock() }
     guard let created = lib.create(width, height, onOfficeFrameReady, selfPtr) else {
       return nil
     }
     self.handle = created
     self.textureId = registry.register(self)
+  }
+
+  private func copyUtf8String(
+    initialCapacity: Int,
+    maxCapacity: Int = 4 * 1024 * 1024,
+    _ writer: (UnsafeMutablePointer<UInt8>?, UInt) -> UInt
+  ) -> String? {
+    var cap = initialCapacity
+    var buf = [UInt8](repeating: 0, count: cap)
+    var count = Int(
+      buf.withUnsafeMutableBytes { raw in
+        writer(raw.bindMemory(to: UInt8.self).baseAddress, UInt(raw.count))
+      }
+    )
+    guard count > 0 else { return nil }
+    if count > cap {
+      guard count <= maxCapacity else { return nil }
+      cap = count
+      buf = [UInt8](repeating: 0, count: cap)
+      count = Int(
+        buf.withUnsafeMutableBytes { raw in
+          writer(raw.bindMemory(to: UInt8.self).baseAddress, UInt(raw.count))
+        }
+      )
+      guard count > 0 && count <= cap else { return nil }
+    }
+    return String(bytes: buf.prefix(count), encoding: .utf8)
   }
 
   func notifyFrameReady() {
@@ -211,11 +241,9 @@ private final class OfficeTextureSession: NSObject, FlutterTexture {
     var h: UInt32 = 0
     guard lib.latestSize(handle, &w, &h), w > 0, h > 0 else { return }
 
-    var buf = [UInt8](repeating: 0, count: 65536)
-    let count = buf.withUnsafeMutableBytes { raw in
-      lib.copyLabels(handle, raw.bindMemory(to: UInt8.self).baseAddress, UInt(raw.count))
-    }
-    guard count > 0, let json = String(bytes: buf.prefix(Int(count)), encoding: .utf8) else {
+    guard let json = copyUtf8String(initialCapacity: 65536, { ptr, cap in
+      lib.copyLabels(handle, ptr, cap)
+    }) else {
       return
     }
     if json != lastPushedLabels {
@@ -331,38 +359,16 @@ private final class OfficeTextureSession: NSObject, FlutterTexture {
 
   func hitTest(x: Float, y: Float, viewportW: Float, viewportH: Float) -> String? {
     guard let handle else { return nil }
-    var buf = [UInt8](repeating: 0, count: 512)
-    let count = buf.withUnsafeMutableBytes { raw in
-      lib.hitTest(
-        handle,
-        x,
-        y,
-        viewportW,
-        viewportH,
-        raw.bindMemory(to: UInt8.self).baseAddress,
-        UInt(raw.count)
-      )
+    return copyUtf8String(initialCapacity: 512) { ptr, cap in
+      lib.hitTest(handle, x, y, viewportW, viewportH, ptr, cap)
     }
-    guard count > 0 else { return nil }
-    return String(bytes: buf.prefix(Int(count)), encoding: .utf8)
   }
 
   func setHover(x: Float, y: Float, viewportW: Float, viewportH: Float) -> String? {
     guard let handle, let setHoverFn = lib.setHover else { return nil }
-    var buf = [UInt8](repeating: 0, count: 512)
-    let count = buf.withUnsafeMutableBytes { raw in
-      setHoverFn(
-        handle,
-        x,
-        y,
-        viewportW,
-        viewportH,
-        raw.bindMemory(to: UInt8.self).baseAddress,
-        UInt(raw.count)
-      )
+    return copyUtf8String(initialCapacity: 512) { ptr, cap in
+      setHoverFn(handle, x, y, viewportW, viewportH, ptr, cap)
     }
-    guard count > 0 else { return nil }
-    return String(bytes: buf.prefix(Int(count)), encoding: .utf8)
   }
 
   func clearHover() {
@@ -387,11 +393,9 @@ private final class OfficeTextureSession: NSObject, FlutterTexture {
     var w: UInt32 = 0
     var h: UInt32 = 0
     guard lib.latestSize(handle, &w, &h), w > 0, h > 0 else { return nil }
-    var buf = [UInt8](repeating: 0, count: 65536)
-    let count = buf.withUnsafeMutableBytes { raw in
-      lib.copyLabels(handle, raw.bindMemory(to: UInt8.self).baseAddress, UInt(raw.count))
-    }
-    guard count > 0, let json = String(bytes: buf.prefix(Int(count)), encoding: .utf8) else {
+    guard let json = copyUtf8String(initialCapacity: 65536, { ptr, cap in
+      lib.copyLabels(handle, ptr, cap)
+    }) else {
       return nil
     }
     return [
@@ -433,6 +437,12 @@ final class Office3DTexturePlugin: NSObject {
     self.registry = registry
     self.channel = channel
     super.init()
+  }
+
+  deinit {
+    channel.setMethodCallHandler(nil)
+    session?.dispose()
+    session = nil
   }
 
   static func register(with controller: FlutterViewController) -> Office3DTexturePlugin {

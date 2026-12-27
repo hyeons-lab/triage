@@ -23,6 +23,7 @@ struct ControlState {
     surface_attached: bool,
     pending_input: Option<OfficeSceneInput>,
     pending_hover_id: Option<Option<String>>,
+    last_hover_id: Option<String>,
     pending_focus_id: Option<String>,
     orbit_dx: f32,
     orbit_dy: f32,
@@ -43,6 +44,7 @@ impl Default for ControlState {
             surface_attached: false,
             pending_input: None,
             pending_hover_id: None,
+            last_hover_id: None,
             pending_focus_id: None,
             orbit_dx: 0.0,
             orbit_dy: 0.0,
@@ -59,8 +61,20 @@ struct SharedState {
     detach_done: Condvar,
     snapshot_camera: Mutex<OrbitCamera>,
     snapshot_pickables: Mutex<Vec<PickSnapshot>>,
-    last_hover_id: Mutex<Option<String>>,
     latest_labels: Mutex<(u32, u32, String)>,
+}
+
+struct ThreadExitGuard<'a>(&'a Arc<SharedState>);
+
+impl Drop for ThreadExitGuard<'_> {
+    fn drop(&mut self) {
+        let mut ctrl = self.0.control.lock().unwrap_or_else(|p| p.into_inner());
+        ctrl.shutdown = true;
+        ctrl.surface_attached = false;
+        ctrl.detach_requested = false;
+        self.0.wake.notify_all();
+        self.0.detach_done.notify_all();
+    }
 }
 
 pub(crate) struct AndroidOfficeRuntime {
@@ -86,7 +100,6 @@ impl AndroidOfficeRuntime {
             detach_done: Condvar::new(),
             snapshot_camera: Mutex::new(OrbitCamera::default()),
             snapshot_pickables: Mutex::new(Vec::new()),
-            last_hover_id: Mutex::new(None),
             latest_labels: Mutex::new((width.max(64), height.max(64), "[]".to_string())),
         });
 
@@ -94,6 +107,7 @@ impl AndroidOfficeRuntime {
         let thread = thread::Builder::new()
             .name("triage-office-wgpu-android".to_string())
             .spawn(move || {
+                let _exit_guard = ThreadExitGuard(&thread_shared);
                 let mut env = match jvm.attach_current_thread_permanently() {
                     Ok(env) => env,
                     Err(_) => return,
@@ -387,6 +401,9 @@ impl AndroidOfficeRuntime {
     }
 
     fn orbit(&self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
         let mut ctrl = self
             .shared
             .control
@@ -399,6 +416,9 @@ impl AndroidOfficeRuntime {
     }
 
     fn zoom(&self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
         let mut ctrl = self
             .shared
             .control
@@ -424,6 +444,9 @@ impl AndroidOfficeRuntime {
     }
 
     fn hit_test(&self, x: f32, y: f32, vw: f32, vh: f32) -> Option<String> {
+        if !x.is_finite() || !y.is_finite() || !vw.is_finite() || !vh.is_finite() {
+            return None;
+        }
         let cam = self
             .shared
             .snapshot_camera
@@ -440,25 +463,13 @@ impl AndroidOfficeRuntime {
 
     fn set_hover(&self, x: f32, y: f32, vw: f32, vh: f32) -> Option<String> {
         let hit = self.hit_test(x, y, vw, vh);
-        let changed = {
-            let mut last = self
-                .shared
-                .last_hover_id
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if *last != hit {
-                *last = hit.clone();
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            let mut ctrl = self
-                .shared
-                .control
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+        let mut ctrl = self
+            .shared
+            .control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if ctrl.last_hover_id != hit {
+            ctrl.last_hover_id = hit.clone();
             ctrl.pending_hover_id = Some(hit.clone());
             ctrl.dirty = true;
             self.shared.wake.notify_all();
@@ -467,20 +478,12 @@ impl AndroidOfficeRuntime {
     }
 
     fn clear_hover(&self) {
-        let changed = {
-            let mut last = self
-                .shared
-                .last_hover_id
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            last.take().is_some()
-        };
-        if changed {
-            let mut ctrl = self
-                .shared
-                .control
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+        let mut ctrl = self
+            .shared
+            .control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if ctrl.last_hover_id.take().is_some() {
             ctrl.pending_hover_id = Some(None);
             ctrl.dirty = true;
             self.shared.wake.notify_all();

@@ -246,107 +246,10 @@ fn home_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home))
 }
 
-const LIFECYCLE_HOOK_EVENTS: &[&str] = &[
-    "PostToolUse",
-    "UserPromptSubmit",
-    "SubagentStart",
-    "SubagentStop",
-    "Stop",
-    "Notification",
-];
-
-fn build_lifecycle_hook_command(hook_cmd: &str, event_name: &str) -> String {
-    format!("{hook_cmd} --event {event_name}")
-}
-
-fn ensure_lifecycle_hooks_in_map(
-    map: &mut serde_json::Map<String, serde_json::Value>,
-    hook_cmd: &str,
-) -> bool {
-    let mut changed = false;
-    for event_name in LIFECYCLE_HOOK_EVENTS {
-        let desired_cmd = build_lifecycle_hook_command(hook_cmd, event_name);
-        let mut arr = map
-            .get(*event_name)
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        if !map.get(*event_name).is_some_and(|v| v.is_array()) {
-            changed = true;
-        }
-        let mut found = false;
-        for entry in &mut arr {
-            let Some(inner) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
-                continue;
-            };
-            for cmd_obj in inner.iter_mut() {
-                let Some(obj) = cmd_obj.as_object_mut() else {
-                    continue;
-                };
-                if let Some(existing) = obj.get("command").and_then(|c| c.as_str())
-                    && existing.contains("triage-hook")
-                {
-                    found = true;
-                    if existing != desired_cmd {
-                        obj.insert("command".to_string(), serde_json::json!(desired_cmd));
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !found {
-            arr.push(serde_json::json!({
-                "matcher": ".*",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": desired_cmd,
-                        "timeout": 5
-                    }
-                ]
-            }));
-            changed = true;
-        }
-        map.insert((*event_name).to_string(), serde_json::Value::Array(arr));
-    }
-    changed
-}
-
-fn upsert_settings_lifecycle_hooks(settings_path: &std::path::Path, hook_cmd: &str) -> bool {
-    if !settings_path.is_file() {
-        return false;
-    }
-    let Ok(content) = std::fs::read_to_string(settings_path) else {
-        return false;
-    };
-    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return false;
-    };
-    let Some(root) = json.as_object_mut() else {
-        return false;
-    };
-    let mut hooks_obj = root
-        .get("hooks")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    if !ensure_lifecycle_hooks_in_map(&mut hooks_obj, hook_cmd) {
-        return false;
-    }
-    root.insert("hooks".to_string(), serde_json::Value::Object(hooks_obj));
-    if let Ok(pretty) = serde_json::to_string_pretty(&json) {
-        let _ = atomic_write_file(settings_path, &pretty);
-        return true;
-    }
-    false
-}
-
 fn sync_global_agent_hooks_files(home: &std::path::Path) -> String {
     let hook_name = format!("triage-hook{}", std::env::consts::EXE_SUFFIX);
     let cargo_hook = home.join(".cargo").join("bin").join(&hook_name);
-    let hook_cmd = if cargo_hook.exists() {
-        crate::judge::format_hook_command(&cargo_hook)
-    } else {
-        "triage-hook".to_string()
-    };
+    let hook_cmd = crate::judge::resolve_hook_command_for_home(Some(home));
 
     let mut default_judge_map = serde_json::Map::new();
     default_judge_map.insert("enabled".to_string(), serde_json::json!(true));
@@ -365,7 +268,7 @@ fn sync_global_agent_hooks_files(home: &std::path::Path) -> String {
             }
         ]),
     );
-    ensure_lifecycle_hooks_in_map(&mut default_judge_map, &hook_cmd);
+    crate::judge::ensure_lifecycle_hooks_in_map(&mut default_judge_map, &hook_cmd);
     let content = serde_json::json!({
         "triage-approval-judge": serde_json::Value::Object(default_judge_map)
     });
@@ -376,34 +279,58 @@ fn sync_global_agent_hooks_files(home: &std::path::Path) -> String {
             home.join(".agents").join("hooks.json"),
         ];
         for path in hook_paths {
-            if !path.exists() {
-                let _ = atomic_write_file(&path, &json_str);
-                tracing::info!(path = %path.display(), "Configured global agent hooks");
-            } else if let Ok(existing_str) = std::fs::read_to_string(&path)
-                && let Ok(mut existing_val) =
-                    serde_json::from_str::<serde_json::Value>(&existing_str)
-                && let Some(obj) = existing_val.as_object_mut()
-            {
-                let mut judge_map = obj
-                    .get("triage-approval-judge")
-                    .and_then(|j| j.as_object())
-                    .cloned()
-                    .unwrap_or_default();
-                let judge_changed =
-                    crate::judge::repair_agents_judge_entry(&mut judge_map, &hook_cmd, None);
-                let lifecycle_changed = ensure_lifecycle_hooks_in_map(&mut judge_map, &hook_cmd);
-                if judge_changed || lifecycle_changed {
-                    obj.insert(
-                        "triage-approval-judge".to_string(),
-                        serde_json::Value::Object(judge_map),
-                    );
-                    if let Ok(updated_str) = serde_json::to_string_pretty(&existing_val) {
-                        let _ = atomic_write_file(&path, &updated_str);
-                        tracing::info!(
+            match std::fs::read_to_string(&path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = atomic_write_file(&path, &json_str);
+                    tracing::info!(path = %path.display(), "Configured global agent hooks");
+                }
+                Ok(existing_str) if existing_str.trim().is_empty() => {
+                    let _ = atomic_write_file(&path, &json_str);
+                    tracing::info!(path = %path.display(), "Configured global agent hooks");
+                }
+                Ok(existing_str) => {
+                    if let Ok(mut existing_val) =
+                        serde_json::from_str::<serde_json::Value>(&existing_str)
+                        && let Some(obj) = existing_val.as_object_mut()
+                    {
+                        let mut judge_map = obj
+                            .get("triage-approval-judge")
+                            .and_then(|j| j.as_object())
+                            .cloned()
+                            .unwrap_or_default();
+                        let judge_changed = crate::judge::repair_agents_judge_entry(
+                            &mut judge_map,
+                            &hook_cmd,
+                            None,
+                        );
+                        let lifecycle_changed =
+                            crate::judge::ensure_lifecycle_hooks_in_map(&mut judge_map, &hook_cmd);
+                        if judge_changed || lifecycle_changed {
+                            obj.insert(
+                                "triage-approval-judge".to_string(),
+                                serde_json::Value::Object(judge_map),
+                            );
+                            if let Ok(updated_str) = serde_json::to_string_pretty(&existing_val) {
+                                let _ = atomic_write_file(&path, &updated_str);
+                                tracing::info!(
+                                    path = %path.display(),
+                                    "Updated triage-approval-judge in agent hooks"
+                                );
+                            }
+                        }
+                    } else {
+                        tracing::warn!(
                             path = %path.display(),
-                            "Updated triage-approval-judge in agent hooks"
+                            "Skipping hooks sync for unreadable/invalid JSON hooks file"
                         );
                     }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        ?err,
+                        "Skipping hooks sync after read failure"
+                    );
                 }
             }
         }
@@ -433,7 +360,17 @@ fn sync_global_agent_hooks_files(home: &std::path::Path) -> String {
 /// Provisions global agent lifecycle hooks (in `~/.gemini/config/hooks.json` and `~/.agents/hooks.json`) if not already present.
 pub fn install_global_agent_hooks() {
     if let Ok(home) = home_dir() {
-        let hook_cmd = sync_global_agent_hooks_files(&home);
+        let muse_settings = crate::judge::resolve_muse_settings_path(None);
+        install_global_agent_hooks_with_paths(&home, &muse_settings);
+    }
+}
+
+fn install_global_agent_hooks_with_paths(
+    home: &std::path::Path,
+    muse_settings: &std::path::Path,
+) -> String {
+    {
+        let hook_cmd = sync_global_agent_hooks_files(home);
         {
             // Ensure ~/.gemini/settings.json and ~/.gemini/antigravity-cli/settings.json pre-approve command(*)
             // so EnsurePermissions lets triage-hook act as the authoritative safety judge without interactive prompts.
@@ -506,39 +443,54 @@ pub fn install_global_agent_hooks() {
 
             // Also ensure ~/.claude/settings.json is configured with the current hook command
             let claude_settings = home.join(".claude").join("settings.json");
-            if claude_settings.exists()
-                && (matches!(
-                    crate::judge::upsert_settings_pretooluse_hook(
+            match std::fs::metadata(&claude_settings) {
+                Ok(_) => {
+                    match crate::judge::upsert_settings_hooks(
                         &claude_settings,
                         &hook_cmd,
-                        true
-                    ),
-                    Ok(true)
-                ) || upsert_settings_lifecycle_hooks(&claude_settings, &hook_cmd))
-            {
-                tracing::info!(
+                        true,
+                        true,
+                    ) {
+                        Ok(true) => tracing::info!(
+                            path = %claude_settings.display(),
+                            "Configured Claude Code hooks"
+                        ),
+                        Ok(false) => {}
+                        Err(err) => tracing::warn!(
+                            path = %claude_settings.display(),
+                            ?err,
+                            "Skipping Claude Code hook configuration"
+                        ),
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => tracing::warn!(
                     path = %claude_settings.display(),
-                    "Configured Claude Code hooks"
-                );
+                    ?err,
+                    "Unable to inspect Claude Code settings.json"
+                ),
             }
 
             // Also ensure Muse settings.json is configured with the current hook command
-            let muse_settings = crate::judge::resolve_muse_settings_path(None);
             let should_configure_muse = muse_settings.is_file()
                 || muse_settings.parent().map(|p| p.is_dir()).unwrap_or(false)
                 || muse_cli_available();
-            if should_configure_muse
-                && (matches!(
-                    crate::judge::upsert_settings_pretooluse_hook(&muse_settings, &hook_cmd, true),
-                    Ok(true)
-                ) || upsert_settings_lifecycle_hooks(&muse_settings, &hook_cmd))
-            {
-                tracing::info!(
-                    path = %muse_settings.display(),
-                    "Configured Muse hooks"
-                );
+            if should_configure_muse {
+                match crate::judge::upsert_settings_hooks(muse_settings, &hook_cmd, true, true) {
+                    Ok(true) => tracing::info!(
+                        path = %muse_settings.display(),
+                        "Configured Muse hooks"
+                    ),
+                    Ok(false) => {}
+                    Err(err) => tracing::warn!(
+                        path = %muse_settings.display(),
+                        ?err,
+                        "Skipping Muse hook configuration"
+                    ),
+                }
             }
         }
+        hook_cmd
     }
 }
 
@@ -1406,6 +1358,78 @@ mod tests {
         assert!(
             agy_hook.is_file(),
             "non-unix install must not delete existing shim without replacement"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_home);
+    }
+
+    #[test]
+    fn sync_global_agent_hooks_configures_all_seven_claude_and_muse_hooks() {
+        let temp_home = std::env::temp_dir().join(format!(
+            "triage-claude-muse-hooks-test-{}",
+            rand::random::<u64>()
+        ));
+        let cargo_bin = temp_home.join(".cargo").join("bin");
+        std::fs::create_dir_all(&cargo_bin).expect("create cargo bin");
+        let hook_name = format!("triage-hook{}", std::env::consts::EXE_SUFFIX);
+        let expected_bin = cargo_bin.join(&hook_name);
+        std::fs::write(&expected_bin, "").expect("create fake triage-hook");
+
+        let claude_dir = temp_home.join(".claude");
+        std::fs::create_dir_all(&claude_dir).expect("create .claude");
+        let claude_settings = claude_dir.join("settings.json");
+        std::fs::write(&claude_settings, r#"{"theme":"dark"}"#).expect("write claude settings");
+
+        let muse_dir = temp_home.join(".config").join("muse");
+        std::fs::create_dir_all(&muse_dir).expect("create muse dir");
+        let muse_settings = muse_dir.join("settings.json");
+
+        let hook_cmd = install_global_agent_hooks_with_paths(&temp_home, &muse_settings);
+        assert_eq!(hook_cmd, crate::judge::format_hook_command(&expected_bin));
+
+        for settings_path in [&claude_settings, &muse_settings] {
+            let val: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(settings_path).unwrap()).unwrap();
+            let hooks = val["hooks"].as_object().expect("hooks object");
+            assert!(
+                hooks["PreToolUse"][0]["hooks"][0]["command"]
+                    .as_str()
+                    .is_some_and(|c| c == hook_cmd)
+            );
+            for event in crate::judge::LIFECYCLE_HOOK_EVENTS {
+                let desired = format!("{hook_cmd} --event {event}");
+                assert_eq!(
+                    hooks[*event][0]["hooks"][0]["command"].as_str(),
+                    Some(desired.as_str()),
+                    "missing lifecycle hook {event} in {}",
+                    settings_path.display()
+                );
+            }
+        }
+
+        // Repair stale hook command in both PreToolUse and lifecycle entries.
+        let mut stale: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_settings).unwrap()).unwrap();
+        stale["hooks"]["PreToolUse"][0]["hooks"][0]["command"] =
+            serde_json::json!("/old/triage-hook");
+        stale["hooks"]["Stop"][0]["hooks"][0]["command"] =
+            serde_json::json!("/old/triage-hook --event Stop");
+        std::fs::write(
+            &claude_settings,
+            serde_json::to_string_pretty(&stale).unwrap(),
+        )
+        .unwrap();
+
+        let _ = install_global_agent_hooks_with_paths(&temp_home, &muse_settings);
+        let repaired: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_settings).unwrap()).unwrap();
+        assert_eq!(
+            repaired["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str(),
+            Some(hook_cmd.as_str())
+        );
+        assert_eq!(
+            repaired["hooks"]["Stop"][0]["hooks"][0]["command"].as_str(),
+            Some(format!("{hook_cmd} --event Stop").as_str())
         );
 
         let _ = std::fs::remove_dir_all(&temp_home);

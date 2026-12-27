@@ -88,7 +88,11 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
 
             // Block synchronously inside the handler so Windows does not kill
             // us before logs flush, shims detach, and the successor spawns.
-            manager.detach_windows_sessions_for_rescue(RESCUE_DETACH_BUDGET);
+            if !manager.detach_windows_sessions_for_rescue(RESCUE_DETACH_BUDGET)
+                || manager.handover_in_flight()
+            {
+                return 0;
+            }
 
             if let Ok(exe) = std::env::current_exe() {
                 let args: Vec<_> = std::env::args_os()

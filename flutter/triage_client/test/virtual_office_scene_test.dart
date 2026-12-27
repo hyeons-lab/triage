@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/models/virtual_office_scene.dart';
@@ -327,6 +329,26 @@ void main() {
       expect(labeled.allDesks.first.hasTerminalSession, isTrue);
       expect(labeled.allDesks.last.sessionId, 'ext-uuid-2');
       expect(labeled.allDesks.last.hasTerminalSession, isFalse);
+    },
+  );
+
+  test(
+    'truncateRunesWithEllipsis and clipOfficeBubbleText do not split surrogate pairs',
+    () {
+      const emojis = '😀😁😂😃😄😅😆';
+      final truncated = truncateRunesWithEllipsis(emojis, 6);
+      expect(truncated, '😀😁😂...');
+      expect(() => jsonEncode({'text': truncated}), returnsNormally);
+      for (var i = 0; i < truncated.codeUnits.length; i++) {
+        final unit = truncated.codeUnits[i];
+        if (unit >= 0xD800 && unit <= 0xDBFF) {
+          expect(i + 1, lessThan(truncated.codeUnits.length));
+        }
+      }
+
+      final clipped = clipOfficeBubbleText('😀😁😂😃😄😅😆😆', maxChars: 6);
+      expect(clipped, '😀😁😂...');
+      expect(() => jsonEncode({'bubble': clipped}), returnsNormally);
     },
   );
 }

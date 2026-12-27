@@ -40,10 +40,34 @@ struct HostsFile {
     hosts: BTreeMap<String, RemoteHostConfig>,
 }
 
+#[derive(Debug)]
+struct DropSafeRuntime(Option<tokio::runtime::Runtime>);
+
+impl DropSafeRuntime {
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.0
+            .as_ref()
+            .expect("runtime present while active")
+            .block_on(future)
+    }
+}
+
+impl Drop for DropSafeRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                drop(rt);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SharedHttpClient {
-    runtime: Arc<tokio::runtime::Runtime>,
     client: reqwest::Client,
+    runtime: Arc<DropSafeRuntime>,
 }
 
 /// Reusable Tokio runtime and HTTP client pool shared across remote host calls.
@@ -70,8 +94,8 @@ impl HttpRpcPool {
             .build()
             .context("initializing HTTP client for remote Triage RPC")?;
         let shared = SharedHttpClient {
-            runtime: Arc::new(runtime),
             client,
+            runtime: Arc::new(DropSafeRuntime(Some(runtime))),
         };
         *guard = Some(shared.clone());
         Ok(shared)
@@ -115,11 +139,14 @@ pub fn default_hosts_path() -> Option<PathBuf> {
 
 impl HostRegistry {
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("reading hosts config {}", path.display()))?;
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("reading hosts config {}", path.display()));
+            }
+        };
         Self::parse(&raw).with_context(|| format!("parsing hosts config {}", path.display()))
     }
 
@@ -145,7 +172,7 @@ impl HostRegistry {
             .iter()
             .map(|(name, config)| RemoteHostSummary {
                 name: name.clone(),
-                url: config.url.trim_end_matches('/').to_string(),
+                url: sanitize_display_url(&config.url),
                 client_id: resolved_client_id(config),
                 has_token: resolve_token(config).is_some(),
                 description: config.description.clone(),
@@ -202,13 +229,39 @@ fn resolve_token(config: &RemoteHostConfig) -> Option<String> {
         .map(str::to_string)
 }
 
+fn sanitize_display_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.as_str().trim_end_matches('/').to_string();
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let stripped = if let Some((scheme, rest)) = without_query.split_once("://") {
+        if let Some((userinfo, host_part)) = rest.split_once('@')
+            && !userinfo.contains('/')
+        {
+            format!("{scheme}://{host_part}")
+        } else {
+            without_query.to_string()
+        }
+    } else {
+        without_query.to_string()
+    };
+    stripped.trim_end_matches('/').to_string()
+}
+
 #[derive(Clone)]
 pub struct HttpRpcTransport {
     rpc_url: String,
+    display_rpc_url: String,
     client_id: String,
     token: Option<String>,
-    runtime: Arc<tokio::runtime::Runtime>,
     client: reqwest::Client,
+    runtime: Arc<DropSafeRuntime>,
 }
 
 impl HttpRpcTransport {
@@ -217,13 +270,15 @@ impl HttpRpcTransport {
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             bail!("remote host URL must use http:// or https://");
         }
+        let clean_base = sanitize_display_url(base);
         let shared = pool.shared()?;
         Ok(Self {
             rpc_url: format!("{base}{REMOTE_RPC_PATH}"),
+            display_rpc_url: format!("{clean_base}{REMOTE_RPC_PATH}"),
             client_id: resolved_client_id(config),
             token: resolve_token(config),
-            runtime: shared.runtime,
             client: shared.client,
+            runtime: shared.runtime,
         })
     }
 }
@@ -232,6 +287,7 @@ impl WireRpcTransport for HttpRpcTransport {
     fn round_trip_json(&self, request_json: &[u8], extra_timeout: Duration) -> Result<Vec<u8>> {
         let timeout = BASE_RPC_TIMEOUT.saturating_add(extra_timeout);
         let url = self.rpc_url.clone();
+        let display_url = self.display_rpc_url.clone();
         let body = request_json.to_vec();
         let client_id = self.client_id.clone();
         let token = self.token.clone();
@@ -250,12 +306,14 @@ impl WireRpcTransport for HttpRpcTransport {
                 .body(body)
                 .send()
                 .await
-                .with_context(|| format!("sending remote RPC request to {url}"))?;
+                .map_err(reqwest::Error::without_url)
+                .with_context(|| format!("sending remote RPC request to {display_url}"))?;
             let status = response.status();
             let bytes = response
                 .bytes()
                 .await
-                .with_context(|| format!("reading remote RPC response from {url}"))?;
+                .map_err(reqwest::Error::without_url)
+                .with_context(|| format!("reading remote RPC response from {display_url}"))?;
             if !status.is_success() {
                 if let Ok(err_json) = serde_json::from_slice::<serde_json::Value>(&bytes)
                     && let Some(msg) = err_json
@@ -297,5 +355,47 @@ mod tests {
         let a = HttpRpcTransport::with_pool(reloaded.get("gpu").unwrap(), &shared_pool).unwrap();
         let b = HttpRpcTransport::with_pool(registry.get("gpu").unwrap(), &shared_pool).unwrap();
         assert!(Arc::ptr_eq(&a.runtime, &b.runtime));
+    }
+
+    #[test]
+    fn summaries_and_transport_strip_userinfo_query_and_fragment_and_drop_safely_in_tokio() {
+        let toml = r#"
+            [hosts.secret]
+            url = "https://user:s3cr3t@example.com:8443/?token=abc#frag"
+        "#;
+        let registry = HostRegistry::parse(toml).unwrap();
+        let summaries = registry.summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].url, "https://example.com:8443");
+
+        let cfg = registry.get("secret").unwrap();
+        let transport = HttpRpcTransport::with_pool(cfg, &registry.http_pool).unwrap();
+        assert_eq!(transport.display_rpc_url, "https://example.com:8443/rpc");
+
+        // Trigger a transport error against an unused loopback port with credentials in the URL
+        // and confirm the full error chain never leaks userinfo or query/fragment tokens.
+        let bad_toml = r#"
+            [hosts.secret_err]
+            url = "http://user:s3cr3t@127.0.0.1:1/?token=abc#frag"
+        "#;
+        let bad_registry = HostRegistry::parse(bad_toml).unwrap();
+        let bad_cfg = bad_registry.get("secret_err").unwrap();
+        let bad_transport = HttpRpcTransport::with_pool(bad_cfg, &bad_registry.http_pool).unwrap();
+        let err = bad_transport
+            .round_trip_json(b"{}", Duration::ZERO)
+            .expect_err("closed port must fail");
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("http://127.0.0.1:1/rpc"), "{rendered}");
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+        assert!(!rendered.contains("token=abc"), "{rendered}");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            drop(transport);
+            drop(registry);
+        });
     }
 }

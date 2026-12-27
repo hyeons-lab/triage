@@ -130,4 +130,30 @@ void main() {
       expect(prompt, isNull);
     },
   );
+
+  test(
+    'truncates numbered choice labels safely across emoji surrogate pairs',
+    () {
+      const longEmoji =
+          '1. Allow tool with emoji suffix 😀😁😂😃😄😅😆😇😉😊😋😌😍😎😏😐😑';
+      final prompt = parseApprovalPrompt(
+        pendingApproval: false,
+        visibleRows: const [
+          'Grant requested permission?',
+          '> $longEmoji',
+          '2. No, deny permission',
+        ],
+      );
+      expect(prompt, isNotNull);
+      final label = prompt!.choices.first.label;
+      expect(label.endsWith('…'), isTrue);
+      expect(label.runes.length, 25);
+      for (var i = 0; i < label.codeUnits.length; i++) {
+        final cu = label.codeUnits[i];
+        if (cu >= 0xD800 && cu <= 0xDBFF) {
+          expect(i + 1, lessThan(label.codeUnits.length));
+        }
+      }
+    },
+  );
 }

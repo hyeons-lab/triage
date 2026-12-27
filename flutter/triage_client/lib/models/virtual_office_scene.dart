@@ -310,12 +310,28 @@ int monitorCountForContextFill(double fillFraction) {
   return 1;
 }
 
+String truncateRunesWithEllipsis(
+  String text,
+  int maxCodePoints, {
+  String ellipsis = '...',
+  bool trimRightBeforeEllipsis = true,
+}) {
+  final runes = text.runes.toList(growable: false);
+  if (runes.length <= maxCodePoints) return text;
+  final ellipsisLen = ellipsis.runes.length;
+  if (maxCodePoints <= ellipsisLen) {
+    return String.fromCharCodes(runes.take(math.max(0, maxCodePoints)));
+  }
+  final takeCount = math.max(1, maxCodePoints - ellipsisLen);
+  final head = String.fromCharCodes(runes.take(takeCount));
+  return '${trimRightBeforeEllipsis ? head.trimRight() : head}$ellipsis';
+}
+
 String? clipOfficeBubbleText(String? raw, {int maxChars = 22}) {
   if (raw == null) return null;
   final collapsed = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
   if (collapsed.isEmpty) return null;
-  if (collapsed.length <= maxChars) return collapsed;
-  return '${collapsed.substring(0, math.max(1, maxChars - 3)).trimRight()}...';
+  return truncateRunesWithEllipsis(collapsed, maxChars);
 }
 
 OfficeWorkerMood _deriveWorkerMood(

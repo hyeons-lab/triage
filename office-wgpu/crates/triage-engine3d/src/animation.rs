@@ -107,6 +107,9 @@ struct TransformUpdate {
 }
 
 pub fn step_animations(world: &mut hecs::World, dt: f32) -> bool {
+    if !dt.is_finite() {
+        return false;
+    }
     let clamped_dt = dt.clamp(0.0, 0.1);
     let mut updates: Vec<TransformUpdate> = Vec::new();
     let mut any_playing = false;

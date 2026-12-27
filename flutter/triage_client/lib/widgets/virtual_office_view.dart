@@ -67,7 +67,13 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
     return widget.enable3d ?? isPlatformOffice3dSupported();
   }
 
-  bool _shouldAnimate(BuildContext context) {
+  bool _shouldAnimate(
+    BuildContext context, {
+    OfficeRenderMode? officeRenderMode,
+  }) {
+    final mode = officeRenderMode ?? widget.store.value.officeRenderMode;
+    final show3d = _canAttempt3d() && mode == OfficeRenderMode.mode3d;
+    if (show3d) return false;
     return widget.enableAnimations ?? !MediaQuery.disableAnimationsOf(context);
   }
 
@@ -78,6 +84,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
       vsync: this,
       duration: const Duration(seconds: 12),
     );
+    widget.store.addListener(_syncAnimationState);
     if (widget.clock == null) {
       _clockRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
         if (mounted) {
@@ -96,12 +103,19 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
   @override
   void didUpdateWidget(covariant VirtualOfficeView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.enableAnimations != widget.enableAnimations) {
+    if (oldWidget.store != widget.store) {
+      oldWidget.store.removeListener(_syncAnimationState);
+      widget.store.addListener(_syncAnimationState);
+    }
+    if (oldWidget.enableAnimations != widget.enableAnimations ||
+        oldWidget.enable3d != widget.enable3d ||
+        oldWidget.store != widget.store) {
       _syncAnimationState();
     }
   }
 
   void _syncAnimationState() {
+    if (!mounted) return;
     final animate = _shouldAnimate(context);
     if (animate) {
       if (!_controller.isAnimating) {
@@ -114,6 +128,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
 
   @override
   void dispose() {
+    widget.store.removeListener(_syncAnimationState);
     _clockRefreshTimer?.cancel();
     _clockRefreshTimer = null;
     _toastTimer?.cancel();
@@ -285,7 +300,6 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
 
   @override
   Widget build(BuildContext context) {
-    final animate = _shouldAnimate(context);
     return ValueListenableBuilder<AgentActivityState>(
       valueListenable: widget.store,
       builder: (context, state, _) {
@@ -293,6 +307,10 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
         final canUse3d = _canAttempt3d();
         final show3d =
             canUse3d && state.officeRenderMode == OfficeRenderMode.mode3d;
+        final animate = _shouldAnimate(
+          context,
+          officeRenderMode: state.officeRenderMode,
+        );
 
         return Container(
           color: const Color(0xff1b1917),
@@ -349,6 +367,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                             onUnavailable: () {
                               if (mounted) {
                                 setState(() => _native3dUnavailable = true);
+                                _syncAnimationState();
                               }
                             },
                           )
@@ -1159,9 +1178,11 @@ class _DeskInspectorCardState extends State<_DeskInspectorCard> {
       ];
       for (final (label, tok, color) in raw) {
         if (tok <= 0) continue;
+        final remaining = fillCells - assigned;
+        if (remaining <= 0) break;
         final share = ((tok / splitTotal) * fillCells).round().clamp(
           1,
-          fillCells - assigned,
+          remaining,
         );
         if (share > 0) {
           buckets.add(
@@ -3438,9 +3459,11 @@ class _VirtualOfficePainter extends CustomPainter {
         ? trimmed.substring(slash + 1).trim()
         : trimmed;
     final base = effective.isNotEmpty ? effective : trimmed;
-    if (base.length <= maxLen) return base;
-    if (maxLen <= 3) return base.substring(0, maxLen);
-    return '${base.substring(0, maxLen - 3)}...';
+    return truncateRunesWithEllipsis(
+      base,
+      maxLen,
+      trimRightBeforeEllipsis: false,
+    );
   }
 
   void _paintDeskLabels(
@@ -3682,7 +3705,7 @@ class _VirtualOfficePainter extends CustomPainter {
   }) {
     final clipped = short
         ? _shortLabel(label, 18)
-        : (label.length > 22 ? '${label.substring(0, 19)}...' : label);
+        : truncateRunesWithEllipsis(label, 22, trimRightBeforeEllipsis: false);
     final painter = TextPainter(
       text: TextSpan(
         text: clipped,

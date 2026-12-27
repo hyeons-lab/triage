@@ -498,11 +498,20 @@ void main() {
         buf.resize(40, 5);
         expect(buf.viewHeight, 5);
         expect(buf.cursorY, 4);
+        expect(buf.totalScrollbackRows, 0);
+        expect(buf.totalLines, 5);
         expect(
           buf
               .viewportStyledRows(trimTrailingBlankRows: false)
               .map((r) => r.spans.map((s) => s.text).join().trimRight())
               .toList(),
+          ['sb-0', 'sb-1', 'line-3', 'line-4', 'prompt>'],
+        );
+        expect(
+          [
+            for (var r = 0; r < buf.totalLines; r++)
+              buf.lineAtVirtualRow(r)!.toPlainText().trimRight(),
+          ],
           ['sb-0', 'sb-1', 'line-3', 'line-4', 'prompt>'],
         );
       },

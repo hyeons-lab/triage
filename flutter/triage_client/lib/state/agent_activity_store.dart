@@ -52,8 +52,9 @@ class AgentActivityState {
   final String? selectedOfficeSessionId;
   final OfficeRenderMode officeRenderMode;
 
-  int get activeAgentCount =>
-      telemetryBySession.values.where((t) => t.workState != 'idle').length;
+  int get activeAgentCount => telemetryBySession.values
+      .where((t) => isAgentWorkStateActive(t.workState))
+      .length;
 
   int get waitingApprovalCount => telemetryBySession.values
       .where((t) => t.workState == 'waiting_approval')
@@ -255,6 +256,10 @@ AgentActivityState reduceAgentActivity(
       }),
     ),
     AgentActivitySessionTerminated(:final sessionId) => state.copyWith(
+      events: List<AgentActivityEventVm>.unmodifiable([
+        for (final event in state.events)
+          if (event.sessionId != sessionId) event,
+      ]),
       telemetryBySession: Map<String, SessionAgentTelemetryVm>.unmodifiable({
         for (final entry in state.telemetryBySession.entries)
           if (entry.key != sessionId) entry.key: entry.value,
