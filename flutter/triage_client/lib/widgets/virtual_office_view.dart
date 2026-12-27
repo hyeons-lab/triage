@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -37,7 +38,20 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
       TransformationController();
   final Map<String, Offset> _lerpedWorkerPositions = <String, Offset>{};
   bool _showAmbientLife = true;
+  bool _showLiveTicker = true;
+  bool _tickerExpanded = true;
   bool _native3dUnavailable = false;
+  bool _showWhiteboardCard = false;
+  bool _showSettingsPopover = false;
+  OfficeWeather _weather = OfficeWeather.clear;
+  bool _lightsOn = true;
+  bool _doorOpen = false;
+  int _catPetSeq = 0;
+  int _dogPetSeq = 0;
+  int _cafeBrewSeq = 0;
+  int? _clockOverrideMinutes;
+  String? _interactionToast;
+  Timer? _toastTimer;
   int _cameraResetToken = 0;
 
   bool _canAttempt3d() {
@@ -87,6 +101,8 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
 
   @override
   void dispose() {
+    _toastTimer?.cancel();
+    _toastTimer = null;
     _controller.dispose();
     _transformController.dispose();
     super.dispose();
@@ -137,6 +153,75 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
     }
   }
 
+  void _showToast(String message) {
+    _toastTimer?.cancel();
+    setState(() {
+      _interactionToast = message;
+    });
+    _toastTimer = Timer(const Duration(milliseconds: 2400), () {
+      if (mounted) {
+        setState(() {
+          _interactionToast = null;
+        });
+      }
+    });
+  }
+
+  void _handle3dSelect(String? id) {
+    if (id == kOfficeWhiteboardHitId) {
+      widget.store.dispatch(const AgentOfficeSessionSelected(null));
+      if (mounted) {
+        setState(() {
+          _showWhiteboardCard = true;
+          _showSettingsPopover = false;
+        });
+      }
+      return;
+    }
+    if (id == kOfficeWindowHitId) {
+      widget.store.dispatch(const AgentOfficeSessionSelected(null));
+      if (mounted) {
+        setState(() {
+          _showSettingsPopover = !_showSettingsPopover;
+          _showWhiteboardCard = false;
+        });
+      }
+      return;
+    }
+    if (id == kOfficePetCatHitId) {
+      setState(() => _catPetSeq++);
+      _showToast('Petted Mochi the cat!');
+      return;
+    }
+    if (id == kOfficePetDogHitId) {
+      setState(() => _dogPetSeq++);
+      _showToast('Petted Biscuit the corgi!');
+      return;
+    }
+    if (id == kOfficeCafeHitId) {
+      setState(() => _cafeBrewSeq++);
+      _showToast('Brewing fresh espresso...');
+      return;
+    }
+    if (id == kOfficeDoorHitId) {
+      setState(() => _doorOpen = !_doorOpen);
+      _showToast(_doorOpen ? 'Opened office door' : 'Closed office door');
+      return;
+    }
+    if (id == kOfficeLampHitId) {
+      setState(() => _lightsOn = !_lightsOn);
+      _showToast(_lightsOn ? 'Studio lights on' : 'Studio lights dimmed');
+      return;
+    }
+    if ((_showWhiteboardCard || _showSettingsPopover) && mounted) {
+      setState(() {
+        _showWhiteboardCard = false;
+        _showSettingsPopover = false;
+      });
+    }
+    widget.store.dispatch(AgentOfficeSessionSelected(id));
+  }
+
   void _resetZoom() {
     setState(() {
       _cameraResetToken++;
@@ -156,6 +241,7 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
           sessionLabelsById: widget.sessionLabelsById,
           now: now,
           showAmbientLife: _showAmbientLife,
+          clockOverrideMinutes: _clockOverrideMinutes,
         );
         final selectedDesk = scene.selectedDesk;
         final waitingDesk = scene.desks
@@ -166,181 +252,420 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
             canUse3d && state.officeRenderMode == OfficeRenderMode.mode3d;
 
         return Container(
-          color: const Color(0xff0f1517),
-          child: Stack(
-            children: [
-              Positioned.fill(
-                child: show3d
-                    ? Office3DTextureView(
-                        scene: scene,
-                        showAmbientLife: _showAmbientLife,
-                        resetToken: _cameraResetToken,
-                        controller: widget.controller3d,
-                        onSelectSession: (id) => widget.store.dispatch(
-                          AgentOfficeSessionSelected(id),
-                        ),
-                        onJumpToSession: (id) => widget.store.dispatch(
-                          AgentActivityJumpToSessionRequested(id),
-                        ),
-                        onUnavailable: () {
-                          if (mounted) {
-                            setState(() => _native3dUnavailable = true);
-                          }
-                        },
-                      )
-                    : LayoutBuilder(
-                        builder: (context, constraints) {
-                          return InteractiveViewer(
-                            transformationController: _transformController,
-                            minScale: 0.8,
-                            maxScale: 2.8,
-                            boundaryMargin: const EdgeInsets.all(64),
-                            child: SizedBox(
-                              width: constraints.maxWidth,
-                              height: constraints.maxHeight,
-                              child: Center(
-                                child: FittedBox(
-                                  fit: BoxFit.contain,
-                                  child: SizedBox(
-                                    width: _logicalSize.width,
-                                    height: _logicalSize.height,
-                                    child: GestureDetector(
-                                      behavior: HitTestBehavior.opaque,
-                                      onTapUp: (details) => _handleCanvasTap(
-                                        scene,
-                                        details.localPosition,
-                                      ),
-                                      onDoubleTap: () =>
-                                          _handleCanvasDoubleTap(scene),
-                                      child: AnimatedBuilder(
-                                        animation: _controller,
-                                        builder: (context, _) {
-                                          final phase = animate
-                                              ? _controller.value
-                                              : 0.25;
-                                          final workerPositions =
-                                              _resolveWorkerPositions(
+          color: const Color(0xff1b1917),
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final tickerTop = box.maxWidth >= 900 ? 10.0 : 48.0;
+              return Stack(
+                children: [
+                  Positioned.fill(
+                    child: show3d
+                        ? Office3DTextureView(
+                            scene: scene,
+                            showAmbientLife: _showAmbientLife,
+                            weather: _weather,
+                            lightsOn: _lightsOn,
+                            doorOpen: _doorOpen,
+                            catPetSeq: _catPetSeq,
+                            dogPetSeq: _dogPetSeq,
+                            cafeBrewSeq: _cafeBrewSeq,
+                            resetToken: _cameraResetToken,
+                            controller: widget.controller3d,
+                            onSelectSession: _handle3dSelect,
+                            onJumpToSession: (id) => widget.store.dispatch(
+                              AgentActivityJumpToSessionRequested(id),
+                            ),
+                            onUnavailable: () {
+                              if (mounted) {
+                                setState(() => _native3dUnavailable = true);
+                              }
+                            },
+                          )
+                        : LayoutBuilder(
+                            builder: (context, constraints) {
+                              return InteractiveViewer(
+                                transformationController: _transformController,
+                                minScale: 0.8,
+                                maxScale: 2.8,
+                                boundaryMargin: const EdgeInsets.all(64),
+                                child: SizedBox(
+                                  width: constraints.maxWidth,
+                                  height: constraints.maxHeight,
+                                  child: Center(
+                                    child: FittedBox(
+                                      fit: BoxFit.contain,
+                                      child: SizedBox(
+                                        width: _logicalSize.width,
+                                        height: _logicalSize.height,
+                                        child: GestureDetector(
+                                          behavior: HitTestBehavior.opaque,
+                                          onTapUp: (details) =>
+                                              _handleCanvasTap(
                                                 scene,
-                                                animate: animate,
+                                                details.localPosition,
+                                              ),
+                                          onDoubleTap: () =>
+                                              _handleCanvasDoubleTap(scene),
+                                          child: AnimatedBuilder(
+                                            animation: _controller,
+                                            builder: (context, _) {
+                                              final phase = animate
+                                                  ? _controller.value
+                                                  : 0.25;
+                                              final workerPositions =
+                                                  _resolveWorkerPositions(
+                                                    scene,
+                                                    animate: animate,
+                                                  );
+                                              return CustomPaint(
+                                                size: _logicalSize,
+                                                painter: _VirtualOfficePainter(
+                                                  scene: scene,
+                                                  phase: phase,
+                                                  workerPositions:
+                                                      workerPositions,
+                                                  showAmbientLife:
+                                                      _showAmbientLife,
+                                                ),
                                               );
-                                          return CustomPaint(
-                                            size: _logicalSize,
-                                            painter: _VirtualOfficePainter(
-                                              scene: scene,
-                                              phase: phase,
-                                              workerPositions: workerPositions,
-                                              showAmbientLife: _showAmbientLife,
-                                            ),
-                                          );
-                                        },
+                                            },
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),
                                 ),
+                              );
+                            },
+                          ),
+                  ),
+                  Positioned(
+                    top: 10,
+                    right: 12,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: math.max(120.0, box.maxWidth - 24.0),
+                      ),
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (canUse3d) ...[
+                              _OfficeOverlayChip(
+                                icon: show3d
+                                    ? Icons.view_in_ar
+                                    : Icons.layers_outlined,
+                                label: show3d ? '3D' : '2D',
+                                active: show3d,
+                                onTap: () => widget.store.dispatch(
+                                  AgentOfficeRenderModeSelected(
+                                    show3d
+                                        ? OfficeRenderMode.mode2d
+                                        : OfficeRenderMode.mode3d,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            if (show3d) ...[
+                              _OfficeOverlayChip(
+                                icon: switch (_weather) {
+                                  OfficeWeather.clear =>
+                                    Icons.wb_sunny_outlined,
+                                  OfficeWeather.clouds => Icons.cloud_outlined,
+                                  OfficeWeather.rain => Icons.grain,
+                                },
+                                label: _weather.label,
+                                active: _weather != OfficeWeather.clear,
+                                onTap: () =>
+                                    setState(() => _weather = _weather.next),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            _OfficeOverlayChip(
+                              icon: Icons.analytics_outlined,
+                              label: 'Board',
+                              active: _showWhiteboardCard,
+                              onTap: () {
+                                if (!_showWhiteboardCard) {
+                                  widget.store.dispatch(
+                                    const AgentOfficeSessionSelected(null),
+                                  );
+                                }
+                                setState(() {
+                                  _showWhiteboardCard = !_showWhiteboardCard;
+                                  if (_showWhiteboardCard) {
+                                    _showSettingsPopover = false;
+                                  }
+                                });
+                              },
+                            ),
+                            const SizedBox(width: 6),
+                            _OfficeOverlayChip(
+                              icon: Icons.tune,
+                              label: 'Scene',
+                              active: _showSettingsPopover,
+                              onTap: () => setState(() {
+                                _showSettingsPopover = !_showSettingsPopover;
+                                if (_showSettingsPopover) {
+                                  _showWhiteboardCard = false;
+                                }
+                              }),
+                            ),
+                            const SizedBox(width: 6),
+                            _OfficeOverlayChip(
+                              icon: Icons.bolt_outlined,
+                              label: 'Live',
+                              active: _showLiveTicker,
+                              onTap: () => setState(
+                                () => _showLiveTicker = !_showLiveTicker,
                               ),
                             ),
-                          );
-                        },
+                            const SizedBox(width: 6),
+                            _OfficeOverlayChip(
+                              icon: Icons.pets_outlined,
+                              label: _showAmbientLife
+                                  ? 'Ambient On'
+                                  : 'Ambient Off',
+                              active: _showAmbientLife,
+                              onTap: () => setState(
+                                () => _showAmbientLife = !_showAmbientLife,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            _OfficeOverlayButton(
+                              tooltip: 'Reset office zoom',
+                              icon: Icons.center_focus_strong,
+                              onTap: _resetZoom,
+                            ),
+                          ],
+                        ),
                       ),
-              ),
-              Positioned(
-                top: 10,
-                right: 12,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (canUse3d) ...[
-                      _OfficeOverlayChip(
-                        icon: show3d ? Icons.view_in_ar : Icons.layers_outlined,
-                        label: show3d ? '3D' : '2D',
-                        active: show3d,
-                        onTap: () => widget.store.dispatch(
-                          AgentOfficeRenderModeSelected(
-                            show3d
-                                ? OfficeRenderMode.mode2d
-                                : OfficeRenderMode.mode3d,
+                    ),
+                  ),
+                  if (_showSettingsPopover)
+                    Positioned(
+                      top: 48,
+                      right: 12,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: math.min(350.0, box.maxWidth - 24.0),
+                          maxHeight: math.max(160.0, box.maxHeight - 80.0),
+                        ),
+                        child: _OfficeSettingsPopover(
+                          scene: scene,
+                          weather: _weather,
+                          lightsOn: _lightsOn,
+                          doorOpen: _doorOpen,
+                          show3d: show3d,
+                          hasClockOverride: _clockOverrideMinutes != null,
+                          clockMinutes:
+                              _clockOverrideMinutes ??
+                              (now.toLocal().hour * 60 + now.toLocal().minute),
+                          onClockMinutesChanged: (m) =>
+                              setState(() => _clockOverrideMinutes = m),
+                          onResetClock: () =>
+                              setState(() => _clockOverrideMinutes = null),
+                          onSelectWeather: (w) => setState(() => _weather = w),
+                          onToggleLights: () {
+                            setState(() => _lightsOn = !_lightsOn);
+                            _showToast(
+                              _lightsOn
+                                  ? 'Studio lights on'
+                                  : 'Studio lights dimmed',
+                            );
+                          },
+                          onToggleDoor: () {
+                            setState(() => _doorOpen = !_doorOpen);
+                            _showToast(
+                              _doorOpen
+                                  ? 'Opened office door'
+                                  : 'Closed office door',
+                            );
+                          },
+                          onBrewCoffee: () {
+                            setState(() => _cafeBrewSeq++);
+                            _showToast('Brewing fresh espresso...');
+                          },
+                          onPetCat: () {
+                            setState(() => _catPetSeq++);
+                            _showToast('Petted Mochi the cat!');
+                          },
+                          onPetDog: () {
+                            setState(() => _dogPetSeq++);
+                            _showToast('Petted Biscuit the corgi!');
+                          },
+                          onClose: () =>
+                              setState(() => _showSettingsPopover = false),
+                        ),
+                      ),
+                    )
+                  else if (_interactionToast != null)
+                    Positioned(
+                      top: 48,
+                      right: 12,
+                      child: IgnorePointer(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xe8152326),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: const Color(0xff7fd1c7)),
+                          ),
+                          child: Text(
+                            _interactionToast!,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xffe6eded),
+                            ),
                           ),
                         ),
                       ),
-                      const SizedBox(width: 6),
-                    ],
-                    _OfficeOverlayChip(
-                      icon: Icons.pets_outlined,
-                      label: _showAmbientLife ? 'Ambient On' : 'Ambient Off',
-                      active: _showAmbientLife,
-                      onTap: () =>
-                          setState(() => _showAmbientLife = !_showAmbientLife),
                     ),
-                    const SizedBox(width: 6),
-                    _OfficeOverlayButton(
-                      tooltip: 'Reset office zoom',
-                      icon: Icons.center_focus_strong,
-                      onTap: _resetZoom,
-                    ),
-                  ],
-                ),
-              ),
-              if (scene.desks.isEmpty)
-                Positioned(
-                  left: 12,
-                  bottom: 12,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xe6141d20),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: const Color(0xff2a363a)),
-                    ),
-                    child: const Text(
-                      'Office is quiet. Start an agent session to assign a desk.',
-                      style: TextStyle(fontSize: 11, color: Color(0xff9bb0b3)),
-                    ),
-                  ),
-                ),
-              if (selectedDesk == null && waitingDesk != null)
-                Positioned(
-                  left: 12,
-                  bottom: 12,
-                  child: _WaitingApprovalBanner(
-                    waitingCount: scene.whiteboard.waitingApprovals,
-                    firstSessionLabel: waitingDesk.label,
-                    onSelectWaiting: () => widget.store.dispatch(
-                      AgentOfficeSessionSelected(waitingDesk.sessionId),
-                    ),
-                    onReviewNow: () => widget.store.dispatch(
-                      AgentActivityJumpToSessionRequested(
-                        waitingDesk.sessionId,
+                  if (_showLiveTicker &&
+                      (state.events.isNotEmpty || scene.desks.isNotEmpty))
+                    Positioned(
+                      top: tickerTop,
+                      left: 12,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 320),
+                        child: _LiveOfficeTicker(
+                          scene: scene,
+                          events: state.events.take(3).toList(),
+                          sessionLabelsById: widget.sessionLabelsById,
+                          expanded: _tickerExpanded,
+                          onToggleExpanded: () => setState(
+                            () => _tickerExpanded = !_tickerExpanded,
+                          ),
+                          onSelectSession: (sessionId) {
+                            setState(() => _showWhiteboardCard = false);
+                            widget.store.dispatch(
+                              AgentOfficeSessionSelected(sessionId),
+                            );
+                          },
+                        ),
                       ),
                     ),
-                  ),
-                ),
-              if (selectedDesk != null)
-                Positioned(
-                  left: 12,
-                  right: 12,
-                  bottom: 12,
-                  child: Align(
-                    alignment: Alignment.bottomLeft,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 460),
-                      child: _DeskInspectorCard(
-                        desk: selectedDesk,
-                        onClose: () => widget.store.dispatch(
-                          const AgentOfficeSessionSelected(null),
+                  if (scene.desks.isEmpty && !_showWhiteboardCard)
+                    Positioned(
+                      left: 12,
+                      bottom: 12,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
                         ),
-                        onJumpToSession: () => widget.store.dispatch(
+                        decoration: BoxDecoration(
+                          color: const Color(0xe6141d20),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xff2a363a)),
+                        ),
+                        child: const Text(
+                          'Office is quiet. Start an agent session to assign a desk.',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: Color(0xff9bb0b3),
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (selectedDesk == null &&
+                      waitingDesk != null &&
+                      !_showWhiteboardCard)
+                    Positioned(
+                      left: 12,
+                      bottom: 12,
+                      child: _WaitingApprovalBanner(
+                        waitingCount: scene.whiteboard.waitingApprovals,
+                        firstSessionLabel: waitingDesk.label,
+                        onSelectWaiting: () => widget.store.dispatch(
+                          AgentOfficeSessionSelected(waitingDesk.sessionId),
+                        ),
+                        onReviewNow: () => widget.store.dispatch(
                           AgentActivityJumpToSessionRequested(
-                            selectedDesk.sessionId,
+                            waitingDesk.sessionId,
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ),
-            ],
+                  if (selectedDesk != null)
+                    Positioned(
+                      left: 12,
+                      right: 12,
+                      bottom: 12,
+                      child: Align(
+                        alignment: Alignment.bottomLeft,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: 480,
+                            maxHeight: math.max(220.0, box.maxHeight - 72.0),
+                          ),
+                          child: _DeskInspectorCard(
+                            desk: selectedDesk,
+                            now: now,
+                            onClose: () => widget.store.dispatch(
+                              const AgentOfficeSessionSelected(null),
+                            ),
+                            onDismissDesk: () {
+                              widget.store.dispatch(
+                                AgentActivitySessionTerminated(
+                                  selectedDesk.sessionId,
+                                ),
+                              );
+                              widget.store.dispatch(
+                                const AgentOfficeSessionSelected(null),
+                              );
+                            },
+                            onJumpToSession: () => widget.store.dispatch(
+                              AgentActivityJumpToSessionRequested(
+                                selectedDesk.sessionId,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                  else if (_showWhiteboardCard)
+                    Positioned(
+                      left: 12,
+                      right: 12,
+                      bottom: 12,
+                      child: Align(
+                        alignment: Alignment.bottomLeft,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: 520,
+                            maxHeight: math.max(220.0, box.maxHeight - 72.0),
+                          ),
+                          child: _WhiteboardBreakdownCard(
+                            scene: scene,
+                            now: now,
+                            onClose: () =>
+                                setState(() => _showWhiteboardCard = false),
+                            onSelectDesk: (sessionId) {
+                              setState(() => _showWhiteboardCard = false);
+                              widget.store.dispatch(
+                                AgentOfficeSessionSelected(sessionId),
+                              );
+                            },
+                            onJumpToSession: (sessionId) =>
+                                widget.store.dispatch(
+                                  AgentActivityJumpToSessionRequested(
+                                    sessionId,
+                                  ),
+                                ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
         );
       },
@@ -511,19 +836,123 @@ class _WaitingApprovalBanner extends StatelessWidget {
   }
 }
 
-class _DeskInspectorCard extends StatelessWidget {
+class _DeskInspectorCard extends StatefulWidget {
   const _DeskInspectorCard({
     required this.desk,
+    required this.now,
     required this.onClose,
+    required this.onDismissDesk,
     required this.onJumpToSession,
   });
 
   final OfficeDeskNode desk;
+  final DateTime now;
   final VoidCallback onClose;
+  final VoidCallback onDismissDesk;
   final VoidCallback onJumpToSession;
 
   @override
+  State<_DeskInspectorCard> createState() => _DeskInspectorCardState();
+}
+
+class _ContextBucket {
+  const _ContextBucket({
+    required this.label,
+    required this.tokens,
+    required this.cells,
+    required this.color,
+  });
+
+  final String label;
+  final int tokens;
+  final int cells;
+  final Color color;
+}
+
+class _DeskInspectorCardState extends State<_DeskInspectorCard> {
+  int? _inspectedCell;
+
+  List<_ContextBucket> _buildBuckets(OfficeDeskNode desk) {
+    const totalCells = 200;
+    final win = desk.contextWindowTokens;
+    final fillCells = win > 0
+        ? (desk.contextFillFraction * totalCells).round().clamp(0, totalCells)
+        : 0;
+    final splitTotal =
+        desk.inputTokens +
+        desk.cacheReadTokens +
+        desk.cacheCreationTokens +
+        desk.outputTokens;
+
+    final buckets = <_ContextBucket>[];
+    var assigned = 0;
+
+    if (fillCells > 0 && splitTotal > 0) {
+      final raw = [
+        ('Input', desk.inputTokens, const Color(0xff7fd1c7)),
+        ('Cache Read', desk.cacheReadTokens, const Color(0xff5fd38d)),
+        ('Cache Write', desk.cacheCreationTokens, const Color(0xffcfa8ff)),
+        ('Output', desk.outputTokens, const Color(0xffffc857)),
+      ];
+      for (final (label, tok, color) in raw) {
+        if (tok <= 0) continue;
+        final share = ((tok / splitTotal) * fillCells).round().clamp(
+          1,
+          fillCells - assigned,
+        );
+        if (share > 0) {
+          buckets.add(
+            _ContextBucket(
+              label: label,
+              tokens: tok,
+              cells: share,
+              color: color,
+            ),
+          );
+          assigned += share;
+        }
+      }
+    }
+
+    if (fillCells > assigned) {
+      final rem = fillCells - assigned;
+      final remTok = math.max(0, desk.contextUsedTokens - splitTotal);
+      buckets.add(
+        _ContextBucket(
+          label: 'Context',
+          tokens: remTok > 0 ? remTok : desk.contextUsedTokens,
+          cells: rem,
+          color: const Color(0xff7fd1c7),
+        ),
+      );
+      assigned = fillCells;
+    }
+
+    final freeCells = totalCells - assigned;
+    final freeTokens = win > 0 ? math.max(0, win - desk.contextUsedTokens) : 0;
+    buckets.add(
+      _ContextBucket(
+        label: 'Free Space',
+        tokens: freeTokens,
+        cells: freeCells,
+        color: const Color(0xff1e292d),
+      ),
+    );
+    return buckets;
+  }
+
+  _ContextBucket _bucketForCell(List<_ContextBucket> buckets, int cellIdx) {
+    var cursor = 0;
+    for (final b in buckets) {
+      if (cellIdx < cursor + b.cells) return b;
+      cursor += b.cells;
+    }
+    return buckets.last;
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final desk = widget.desk;
     final isWaiting = desk.mood == OfficeWorkerMood.waitingApproval;
     final (stateLabel, stateColor) = switch (desk.mood) {
       OfficeWorkerMood.waitingApproval => (
@@ -541,6 +970,11 @@ class _DeskInspectorCard extends StatelessWidget {
       OfficeWorkerMood.completed => ('Completed', const Color(0xff9aa6a8)),
       OfficeWorkerMood.napping => ('Idle', const Color(0xff7f8b8d)),
     };
+    final buckets = _buildBuckets(desk);
+    final inspected = _inspectedCell != null
+        ? _bucketForCell(buckets, _inspectedCell!.clamp(0, 199))
+        : null;
+    final lastAgo = formatRelativeAge(desk.lastEventMs, widget.now);
 
     return Material(
       color: const Color(0xf5131b1e),
@@ -555,192 +989,1149 @@ class _DeskInspectorCard extends StatelessWidget {
                 : const Color(0xff3c7570),
           ),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Row(
-                    children: [
-                      Flexible(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            desk.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xffe6eded),
+                            ),
+                          ),
+                        ),
+                        if (desk.agentKind != null) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xff222d30),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text(
+                              desk.agentKind!,
+                              style: const TextStyle(
+                                fontSize: 10,
+                                color: Color(0xff9bb0b3),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton(
+                    tooltip: 'Close inspector',
+                    iconSize: 16,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 26,
+                      minHeight: 26,
+                    ),
+                    onPressed: widget.onClose,
+                    icon: const Icon(Icons.close, color: Color(0xff8e9b9d)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    stateLabel,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: stateColor,
+                    ),
+                  ),
+                  Text(
+                    '${desk.model ?? 'model pending'} | ${formatCompactTokens(desk.totalTokens)} tok | ${formatUsdMicros(desk.estimatedCostUsdMicros)} | $lastAgo',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: Color(0xff9aa6a8),
+                    ),
+                  ),
+                ],
+              ),
+              if (desk.activeSubagents.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    for (final sub in desk.activeSubagents.take(4))
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xff242b24),
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: const Color(0xff4c573c)),
+                        ),
                         child: Text(
-                          desk.label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                          sub,
                           style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xffe6eded),
+                            fontSize: 10,
+                            color: Color(0xffffd88a),
                           ),
                         ),
                       ),
-                      if (desk.agentKind != null) ...[
-                        const SizedBox(width: 6),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 8),
+              // 25x8 (200-cell) Agentopia-style Context Breakdown Grid.
+              LayoutBuilder(
+                builder: (context, gridConstraints) {
+                  final gridW = gridConstraints.maxWidth;
+                  const cols = 25;
+                  const rows = 8;
+                  const gap = 2.0;
+                  final cellSize = ((gridW - gap * (cols - 1)) / cols).clamp(
+                    4.0,
+                    16.0,
+                  );
+                  final exactW = cellSize * cols + gap * (cols - 1);
+                  final exactH = cellSize * rows + gap * (rows - 1);
+                  return GestureDetector(
+                    onTapDown: (d) {
+                      final c = (d.localPosition.dx / (cellSize + gap))
+                          .floor()
+                          .clamp(0, cols - 1);
+                      final r = (d.localPosition.dy / (cellSize + gap))
+                          .floor()
+                          .clamp(0, rows - 1);
+                      setState(() => _inspectedCell = r * cols + c);
+                    },
+                    child: CustomPaint(
+                      size: Size(exactW, exactH),
+                      painter: _ContextGridPainter(
+                        buckets: buckets,
+                        cols: cols,
+                        rows: rows,
+                        cellSize: cellSize,
+                        gap: gap,
+                        selectedCell: _inspectedCell,
+                      ),
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(height: 5),
+              Wrap(
+                spacing: 10,
+                runSpacing: 3,
+                children: [
+                  for (final b in buckets)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
                         Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
+                          width: 7,
+                          height: 7,
                           decoration: BoxDecoration(
-                            color: const Color(0xff222d30),
-                            borderRadius: BorderRadius.circular(4),
+                            color: b.color,
+                            borderRadius: BorderRadius.circular(2),
+                            border: Border.all(
+                              color: const Color(0x44ffffff),
+                              width: 0.5,
+                            ),
                           ),
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          b.tokens > 0
+                              ? '${b.label} ${formatCompactTokens(b.tokens)}'
+                              : b.label,
+                          style: const TextStyle(
+                            fontSize: 9.5,
+                            color: Color(0xff9eb0b3),
+                          ),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+              if (inspected != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  'Cell #${_inspectedCell! + 1}: ${inspected.label} '
+                  '(${(inspected.cells * 0.5).toStringAsFixed(1)}% window, '
+                  '${formatCompactTokens(inspected.tokens)} tok)',
+                  style: const TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xff7fd1c7),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      desk.contextWindowTokens > 0
+                          ? 'Context ${formatCompactTokens(desk.contextUsedTokens)} / ${formatCompactTokens(desk.contextWindowTokens)} (${desk.monitorCount} monitors)'
+                          : '${desk.monitorCount} monitor${desk.monitorCount == 1 ? '' : 's'}',
+                      style: const TextStyle(
+                        fontSize: 10,
+                        color: Color(0xff8e9b9d),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      side: const BorderSide(color: Color(0xff39484c)),
+                      foregroundColor: const Color(0xffb8cbce),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 5,
+                      ),
+                    ),
+                    onPressed: widget.onDismissDesk,
+                    child: const Text(
+                      'Clear Desk',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  FilledButton.tonal(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      backgroundColor: isWaiting
+                          ? const Color(0xffffc857)
+                          : const Color(0xff223236),
+                      foregroundColor: isWaiting
+                          ? Colors.black
+                          : const Color(0xffe6eded),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                    ),
+                    onPressed: widget.onJumpToSession,
+                    child: Text(
+                      isWaiting ? 'Review Approval' : 'Jump to Terminal',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (desk.recentEvents.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                const Divider(height: 1, color: Color(0xff232c2f)),
+                const SizedBox(height: 6),
+                for (final event in desk.recentEvents.take(5))
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 3),
+                    child: Row(
+                      children: [
+                        Text(
+                          formatRelativeAge(event.timestampMs, widget.now),
+                          style: const TextStyle(
+                            fontSize: 9.5,
+                            color: Color(0xff728285),
+                          ),
+                        ),
+                        if (event.toolName != null &&
+                            event.toolName!.trim().isNotEmpty) ...[
+                          const SizedBox(width: 5),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xff1e292c),
+                              borderRadius: BorderRadius.circular(3),
+                            ),
+                            child: Text(
+                              event.toolName!,
+                              style: const TextStyle(
+                                fontSize: 9,
+                                color: Color(0xff7fd1c7),
+                              ),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(width: 6),
+                        Expanded(
                           child: Text(
-                            desk.agentKind!,
+                            event.summary,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontSize: 10,
-                              color: Color(0xff9bb0b3),
+                              color: Color(0xff9eb0b3),
                             ),
                           ),
                         ),
                       ],
-                    ],
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                IconButton(
-                  tooltip: 'Close inspector',
-                  iconSize: 16,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 26,
-                    minHeight: 26,
-                  ),
-                  onPressed: onClose,
-                  icon: const Icon(Icons.close, color: Color(0xff8e9b9d)),
-                ),
               ],
-            ),
-            const SizedBox(height: 4),
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Text(
-                  stateLabel,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: stateColor,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ContextGridPainter extends CustomPainter {
+  _ContextGridPainter({
+    required this.buckets,
+    required this.cols,
+    required this.rows,
+    required this.cellSize,
+    required this.gap,
+    this.selectedCell,
+  });
+
+  final List<_ContextBucket> buckets;
+  final int cols;
+  final int rows;
+  final double cellSize;
+  final double gap;
+  final int? selectedCell;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    var bucketIdx = 0;
+    var bucketLeft = buckets.isNotEmpty ? buckets[0].cells : 0;
+
+    for (var r = 0; r < rows; r++) {
+      for (var c = 0; c < cols; c++) {
+        final idx = r * cols + c;
+        while (bucketLeft <= 0 && bucketIdx + 1 < buckets.length) {
+          bucketIdx++;
+          bucketLeft = buckets[bucketIdx].cells;
+        }
+        final color = buckets[bucketIdx].color;
+        bucketLeft--;
+
+        final rect = Rect.fromLTWH(
+          c * (cellSize + gap),
+          r * (cellSize + gap),
+          cellSize,
+          cellSize,
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(rect, const Radius.circular(1.5)),
+          Paint()..color = color,
+        );
+        if (selectedCell == idx) {
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(rect, const Radius.circular(1.5)),
+            Paint()
+              ..color = Colors.white
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 1.2,
+          );
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ContextGridPainter oldDelegate) {
+    return oldDelegate.buckets != buckets ||
+        oldDelegate.selectedCell != selectedCell ||
+        oldDelegate.cellSize != cellSize;
+  }
+}
+
+enum _WhiteboardTab { sessions, byAgent, byModel, board }
+
+class _WhiteboardBreakdownCard extends StatefulWidget {
+  const _WhiteboardBreakdownCard({
+    required this.scene,
+    required this.now,
+    required this.onClose,
+    required this.onSelectDesk,
+    required this.onJumpToSession,
+  });
+
+  final VirtualOfficeScene scene;
+  final DateTime now;
+  final VoidCallback onClose;
+  final ValueChanged<String> onSelectDesk;
+  final ValueChanged<String> onJumpToSession;
+
+  @override
+  State<_WhiteboardBreakdownCard> createState() =>
+      _WhiteboardBreakdownCardState();
+}
+
+class _WhiteboardBreakdownCardState extends State<_WhiteboardBreakdownCard> {
+  _WhiteboardTab _tab = _WhiteboardTab.sessions;
+
+  List<({String name, int count, int tokens, int costMicros})> _aggregate(
+    String Function(OfficeDeskNode d) keyOf,
+  ) {
+    final map = <String, ({int count, int tokens, int costMicros})>{};
+    for (final d in widget.scene.desks) {
+      final k = keyOf(d);
+      final prev = map[k] ?? (count: 0, tokens: 0, costMicros: 0);
+      map[k] = (
+        count: prev.count + 1,
+        tokens: prev.tokens + d.totalTokens,
+        costMicros: prev.costMicros + d.estimatedCostUsdMicros,
+      );
+    }
+    final list = [
+      for (final e in map.entries)
+        (
+          name: e.key,
+          count: e.value.count,
+          tokens: e.value.tokens,
+          costMicros: e.value.costMicros,
+        ),
+    ]..sort((a, b) => b.tokens.compareTo(a.tokens));
+    return list;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final wb = widget.scene.whiteboard;
+    final desks = widget.scene.desks;
+    final maxDeskTok = desks.fold<int>(1, (m, d) => math.max(m, d.totalTokens));
+
+    return Material(
+      color: const Color(0xf41a1816),
+      borderRadius: BorderRadius.circular(12),
+      elevation: 8,
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xff7fd1c7), width: 1.1),
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(
+                    Icons.analytics_outlined,
+                    size: 16,
+                    color: Color(0xff7fd1c7),
                   ),
-                ),
-                Text(
-                  '${desk.model ?? 'model pending'}  |  ${formatCompactTokens(desk.totalTokens)} tok  |  ${formatUsdMicros(desk.estimatedCostUsdMicros)}',
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: Color(0xff9aa6a8),
+                  const SizedBox(width: 6),
+                  const Expanded(
+                    child: Text(
+                      'Office Whiteboard',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xfff2ede6),
+                      ),
+                    ),
                   ),
-                ),
-              ],
-            ),
-            if (desk.activeSubagents.isNotEmpty) ...[
+                  IconButton(
+                    tooltip: 'Close whiteboard',
+                    iconSize: 16,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 26,
+                      minHeight: 26,
+                    ),
+                    onPressed: widget.onClose,
+                    icon: const Icon(Icons.close, color: Color(0xffa69e94)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Active ${wb.activeAgents}  |  Waiting ${wb.waitingApprovals}  |  '
+                '${formatCompactTokens(wb.totalTokens)} tok  |  '
+                '${formatUsdMicros(wb.totalCostUsdMicros)}',
+                style: const TextStyle(fontSize: 11, color: Color(0xffc9c0b5)),
+              ),
               const SizedBox(height: 6),
               Wrap(
                 spacing: 6,
                 runSpacing: 4,
                 children: [
-                  for (final sub in desk.activeSubagents.take(4))
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
+                  for (final (tab, label) in [
+                    (_WhiteboardTab.sessions, 'Sessions'),
+                    (_WhiteboardTab.byAgent, 'By Agent'),
+                    (_WhiteboardTab.byModel, 'By Model'),
+                    (_WhiteboardTab.board, 'Board'),
+                  ])
+                    ChoiceChip(
+                      label: Text(label),
+                      selected: _tab == tab,
+                      visualDensity: VisualDensity.compact,
+                      labelStyle: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        color: _tab == tab
+                            ? const Color(0xffe6eded)
+                            : const Color(0xff9eb0b3),
                       ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xff242b24),
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(color: const Color(0xff4c573c)),
+                      selectedColor: const Color(0xff234544),
+                      backgroundColor: const Color(0xff24201c),
+                      side: BorderSide(
+                        color: _tab == tab
+                            ? const Color(0xff7fd1c7)
+                            : const Color(0xff3a342e),
                       ),
-                      child: Text(
-                        sub,
-                        style: const TextStyle(
-                          fontSize: 10,
-                          color: Color(0xffffd88a),
-                        ),
-                      ),
+                      onSelected: (_) => setState(() => _tab = tab),
                     ),
                 ],
               ),
-            ],
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: Column(
+              if (desks.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                const Divider(height: 1, color: Color(0xff2e2a26)),
+                const SizedBox(height: 8),
+                if (_tab == _WhiteboardTab.sessions) ...[
+                  if (wb.totalTokens > 0) ...[
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        _MiniStatBadge(
+                          'In ${formatCompactTokens(wb.totalInputTokens)}',
+                          const Color(0xff7fd1c7),
+                        ),
+                        _MiniStatBadge(
+                          'Cache ${formatCompactTokens(wb.totalCacheReadTokens + wb.totalCacheCreationTokens)}',
+                          const Color(0xff5fd38d),
+                        ),
+                        _MiniStatBadge(
+                          'Out ${formatCompactTokens(wb.totalOutputTokens)}',
+                          const Color(0xffffc857),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                  ],
+                  for (final desk in desks.take(5))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 5),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: () => widget.onSelectDesk(desk.sessionId),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 3,
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      desk.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: Color(0xffe6dfd5),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    formatRelativeAge(
+                                      desk.lastEventMs,
+                                      widget.now,
+                                    ),
+                                    style: const TextStyle(
+                                      fontSize: 9.5,
+                                      color: Color(0xff8e9b9d),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    '${formatCompactTokens(desk.totalTokens)} tok  '
+                                    '${formatUsdMicros(desk.estimatedCostUsdMicros)}',
+                                    style: const TextStyle(
+                                      fontSize: 10,
+                                      color: Color(0xff9bb0b3),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  GestureDetector(
+                                    onTap: () =>
+                                        widget.onJumpToSession(desk.sessionId),
+                                    child: const Icon(
+                                      Icons.open_in_new,
+                                      size: 13,
+                                      color: Color(0xff7fd1c7),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 3),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(2),
+                                child: LinearProgressIndicator(
+                                  value: (desk.totalTokens / maxDeskTok).clamp(
+                                    0.05,
+                                    1.0,
+                                  ),
+                                  minHeight: 3,
+                                  backgroundColor: const Color(0xff29241f),
+                                  valueColor: AlwaysStoppedAnimation<Color>(
+                                    desk.mood ==
+                                            OfficeWorkerMood.waitingApproval
+                                        ? const Color(0xffffc857)
+                                        : const Color(0xff7fd1c7),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ] else if (_tab == _WhiteboardTab.byAgent ||
+                    _tab == _WhiteboardTab.byModel) ...[
+                  Builder(
+                    builder: (context) {
+                      final rows = _aggregate(
+                        (d) => _tab == _WhiteboardTab.byAgent
+                            ? ((d.agentKind ?? '').trim().isNotEmpty
+                                  ? d.agentKind!
+                                  : 'unknown')
+                            : ((d.model ?? '').trim().isNotEmpty
+                                  ? d.model!
+                                  : 'model pending'),
+                      );
+                      final maxRow = rows.fold<int>(
+                        1,
+                        (m, r) => math.max(m, r.tokens),
+                      );
+                      return Column(
+                        children: [
+                          for (final r in rows)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 6),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          '${r.name} (${r.count})',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                            color: Color(0xffe6dfd5),
+                                          ),
+                                        ),
+                                      ),
+                                      Text(
+                                        '${formatCompactTokens(r.tokens)} tok  ${formatUsdMicros(r.costMicros)}',
+                                        style: const TextStyle(
+                                          fontSize: 10,
+                                          color: Color(0xff9bb0b3),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 3),
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(2),
+                                    child: LinearProgressIndicator(
+                                      value: (r.tokens / maxRow).clamp(
+                                        0.06,
+                                        1.0,
+                                      ),
+                                      minHeight: 4,
+                                      backgroundColor: const Color(0xff29241f),
+                                      valueColor:
+                                          const AlwaysStoppedAnimation<Color>(
+                                            Color(0xff5fd38d),
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
+                      );
+                    },
+                  ),
+                ] else ...[
+                  // Kanban Session Board: Active / Waiting / Idle sticky notes.
+                  Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      LinearProgressIndicator(
-                        value: desk.contextFillFraction,
-                        minHeight: 5,
-                        backgroundColor: const Color(0xff222b2e),
-                        valueColor: AlwaysStoppedAnimation<Color>(
-                          desk.contextFillFraction > 0.85
-                              ? const Color(0xffffc857)
-                              : const Color(0xff7fd1c7),
+                      for (final (title, colDesks, accent) in [
+                        (
+                          'Active',
+                          desks
+                              .where(
+                                (d) =>
+                                    d.mood == OfficeWorkerMood.typing ||
+                                    d.mood == OfficeWorkerMood.thinking,
+                              )
+                              .toList(),
+                          const Color(0xff5fd38d),
                         ),
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        desk.contextWindowTokens > 0
-                            ? 'Context ${formatCompactTokens(desk.contextUsedTokens)} / ${formatCompactTokens(desk.contextWindowTokens)} (${desk.monitorCount} monitors)'
-                            : '${desk.monitorCount} monitor${desk.monitorCount == 1 ? '' : 's'}',
-                        style: const TextStyle(
-                          fontSize: 10,
-                          color: Color(0xff8e9b9d),
+                        (
+                          'Waiting',
+                          desks
+                              .where(
+                                (d) =>
+                                    d.mood ==
+                                        OfficeWorkerMood.waitingApproval ||
+                                    d.mood == OfficeWorkerMood.errorSpark,
+                              )
+                              .toList(),
+                          const Color(0xffffc857),
                         ),
-                      ),
+                        (
+                          'Idle',
+                          desks
+                              .where(
+                                (d) =>
+                                    d.mood == OfficeWorkerMood.napping ||
+                                    d.mood == OfficeWorkerMood.completed,
+                              )
+                              .toList(),
+                          const Color(0xff9bb0b3),
+                        ),
+                      ])
+                        Expanded(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 3),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '$title (${colDesks.length})',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    color: accent,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                if (colDesks.isEmpty)
+                                  const Text(
+                                    'None',
+                                    style: TextStyle(
+                                      fontSize: 9.5,
+                                      color: Color(0xff6b655f),
+                                    ),
+                                  )
+                                else
+                                  for (final d in colDesks.take(4))
+                                    Padding(
+                                      padding: const EdgeInsets.only(bottom: 4),
+                                      child: InkWell(
+                                        onTap: () =>
+                                            widget.onSelectDesk(d.sessionId),
+                                        borderRadius: BorderRadius.circular(5),
+                                        child: Container(
+                                          width: double.infinity,
+                                          padding: const EdgeInsets.all(6),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xff26231f),
+                                            borderRadius: BorderRadius.circular(
+                                              5,
+                                            ),
+                                            border: Border.all(
+                                              color: accent.withValues(
+                                                alpha: 0.45,
+                                              ),
+                                            ),
+                                          ),
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                d.label,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: Color(0xfff0eae1),
+                                                ),
+                                              ),
+                                              if (d.bubbleText != null) ...[
+                                                const SizedBox(height: 2),
+                                                Text(
+                                                  d.bubbleText!,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: const TextStyle(
+                                                    fontSize: 9,
+                                                    color: Color(0xffb4aba0),
+                                                  ),
+                                                ),
+                                              ],
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                              ],
+                            ),
+                          ),
+                        ),
                     ],
                   ),
-                ),
-                const SizedBox(width: 12),
-                FilledButton.tonal(
-                  style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    backgroundColor: isWaiting
-                        ? const Color(0xffffc857)
-                        : const Color(0xff223236),
-                    foregroundColor: isWaiting
-                        ? Colors.black
-                        : const Color(0xffe6eded),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                  ),
-                  onPressed: onJumpToSession,
-                  child: Text(
-                    isWaiting ? 'Review Approval' : 'Jump to Terminal',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
+                ],
               ],
-            ),
-            if (desk.recentEvents.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              const Divider(height: 1, color: Color(0xff232c2f)),
-              const SizedBox(height: 6),
-              for (final event in desk.recentEvents.take(2))
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 2),
-                  child: Text(
-                    '${formatTimestampHms(event.timestampMs)}  ${event.summary}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 10,
-                      color: Color(0xff9eb0b3),
-                    ),
-                  ),
-                ),
             ],
-          ],
+          ),
         ),
       ),
+    );
+  }
+}
+
+class _MiniStatBadge extends StatelessWidget {
+  const _MiniStatBadge(this.text, this.color);
+
+  final String text;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: color.withValues(alpha: 0.45)),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 9.5,
+          fontWeight: FontWeight.w600,
+          color: color,
+        ),
+      ),
+    );
+  }
+}
+
+class _OfficeSettingsPopover extends StatelessWidget {
+  const _OfficeSettingsPopover({
+    required this.scene,
+    required this.weather,
+    required this.lightsOn,
+    required this.doorOpen,
+    required this.show3d,
+    required this.hasClockOverride,
+    required this.clockMinutes,
+    required this.onClockMinutesChanged,
+    required this.onResetClock,
+    required this.onSelectWeather,
+    required this.onToggleLights,
+    required this.onToggleDoor,
+    required this.onBrewCoffee,
+    required this.onPetCat,
+    required this.onPetDog,
+    required this.onClose,
+  });
+
+  final VirtualOfficeScene scene;
+  final OfficeWeather weather;
+  final bool lightsOn;
+  final bool doorOpen;
+  final bool show3d;
+  final bool hasClockOverride;
+  final int clockMinutes;
+  final ValueChanged<int> onClockMinutesChanged;
+  final VoidCallback onResetClock;
+  final ValueChanged<OfficeWeather> onSelectWeather;
+  final VoidCallback onToggleLights;
+  final VoidCallback onToggleDoor;
+  final VoidCallback onBrewCoffee;
+  final VoidCallback onPetCat;
+  final VoidCallback onPetDog;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final phaseLabel = switch (scene.skyPhase) {
+      OfficeSkyPhase.dawn => 'Dawn',
+      OfficeSkyPhase.day => 'Day',
+      OfficeSkyPhase.sunset => 'Sunset',
+      OfficeSkyPhase.night => 'Night',
+    };
+    return Material(
+      color: const Color(0xf5131b1e),
+      borderRadius: BorderRadius.circular(12),
+      elevation: 8,
+      child: Container(
+        padding: const EdgeInsets.all(11),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xff42837d)),
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.tune, size: 15, color: Color(0xff7fd1c7)),
+                  const SizedBox(width: 6),
+                  const Expanded(
+                    child: Text(
+                      'Office Atmosphere',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xffe6eded),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Close scene settings',
+                    iconSize: 15,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 24,
+                      minHeight: 24,
+                    ),
+                    onPressed: onClose,
+                    icon: const Icon(Icons.close, color: Color(0xff8e9b9d)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Daylight: ${scene.formattedClock12h} · $phaseLabel',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xffb8cbce),
+                      ),
+                    ),
+                  ),
+                  if (hasClockOverride) ...[
+                    const SizedBox(width: 8),
+                    GestureDetector(
+                      onTap: onResetClock,
+                      child: const Text(
+                        'Auto',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xff7fd1c7),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 3,
+                  thumbShape: const RoundSliderThumbShape(
+                    enabledThumbRadius: 6,
+                  ),
+                ),
+                child: Slider(
+                  value: clockMinutes.toDouble().clamp(0, 1439),
+                  min: 0,
+                  max: 1439,
+                  activeColor: const Color(0xff7fd1c7),
+                  inactiveColor: const Color(0xff28363a),
+                  onChanged: (v) => onClockMinutesChanged(v.round()),
+                ),
+              ),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  for (final (label, mins) in [
+                    ('Dawn', 390),
+                    ('Day', 780),
+                    ('Sunset', 1080),
+                    ('Night', 1320),
+                  ])
+                    ActionChip(
+                      label: Text(label),
+                      visualDensity: VisualDensity.compact,
+                      backgroundColor: const Color(0xff1c272a),
+                      side: const BorderSide(color: Color(0xff2f4247)),
+                      labelStyle: const TextStyle(
+                        fontSize: 10,
+                        color: Color(0xffcfe0e2),
+                      ),
+                      onPressed: () => onClockMinutesChanged(mins),
+                    ),
+                ],
+              ),
+              if (show3d) ...[
+                const SizedBox(height: 8),
+                const Text(
+                  'Weather',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xffb8cbce),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    for (final w in OfficeWeather.values)
+                      ChoiceChip(
+                        label: Text(w.label),
+                        selected: weather == w,
+                        visualDensity: VisualDensity.compact,
+                        selectedColor: const Color(0xff234544),
+                        backgroundColor: const Color(0xff1c272a),
+                        side: BorderSide(
+                          color: weather == w
+                              ? const Color(0xff7fd1c7)
+                              : const Color(0xff2f4247),
+                        ),
+                        labelStyle: const TextStyle(
+                          fontSize: 10,
+                          color: Color(0xffe6eded),
+                        ),
+                        onSelected: (_) => onSelectWeather(w),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Room & Pets',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xffb8cbce),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    _RoomActionChip(
+                      icon: lightsOn
+                          ? Icons.lightbulb_outline
+                          : Icons.lightbulb_outlined,
+                      label: lightsOn ? 'Lights On' : 'Lights Dim',
+                      active: lightsOn,
+                      onTap: onToggleLights,
+                    ),
+                    _RoomActionChip(
+                      icon: Icons.door_front_door_outlined,
+                      label: doorOpen ? 'Door Open' : 'Door Shut',
+                      active: doorOpen,
+                      onTap: onToggleDoor,
+                    ),
+                    _RoomActionChip(
+                      icon: Icons.coffee_outlined,
+                      label: 'Brew Coffee',
+                      active: false,
+                      onTap: onBrewCoffee,
+                    ),
+                    _RoomActionChip(
+                      icon: Icons.pets,
+                      label: 'Pet Cat',
+                      active: false,
+                      onTap: onPetCat,
+                    ),
+                    _RoomActionChip(
+                      icon: Icons.pets,
+                      label: 'Pet Dog',
+                      active: false,
+                      onTap: onPetDog,
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RoomActionChip extends StatelessWidget {
+  const _RoomActionChip({
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return ActionChip(
+      avatar: Icon(
+        icon,
+        size: 13,
+        color: active ? const Color(0xff7fd1c7) : const Color(0xff9bb0b3),
+      ),
+      label: Text(label),
+      visualDensity: VisualDensity.compact,
+      backgroundColor: active
+          ? const Color(0xff234544)
+          : const Color(0xff1c272a),
+      side: BorderSide(
+        color: active ? const Color(0xff7fd1c7) : const Color(0xff2f4247),
+      ),
+      labelStyle: const TextStyle(fontSize: 10, color: Color(0xffe6eded)),
+      onPressed: onTap,
     );
   }
 }
@@ -1657,5 +3048,162 @@ class _VirtualOfficePainter extends CustomPainter {
         oldDelegate.phase != phase ||
         oldDelegate.showAmbientLife != showAmbientLife ||
         oldDelegate.workerPositions != workerPositions;
+  }
+}
+
+class _LiveOfficeTicker extends StatelessWidget {
+  const _LiveOfficeTicker({
+    required this.scene,
+    required this.events,
+    required this.sessionLabelsById,
+    required this.expanded,
+    required this.onToggleExpanded,
+    required this.onSelectSession,
+  });
+
+  final VirtualOfficeScene scene;
+  final List<AgentActivityEventVm> events;
+  final Map<String, String> sessionLabelsById;
+  final bool expanded;
+  final VoidCallback onToggleExpanded;
+  final ValueChanged<String> onSelectSession;
+
+  Color _eventDotColor(AgentActivityEventVm event) {
+    if (event.kind == 'approval_requested' || event.decision == 'deny') {
+      return const Color(0xffffc857);
+    }
+    if (event.kind == 'subagent_started' || event.kind == 'subagent_stopped') {
+      return const Color(0xff5fd38d);
+    }
+    if (event.kind == 'tool_use' || event.kind == 'tool_result') {
+      return const Color(0xff7fd1c7);
+    }
+    return const Color(0xff9bb0b3);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasWaiting = scene.whiteboard.waitingApprovals > 0;
+    final hasActive = scene.whiteboard.activeAgents > 0;
+    final headerDot = hasWaiting
+        ? const Color(0xffffc857)
+        : hasActive
+        ? const Color(0xff5fd38d)
+        : const Color(0xff7f8b8d);
+
+    return Material(
+      color: const Color(0xe611191b),
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: hasWaiting
+                ? const Color(0x99ffc857)
+                : const Color(0xff2c383b),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            InkWell(
+              onTap: onToggleExpanded,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      color: headerDot,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  const Text(
+                    'LIVE',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0.6,
+                      color: Color(0xffe6eded),
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                  Flexible(
+                    child: Text(
+                      '${scene.whiteboard.activeAgents} active · '
+                      '${scene.whiteboard.waitingApprovals} wait · '
+                      '${formatCompactTokens(scene.whiteboard.totalTokens)} tok',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xffb8cbce),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    expanded
+                        ? Icons.keyboard_arrow_up
+                        : Icons.keyboard_arrow_down,
+                    size: 14,
+                    color: const Color(0xff8a999b),
+                  ),
+                ],
+              ),
+            ),
+            if (expanded && events.isNotEmpty) ...[
+              const SizedBox(height: 5),
+              for (final event in events)
+                InkWell(
+                  onTap: () => onSelectSession(event.sessionId),
+                  borderRadius: BorderRadius.circular(5),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            color: _eventDotColor(event),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          formatTimestampHms(event.timestampMs),
+                          style: const TextStyle(
+                            fontSize: 9.5,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                            color: Color(0xff7f8b8d),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '${(sessionLabelsById[event.sessionId] ?? event.sessionId).trim()}: ${event.summary}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              color: Color(0xffd2dfe1),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 }

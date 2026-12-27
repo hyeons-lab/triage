@@ -1,0 +1,14 @@
+# 000203-01 - Agentopia 3D Look, Feel, Animations & Interactive Whiteboard
+
+## Thinking
+Milestone A and B established direct `wgpu` 3D rendering on macOS (`FlutterTexture`) and Android (`SurfaceProducer` + JNI), while keeping the room geometry intentionally minimal (slate grid floor, simple 3-box robots, solid monitors). To deliver Agentopia's recognizable cozy vibe (`agentopiahq/agentopia`), both the 3D scene craft and interactive surface need richer warmth and detail:
+- **Cozy Sunlit Loft**: Warm alternating wood planks, cream cutaway plaster walls with wood wainscoting, panoramic SF skyline window (Golden Gate towers, Transamerica Pyramid, Salesforce Tower, dynamic day/dawn/sunset/night sky + animated clouds/rain), entrance door, bookshelf, wall posters/clock, hanging warm pendant lights, upgraded butcher-block cafe + water cooler with steam, and tufted lounge with throw pillows and floor lamp.
+- **Living Characters & Subagent Entrance**: Articulated voxel characters with deterministic hair/glasses/headphones, leg/arm locomotion cycles when walking, typing arms, thinking pose, approval waving, rising `Z`s when napping, subagents walking in from the entrance door to sit at mini-laptops beside their lead desk, strolling residents across office waypoints, plus both an orange office cat and a golden corgi dog.
+- **Live Monitors, Context Clutter & Interactive Whiteboard**: Monitors scroll animated syntax-highlighted code lines, desks accumulate physical clutter/paper stacks/sticky notes as `context_fill` rises, and tapping the 3D whiteboard opens an Agentopia-style token/cost/session breakdown card in Flutter alongside a `Sunny / Cloudy / Rain` Weather toggle.
+
+## Plan
+1. Create worktree `worktrees/agent-virtual-office-agentopia` off `feat/agent-virtual-office-wgpu-android`, verify no upstream, and initialize devlog `000203` and plan `000203-01`.
+2. Upgrade `office-wgpu/src/{scene.rs,renderer.rs,shaders/office.wgsl,mesh.rs,camera.rs,runtime.rs,android_jni.rs}` with `WeatherKind`, subagent walk-ins, strolling residents, articulated characters, pets, SF skyline window, loft furniture, scrolling code monitors, context clutter, warm lighting, and `"__whiteboard__"` hit-testing.
+3. Update Flutter (`office_3d_texture_view.dart`, `virtual_office_view.dart`, `office_3d_texture_view_test.dart`) with `OfficeWeather`, Weather cycle chip, warm Agentopia HUD accents, and `_WhiteboardBreakdownCard`.
+4. Verify Rust host fmt/clippy/test, Android NDK `.so` cross-build + clippy, visual landscape & portrait renders via Python ctypes (`read_file` PNG check), and `flutter analyze` + `flutter test --no-pub`.
+5. Update devlog, commit, push explicitly, open stacked PR targeting `feat/agent-virtual-office-wgpu-android`, rebuild/host release APK, and rebuild/deploy signed `/Applications/Triage.app`.

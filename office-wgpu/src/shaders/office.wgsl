@@ -41,33 +41,34 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let n = normalize(in.world_normal);
     let key_dir = normalize(u.key_dir_and_intensity.xyz);
     let key_intensity = u.key_dir_and_intensity.w;
+    let sun_tint = vec3<f32>(u.time_and_flags.y, u.time_and_flags.z, u.time_and_flags.w);
 
-    // Hemisphere ambient: sky tint above, warm slate bounce below.
+    // Warm loft hemisphere bounce: warm oak floor bounce below, sky tint above.
     let hemi = n.y * 0.5 + 0.5;
-    let ambient = mix(vec3<f32>(0.09, 0.12, 0.13), u.ambient_color.rgb, hemi) * u.ambient_color.a;
+    let ambient = mix(vec3<f32>(0.24, 0.19, 0.15), u.ambient_color.rgb, hemi) * u.ambient_color.a;
 
-    // Directional key light.
+    // Directional window / key light tinted by time of day.
     let ndl = max(dot(n, key_dir), 0.0);
-    let diffuse_key = vec3<f32>(1.0, 0.96, 0.90) * (ndl * key_intensity);
+    let diffuse_key = sun_tint * (ndl * key_intensity);
 
-    // Warm overhead center fill light.
-    let ceiling_vec = vec3<f32>(1.2, 5.2, 0.2) - in.world_pos;
+    // Warm studio pendant overhead fill light.
+    let ceiling_vec = vec3<f32>(0.8, 5.2, -0.4) - in.world_pos;
     let ceiling_dist = length(ceiling_vec) + 0.001;
-    let ceiling_atten = 1.0 / (1.0 + 0.055 * ceiling_dist * ceiling_dist);
+    let ceiling_atten = 1.0 / (1.0 + 0.042 * ceiling_dist * ceiling_dist);
     let ceiling_ndl = max(dot(n, ceiling_vec / ceiling_dist), 0.0);
-    let ceiling_light = vec3<f32>(0.92, 0.96, 1.0) * (ceiling_ndl * ceiling_atten * 1.15);
+    let ceiling_light = vec3<f32>(1.0, 0.93, 0.82) * (ceiling_ndl * ceiling_atten * 1.25);
 
-    // Lounge amber waiting spotlight.
+    // Cozy lounge arc-lamp / approval amber spotlight.
     let lounge_vec = u.lounge_light_pos.xyz - in.world_pos;
     let lounge_dist = length(lounge_vec) + 0.001;
-    let lounge_atten = 1.0 / (1.0 + 0.18 * lounge_dist * lounge_dist);
+    let lounge_atten = 1.0 / (1.0 + 0.14 * lounge_dist * lounge_dist);
     let lounge_ndl = max(dot(n, lounge_vec / lounge_dist), 0.0);
-    let lounge_light = vec3<f32>(1.0, 0.78, 0.34) * (lounge_ndl * lounge_atten * u.lounge_light_pos.w);
+    let lounge_light = vec3<f32>(1.0, 0.82, 0.46) * (lounge_ndl * lounge_atten * u.lounge_light_pos.w);
 
-    // Subtle specular rim.
+    // Subtle matte specular rim.
     let view_dir = normalize(u.camera_pos.xyz - in.world_pos);
     let half_vec = normalize(key_dir + view_dir);
-    let spec = pow(max(dot(n, half_vec), 0.0), 24.0) * 0.10;
+    let spec = pow(max(dot(n, half_vec), 0.0), 28.0) * 0.08;
 
     let lit = in.color.rgb * (ambient + diffuse_key + ceiling_light + lounge_light) + vec3<f32>(spec);
     let emissive_term = in.color.rgb * in.emissive;
