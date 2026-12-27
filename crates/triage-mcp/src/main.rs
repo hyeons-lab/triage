@@ -7,8 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use triage_core::session::{
     SESSION_MESSAGE_DEFAULT_WAIT_TIMEOUT_MS, SESSION_MESSAGE_MAX_WAIT_TIMEOUT_MS,
-    SendSessionMessageRequest, SessionApi, SessionId, StyledRowsRequest,
-    WaitForSessionMessagesRequest,
+    SendSessionMessageRequest, SessionApi, SessionId, SessionSize, StartSessionRequest,
+    StyledRowsRequest, WaitForSessionMessagesRequest,
 };
 #[cfg(any(unix, windows))]
 use triaged::ipc::{IpcClient, default_socket_path};
@@ -195,6 +195,8 @@ impl<A: SessionApi> McpServer<A> {
 
         match name {
             "list_sessions" => tool_result(list_sessions(&self.api)?),
+            "start_session" => tool_result(start_session(&self.api, arguments)?),
+            "shutdown_session" => tool_result(shutdown_session(&self.api, arguments)?),
             "snapshot_session" => tool_result(snapshot_session(&self.api, arguments)?),
             "styled_rows" => tool_result(styled_rows(&self.api, arguments)?),
             "send_session_message" => tool_result(send_session_message(&self.api, arguments)?),
@@ -217,7 +219,27 @@ fn decode_json_rpc_request(
 ) -> std::result::Result<JsonRpcRequest, (Value, JsonRpcError)> {
     let value = serde_json::from_str::<Value>(line)
         .map_err(|error| (Value::Null, JsonRpcError::parse_error(error.to_string())))?;
+    if !value.is_object() {
+        return Err((
+            Value::Null,
+            JsonRpcError::invalid_request("JSON-RPC request must be an object"),
+        ));
+    }
     let id = response_id_for_invalid_request(&value);
+    if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err((
+            id,
+            JsonRpcError::invalid_request("JSON-RPC version must be \"2.0\""),
+        ));
+    }
+    if let Some(raw_id) = value.get("id")
+        && !matches!(raw_id, Value::Null | Value::String(_) | Value::Number(_))
+    {
+        return Err((
+            Value::Null,
+            JsonRpcError::invalid_request("JSON-RPC id must be a string, number, or null"),
+        ));
+    }
     serde_json::from_value::<JsonRpcRequest>(value).map_err(|error| {
         (
             id,
@@ -258,6 +280,48 @@ fn tool_definitions() -> Value {
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "start_session",
+            "title": "Start Triage Session",
+            "description": "Start an executable in a new daemon-owned terminal session with an explicit absolute working directory. Arguments are passed directly, without shell expansion. Returns session_id; track it to manage only this worker. Launch flags and initial prompts are runtime-specific. An ambiguous failure must be reconciled before retrying because this operation is not idempotent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "minLength": 1, "description": "Executable name or path, not a shell command line." },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Literal argv entries, including any agent-specific initial prompt or launch flags. Defaults to []." },
+                    "cwd": { "type": "string", "minLength": 1, "description": "Absolute working directory on the daemon host." },
+                    "rows": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "PTY rows (default 24)." },
+                    "cols": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "PTY columns (default 80)." }
+                },
+                "required": ["command", "cwd"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            }
+        },
+        {
+            "name": "shutdown_session",
+            "title": "Shutdown Triage Session",
+            "description": "Stop the specified terminal session and its running work using the daemon's shutdown path. Only stop a session you currently own or that the user explicitly asked you to stop. Revalidate worker identity before using a saved ID: numeric IDs can be reused after a cold daemon restart. Returns its completed terminal output, not an agent review report. Repeated calls may fail if the session is already gone.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "minLength": 1, "description": "Exact, currently verified worker session id, or a current session explicitly selected by the user." }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
                 "openWorldHint": false
             }
         },
@@ -426,28 +490,172 @@ fn tool_definitions() -> Value {
     ])
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartSessionArguments {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    cwd: String,
+    #[serde(default = "default_session_rows")]
+    rows: usize,
+    #[serde(default = "default_session_cols")]
+    cols: usize,
+}
+
+fn default_session_rows() -> usize {
+    SessionSize::default().rows
+}
+
+fn default_session_cols() -> usize {
+    SessionSize::default().cols
+}
+
+fn start_session(
+    api: &impl SessionApi,
+    arguments: Value,
+) -> std::result::Result<Value, ToolCallError> {
+    arguments_object(&arguments)?;
+    let arguments: StartSessionArguments = serde_json::from_value(arguments).map_err(|error| {
+        JsonRpcError::invalid_params(format!("invalid start_session arguments: {error}"))
+    })?;
+    if arguments.command.trim().is_empty() {
+        return Err(JsonRpcError::invalid_params("command must be non-blank").into());
+    }
+    if arguments.command.contains('\0') || arguments.args.iter().any(|arg| arg.contains('\0')) {
+        return Err(
+            JsonRpcError::invalid_params("command and args must not contain NUL bytes").into(),
+        );
+    }
+    if arguments.cwd.contains('\0') {
+        return Err(
+            JsonRpcError::invalid_params("cwd must be an absolute path without NUL bytes").into(),
+        );
+    }
+    let cwd = normalize_cwd(PathBuf::from(&arguments.cwd))?;
+    if !cwd.is_absolute() {
+        return Err(
+            JsonRpcError::invalid_params("cwd must be an absolute path without NUL bytes").into(),
+        );
+    }
+    let mut request = StartSessionRequest::new(arguments.command);
+    request.args = arguments.args;
+    request.cwd = Some(cwd);
+    request.size = session_size_for_grid(arguments.rows, arguments.cols);
+    request
+        .validate()
+        .map_err(|error| JsonRpcError::invalid_params(error.to_string()))?;
+    let session_id = api.start_session(request).context("starting session")?;
+    Ok(json!({ "session_id": session_id }))
+}
+
+fn session_size_for_grid(rows: usize, cols: usize) -> SessionSize {
+    let max_px = usize::from(u16::MAX);
+    let (pixel_width, pixel_height) = match (cols.checked_mul(10), rows.checked_mul(20)) {
+        (Some(w), Some(h)) if w <= max_px && h <= max_px => (w, h),
+        _ => (0, 0),
+    };
+    SessionSize {
+        rows,
+        cols,
+        pixel_width,
+        pixel_height,
+        dpi: SessionSize::default().dpi,
+    }
+}
+
+fn normalize_cwd(cwd: PathBuf) -> std::result::Result<PathBuf, ToolCallError> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut components = cwd.components();
+        if let Some(Component::Prefix(prefix)) = components.next() {
+            match prefix.kind() {
+                Prefix::VerbatimDisk(disk) => {
+                    let drive = [disk.to_ascii_uppercase(), b':'];
+                    let mut normalized = PathBuf::from(std::str::from_utf8(&drive).unwrap_or("C:"));
+                    for c in components {
+                        normalized.push(c.as_os_str());
+                    }
+                    return Ok(normalized);
+                }
+                Prefix::VerbatimUNC(server, share) => {
+                    let mut unc = OsString::from(r"\\");
+                    unc.push(server);
+                    unc.push(r"\");
+                    unc.push(share);
+                    let mut normalized = PathBuf::from(unc);
+                    for c in components {
+                        normalized.push(c.as_os_str());
+                    }
+                    return Ok(normalized);
+                }
+                Prefix::Verbatim(_) | Prefix::DeviceNS(_) => {
+                    return Err(JsonRpcError::invalid_params(
+                        "cwd must not use raw Windows device or verbatim namespaces",
+                    )
+                    .into());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(cwd)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShutdownSessionArguments {
+    session_id: String,
+}
+
+fn shutdown_session(
+    api: &impl SessionApi,
+    arguments: Value,
+) -> std::result::Result<Value, ToolCallError> {
+    arguments_object(&arguments)?;
+    let arguments: ShutdownSessionArguments =
+        serde_json::from_value(arguments).map_err(|error| {
+            JsonRpcError::invalid_params(format!("invalid shutdown_session arguments: {error}"))
+        })?;
+    let session_id = SessionId::new(arguments.session_id)
+        .map_err(|error| JsonRpcError::invalid_params(error.to_string()))?;
+    let completed = api
+        .shutdown_session(session_id.clone())
+        .with_context(|| format!("shutting down session {session_id}"))?;
+    Ok(json!({ "session_id": session_id, "completed": completed }))
+}
+
 fn list_sessions(api: &impl SessionApi) -> Result<Value> {
     let session_ids = api.list_sessions().context("listing sessions")?;
     // Labels are enrichment, not the feature: a layout failure (or a daemon
     // predating the rail-layout call) degrades to unlabeled sessions rather
     // than failing the whole read.
     let layout = api.get_rail_layout().unwrap_or_default();
-    let sessions = session_ids
-        .into_iter()
-        .map(|session_id| {
-            let snapshot = api
-                .snapshot_session(session_id.clone())
-                .with_context(|| format!("reading snapshot for session {session_id}"))?;
-            let custom_label: Option<&String> = layout.custom_labels.get(session_id.as_str());
-            Ok(json!({
-                "id": session_id,
-                "custom_label": custom_label,
-                "snapshot": snapshot
-            }))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut sessions = Vec::with_capacity(session_ids.len());
+    for session_id in session_ids {
+        let snapshot = match api.snapshot_session(session_id.clone()) {
+            Ok(snapshot) => snapshot,
+            Err(error) if is_transient_session_gone_error(&error) => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("reading snapshot for session {session_id}"));
+            }
+        };
+        let custom_label: Option<&String> = layout.custom_labels.get(session_id.as_str());
+        sessions.push(json!({
+            "id": session_id,
+            "custom_label": custom_label,
+            "snapshot": snapshot
+        }));
+    }
 
     Ok(json!({ "sessions": sessions }))
+}
+
+fn is_transient_session_gone_error(error: &anyhow::Error) -> bool {
+    let msg = format!("{error:#}");
+    msg.contains("not found") || msg.contains("session is shutting down")
 }
 
 fn snapshot_session(
@@ -833,6 +1041,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::rc::Rc;
     use triage_core::session::{
         AttachSessionRequest, AttachSessionResponse, CompletedSession, InputLeaseRequest,
         LeaseChange, RailLayout, ResizeSessionRequest, SessionEventReceiver, SessionMessage,
@@ -844,9 +1053,13 @@ mod tests {
         sessions: Vec<SessionId>,
         snapshot: SessionSnapshot,
         snapshot_error: Option<&'static str>,
+        failing_snapshot_session: Option<(&'static str, &'static str)>,
         inbox: RefCell<Vec<SessionMessage>>,
         labels: HashMap<String, String>,
         layout_error: bool,
+        starts: Rc<RefCell<Vec<StartSessionRequest>>>,
+        shutdowns: Rc<RefCell<Vec<SessionId>>>,
+        lifecycle_error: Option<&'static str>,
     }
 
     impl RecordingApi {
@@ -877,9 +1090,13 @@ mod tests {
                     agent: None,
                 },
                 snapshot_error: None,
+                failing_snapshot_session: None,
                 inbox: RefCell::new(Vec::new()),
                 labels: HashMap::new(),
                 layout_error: false,
+                starts: Rc::new(RefCell::new(Vec::new())),
+                shutdowns: Rc::new(RefCell::new(Vec::new())),
+                lifecycle_error: None,
             }
         }
 
@@ -905,11 +1122,12 @@ mod tests {
             Ok(self.sessions.clone())
         }
 
-        fn start_session(
-            &self,
-            _request: triage_core::session::StartSessionRequest,
-        ) -> Result<SessionId> {
-            unimplemented!()
+        fn start_session(&self, request: StartSessionRequest) -> Result<SessionId> {
+            self.starts.borrow_mut().push(request);
+            if let Some(error) = self.lifecycle_error {
+                bail!(error);
+            }
+            SessionId::new("worker-1")
         }
 
         fn attach_session(&self, _request: AttachSessionRequest) -> Result<AttachSessionResponse> {
@@ -940,7 +1158,12 @@ mod tests {
             unimplemented!()
         }
 
-        fn snapshot_session(&self, _session_id: SessionId) -> Result<SessionSnapshot> {
+        fn snapshot_session(&self, session_id: SessionId) -> Result<SessionSnapshot> {
+            if let Some((failing_id, message)) = self.failing_snapshot_session
+                && session_id.as_str() == failing_id
+            {
+                bail!(message);
+            }
             if let Some(message) = self.snapshot_error {
                 bail!(message);
             }
@@ -1018,8 +1241,16 @@ mod tests {
             })
         }
 
-        fn shutdown_session(&self, _session_id: SessionId) -> Result<CompletedSession> {
-            unimplemented!()
+        fn shutdown_session(&self, session_id: SessionId) -> Result<CompletedSession> {
+            self.shutdowns.borrow_mut().push(session_id);
+            if let Some(error) = self.lifecycle_error {
+                bail!(error);
+            }
+            Ok(CompletedSession {
+                output_seq: self.snapshot.output_seq,
+                bytes_logged: self.snapshot.bytes_logged,
+                visible_rows: self.snapshot.visible_rows.clone(),
+            })
         }
     }
 
@@ -1039,7 +1270,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 9);
         assert_eq!(tools[0]["name"], "list_sessions");
         let names = tools
             .iter()
@@ -1049,6 +1280,8 @@ mod tests {
             names,
             [
                 "list_sessions",
+                "start_session",
+                "shutdown_session",
                 "snapshot_session",
                 "styled_rows",
                 "send_session_message",
@@ -1057,6 +1290,378 @@ mod tests {
                 "ack_session_messages",
             ]
         );
+    }
+
+    fn absolute_test_cwd() -> String {
+        std::env::current_dir()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn lifecycle_call<A: SessionApi>(
+        server: &McpServer<A>,
+        name: &str,
+        arguments: Value,
+    ) -> JsonRpcResponse {
+        server
+            .handle(JsonRpcRequest {
+                id: JsonRpcId::Request(json!("lifecycle")),
+                method: "tools/call".to_string(),
+                params: Some(json!({ "name": name, "arguments": arguments })),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn start_session_forwards_agent_executable_and_literal_arguments() {
+        for command in ["agy", "claude", "muse", "codex"] {
+            let server = McpServer::new(RecordingApi::new());
+            let cwd = absolute_test_cwd();
+            let args = vec![
+                "review a path with spaces",
+                "$(touch should-not-run)",
+                "",
+                "a'b\"c",
+            ];
+            let result = lifecycle_call(
+                &server,
+                "start_session",
+                json!({
+                    "command": command, "args": args, "cwd": cwd,
+                    "rows": 40, "cols": 120,
+                }),
+            )
+            .result
+            .unwrap();
+            assert_eq!(result["isError"], false);
+            assert_eq!(
+                result["structuredContent"],
+                json!({ "session_id": "worker-1" })
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap())
+                    .unwrap(),
+                result["structuredContent"]
+            );
+            let starts = server.api.starts.borrow();
+            assert_eq!(starts.len(), 1);
+            assert_eq!(starts[0].command, command);
+            assert_eq!(starts[0].args, args);
+            assert_eq!(starts[0].cwd, Some(PathBuf::from(cwd)));
+            assert_eq!(starts[0].size.rows, 40);
+            assert_eq!(starts[0].size.cols, 120);
+        }
+    }
+
+    #[test]
+    fn start_session_defaults_options_and_does_not_fetch_snapshot_after_launch() {
+        let mut api = RecordingApi::new();
+        api.snapshot_error = Some("snapshot unavailable");
+        let server = McpServer::new(api);
+        let result = lifecycle_call(
+            &server,
+            "start_session",
+            json!({
+                "command": "worker", "cwd": absolute_test_cwd(),
+            }),
+        )
+        .result
+        .unwrap();
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["structuredContent"]["session_id"], "worker-1");
+        let starts = server.api.starts.borrow();
+        assert!(starts[0].args.is_empty());
+        assert_eq!(starts[0].size, SessionSize::default());
+    }
+
+    #[test]
+    fn lifecycle_rejects_invalid_arguments_before_calling_daemon() {
+        let cwd = absolute_test_cwd();
+        let valid_start = json!({ "command": "worker", "cwd": cwd });
+        let mut invalid_starts = vec![
+            json!(null),
+            json!([]),
+            json!({}),
+            json!({"command": "worker"}),
+        ];
+        for (field, value) in [
+            ("command", json!(" ")),
+            ("command", json!("wo\0rker")),
+            ("command", json!(4)),
+            ("cwd", json!("relative/path")),
+            ("cwd", json!("")),
+            ("cwd", json!(format!("{cwd}\0"))),
+            ("cwd", json!(null)),
+            ("args", json!("--flag")),
+            ("args", json!([42])),
+            ("args", json!(["arg\0"])),
+            ("args", json!(null)),
+            ("rows", json!(0)),
+            ("cols", json!(65536)),
+            ("rows", json!(-1)),
+            ("cols", json!(1.5)),
+            ("rows", json!("24")),
+            ("extra", json!(true)),
+        ] {
+            let mut invalid = valid_start.clone();
+            invalid[field] = value;
+            invalid_starts.push(invalid);
+        }
+        let invalid_shutdowns = vec![
+            json!(null),
+            json!([]),
+            json!({}),
+            json!({"session_id": " "}),
+            json!({"session_id": "../other"}),
+            json!({"session_id": "a\0b"}),
+            json!({"session_id": 42}),
+            json!({"session_id": "worker-1", "extra": true}),
+        ];
+        let server = McpServer::new(RecordingApi::new());
+        for (name, cases) in [
+            ("start_session", invalid_starts),
+            ("shutdown_session", invalid_shutdowns),
+        ] {
+            for arguments in cases {
+                let response = lifecycle_call(&server, name, arguments.clone());
+                assert_eq!(
+                    response
+                        .error
+                        .unwrap_or_else(|| panic!("{name}: {arguments}"))
+                        .code,
+                    -32602
+                );
+                assert!(server.api.starts.borrow().is_empty());
+                assert!(server.api.shutdowns.borrow().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn lifecycle_rejects_populated_positional_arrays() {
+        let server = McpServer::new(RecordingApi::new());
+        for (name, arguments) in [
+            (
+                "start_session",
+                json!(["worker", [], absolute_test_cwd(), 24, 80]),
+            ),
+            ("shutdown_session", json!(["worker-7"])),
+        ] {
+            let response = lifecycle_call(&server, name, arguments);
+            assert_eq!(
+                response
+                    .error
+                    .expect("positional arrays must be rejected")
+                    .code,
+                -32602
+            );
+            assert!(server.api.starts.borrow().is_empty());
+            assert!(server.api.shutdowns.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn start_session_rejects_explicit_null_dimensions() {
+        let server = McpServer::new(RecordingApi::new());
+        for field in ["rows", "cols"] {
+            let mut arguments = json!({"command": "worker", "cwd": absolute_test_cwd()});
+            arguments[field] = Value::Null;
+            let response = lifecycle_call(&server, "start_session", arguments);
+            assert_eq!(
+                response
+                    .error
+                    .expect("supplied dimensions must be integers")
+                    .code,
+                -32602
+            );
+            assert!(server.api.starts.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn shutdown_session_targets_exact_id_and_returns_completed_output() {
+        let server = McpServer::new(RecordingApi::new());
+        let result = lifecycle_call(
+            &server,
+            "shutdown_session",
+            json!({"session_id": "worker-7"}),
+        )
+        .result
+        .unwrap();
+        assert_eq!(result["isError"], false);
+        assert_eq!(
+            *server.api.shutdowns.borrow(),
+            vec![SessionId::new("worker-7").unwrap()]
+        );
+        assert_eq!(
+            result["structuredContent"],
+            json!({
+                "session_id": "worker-7",
+                "completed": {"output_seq": 7, "bytes_logged": 12, "visible_rows": ["ready"]},
+            })
+        );
+    }
+
+    #[test]
+    fn lifecycle_backend_failures_are_tool_errors() {
+        for (name, arguments) in [
+            (
+                "start_session",
+                json!({"command": "worker", "cwd": absolute_test_cwd()}),
+            ),
+            ("shutdown_session", json!({"session_id": "missing"})),
+        ] {
+            let mut api = RecordingApi::new();
+            api.lifecycle_error = Some("backend refused request");
+            let server = McpServer::new(api);
+            let response = lifecycle_call(&server, name, arguments);
+            assert!(response.error.is_none());
+            let result = response.result.unwrap();
+            assert_eq!(result["isError"], true);
+            assert!(
+                result["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("backend refused request")
+            );
+            assert!(result.get("structuredContent").is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lifecycle_drives_real_pty_and_preserves_literal_argv() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        use triaged::session::{SessionManager, SessionManagerConfig};
+
+        struct IsolatedSessions {
+            manager: Arc<SessionManager>,
+            directory: PathBuf,
+        }
+        impl Drop for IsolatedSessions {
+            fn drop(&mut self) {
+                for session in self.manager.list_sessions().unwrap_or_default() {
+                    let _ = self.manager.shutdown_session(session);
+                }
+                let _ = std::fs::remove_dir_all(&self.directory);
+            }
+        }
+
+        let directory = std::env::temp_dir().join(format!(
+            "triage-mcp-worker-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let fixture = IsolatedSessions {
+            manager: Arc::new(SessionManager::new(SessionManagerConfig::new(
+                directory.join("logs"),
+            ))),
+            directory,
+        };
+        let cwd = fixture.directory.join("work tree");
+        std::fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        let server = McpServer::new(Arc::clone(&fixture.manager));
+        let literal = "literal $(printf expanded) 'quotes'";
+        let result = lifecycle_call(&server, "start_session", json!({
+            "command": "/bin/sh",
+            "args": ["-c", "printf '%s\\n' \"mcp-worker:$TRIAGE_SESSION_ID\" \"$PWD\" \"$1\"; cat", "worker", literal],
+            "cwd": cwd,
+            "rows": 30,
+            "cols": 240,
+        })).result.unwrap();
+        assert_eq!(result["isError"], false, "{result}");
+        let session =
+            SessionId::new(result["structuredContent"]["session_id"].as_str().unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = server.api.snapshot_session(session.clone()).unwrap();
+            let output = snapshot.visible_rows.join("\n");
+            if output.contains(literal)
+                && output.contains(&format!("mcp-worker:{session}"))
+                && output.contains(cwd.to_str().unwrap())
+            {
+                assert_eq!(snapshot.size.rows, 30);
+                assert_eq!(snapshot.size.cols, 240);
+                assert_eq!(snapshot.size.pixel_width, 2400);
+                assert_eq!(snapshot.size.pixel_height, 600);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for worker output: {output}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let sent = lifecycle_call(
+            &server,
+            "send_session_message",
+            json!({
+                "from_session_id": session, "to_session_id": session, "body": "assignment",
+            }),
+        )
+        .result
+        .unwrap();
+        assert_eq!(sent["isError"], false);
+        let mail = lifecycle_call(
+            &server,
+            "receive_session_messages",
+            json!({"session_id": session}),
+        )
+        .result
+        .unwrap();
+        assert_eq!(
+            mail["structuredContent"]["messages"][0]["body"],
+            "assignment"
+        );
+        let stopped = lifecycle_call(&server, "shutdown_session", json!({"session_id": session}))
+            .result
+            .unwrap();
+        assert_eq!(stopped["isError"], false, "{stopped}");
+        assert_eq!(stopped["structuredContent"]["session_id"], session.as_str());
+        assert!(
+            stopped["structuredContent"]["completed"]["bytes_logged"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+        assert!(
+            stopped["structuredContent"]["completed"]["visible_rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|row| row.contains(literal))
+        );
+        assert!(server.api.list_sessions().unwrap().is_empty());
+        let repeated = lifecycle_call(&server, "shutdown_session", json!({"session_id": session}))
+            .result
+            .unwrap();
+        assert_eq!(repeated["isError"], true);
+    }
+
+    #[test]
+    fn lifecycle_tools_advertise_mutation_and_non_idempotency() {
+        let tools = tool_definitions();
+        for name in ["start_session", "shutdown_session"] {
+            let tool = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap();
+            assert_eq!(tool["annotations"]["readOnlyHint"], false);
+            assert_eq!(tool["annotations"]["destructiveHint"], true);
+            assert_eq!(tool["annotations"]["idempotentHint"], false);
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        }
     }
 
     #[test]
@@ -1455,5 +2060,103 @@ mod tests {
         });
 
         assert!(response.is_none());
+    }
+    #[test]
+    fn stdio_rejects_positional_lifecycle_envelopes() {
+        let api = RecordingApi::new();
+        let launch = json!({"name": "start_session", "arguments": {"command": "worker", "cwd": absolute_test_cwd()}});
+        let shutdown = json!({"name": "shutdown_session", "arguments": {"session_id": "worker-1"}});
+        let input = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!(["launch", "tools/call", launch.clone()]),
+            json!(["stop", "tools/call", shutdown.clone()]),
+            json!({"jsonrpc": "2.0", "id": ["bad"], "method": "tools/call", "params": launch}),
+            json!({"id": "no-ver", "method": "tools/call", "params": shutdown}),
+            json!({"jsonrpc": "1.0", "id": "wrong-ver", "method": "tools/call", "params": launch}),
+        );
+        let mut output = Vec::new();
+        run_stdio_with_client(api.clone(), std::io::Cursor::new(input), &mut output).unwrap();
+        assert!(
+            api.starts.borrow().is_empty(),
+            "a malformed envelope launched a worker"
+        );
+        assert!(
+            api.shutdowns.borrow().is_empty(),
+            "a malformed envelope stopped a worker"
+        );
+        let responses = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(responses.len(), 5);
+        for (idx, response) in responses.iter().enumerate() {
+            assert_eq!(response["error"]["code"], -32600);
+            match idx {
+                3 => assert_eq!(response["id"], "no-ver"),
+                4 => assert_eq!(response["id"], "wrong-ver"),
+                _ => assert_eq!(response["id"], Value::Null),
+            }
+        }
+        let valid = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc": "2.0", "id": "launch", "method": "tools/call", "params": launch}),
+            json!({"jsonrpc": "2.0", "id": "stop", "method": "tools/call", "params": shutdown}),
+        );
+        let mut output = Vec::new();
+        run_stdio_with_client(api.clone(), std::io::Cursor::new(valid), &mut output).unwrap();
+        assert_eq!(api.starts.borrow().len(), 1);
+        assert_eq!(api.shutdowns.borrow().len(), 1);
+        let responses = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(responses.len(), 2);
+        for response in responses {
+            assert_eq!(response["result"]["isError"], false);
+        }
+    }
+
+    #[test]
+    fn start_session_scales_pixel_geometry_and_list_sessions_skips_tearing_down() {
+        assert_eq!(session_size_for_grid(24, 80), SessionSize::default(),);
+        let scaled = session_size_for_grid(40, 120);
+        assert_eq!(scaled.pixel_width, 1200);
+        assert_eq!(scaled.pixel_height, 800);
+        let overflow = session_size_for_grid(7000, 8000);
+        assert_eq!((overflow.pixel_width, overflow.pixel_height), (0, 0));
+
+        let mut api = RecordingApi::new();
+        api.sessions = vec![
+            SessionId::new("session-1").unwrap(),
+            SessionId::new("session-2").unwrap(),
+        ];
+        api.failing_snapshot_session = Some(("session-1", "session is shutting down"));
+        let listed = list_sessions(&api).unwrap();
+        let arr = listed["sessions"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], "session-2");
+
+        api.failing_snapshot_session = Some(("session-1", "session session-1 not found"));
+        let listed_not_found = list_sessions(&api).unwrap();
+        assert_eq!(listed_not_found["sessions"].as_array().unwrap().len(), 1);
+
+        api.failing_snapshot_session = Some(("session-1", "daemon pipe broken"));
+        assert!(list_sessions(&api).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cwd_normalization_and_device_rejection() {
+        assert_eq!(
+            normalize_cwd(PathBuf::from(r"\\?\C:\Users\dev")).unwrap(),
+            PathBuf::from(r"C:\Users\dev")
+        );
+        assert_eq!(
+            normalize_cwd(PathBuf::from(r"\\?\UNC\server\share\repo")).unwrap(),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert!(normalize_cwd(PathBuf::from(r"\\.\C:\worker")).is_err());
     }
 }

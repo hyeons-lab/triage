@@ -10728,6 +10728,14 @@ fn spawn_pty_runtime(
 ) -> Result<PtyRuntime> {
     config.validate()?;
 
+    #[cfg(unix)]
+    let needs_job_control_reset = PTY_CHILD_NEEDS_JOB_CONTROL_RESET.load(Ordering::Acquire);
+    #[cfg(unix)]
+    if needs_job_control_reset {
+        preflight_pty_executable(&config.command, config.cwd.as_deref())
+            .with_context(|| format!("resolving session executable {}", config.command))?;
+    }
+
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(pty_size(&config.size))
@@ -10736,7 +10744,7 @@ fn spawn_pty_runtime(
     #[cfg(unix)]
     let mut command = build_pty_command(
         &config,
-        PTY_CHILD_NEEDS_JOB_CONTROL_RESET.load(Ordering::Acquire),
+        needs_job_control_reset,
         std::env::current_exe().ok().as_deref(),
     )?;
     #[cfg(not(unix))]
@@ -10955,6 +10963,78 @@ fn spawn_pty_runtime(
             })
         }
     }
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> std::result::Result<(), std::io::Error> {
+    use std::os::unix::ffi::OsStrExt;
+    let meta = fs::metadata(path)?;
+    if meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "executable path is a directory",
+        ));
+    }
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "executable path contains a NUL byte",
+        )
+    })?;
+    // SAFETY: c_path is a valid NUL-terminated path buffer.
+    if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn preflight_pty_executable(command: &str, cwd: Option<&Path>) -> Result<()> {
+    if command.contains('/') {
+        let candidate = Path::new(command);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else if let Some(base) = cwd {
+            base.join(candidate)
+        } else {
+            candidate.to_path_buf()
+        };
+        return is_executable_file(&resolved)
+            .with_context(|| format!("checking executable {}", resolved.display()));
+    }
+    let path_var = std::env::var_os("PATH");
+    preflight_pty_executable_in_path(command, path_var.as_deref())
+}
+
+#[cfg(unix)]
+fn preflight_pty_executable_in_path(
+    command: &str,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Result<()> {
+    let Some(path_var) = path_var else {
+        anyhow::bail!("executable {command} not found (PATH is unset)");
+    };
+    let mut last_perm_error: Option<std::io::Error> = None;
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(command);
+        match is_executable_file(&candidate) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                if last_perm_error.is_none() {
+                    last_perm_error = Some(err);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if let Some(err) = last_perm_error {
+        return Err(err).with_context(|| format!("executable {command} in PATH is not executable"));
+    }
+    anyhow::bail!("executable {command} not found in PATH")
 }
 
 #[cfg(unix)]
@@ -13579,6 +13659,34 @@ mod tests {
                 OsString::from("value with spaces"),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_pty_executable_checks_paths_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_log_dir();
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let non_exec = dir.join("not-exec");
+        fs::write(&non_exec, b"echo hi").expect("write non-exec");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        let exec_file = dir.join("run-me");
+        fs::write(&exec_file, b"#!/bin/sh\nexit 0\n").expect("write exec");
+        fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+        assert!(preflight_pty_executable(non_exec.to_str().unwrap(), None).is_err());
+        assert!(preflight_pty_executable(dir.to_str().unwrap(), None).is_err());
+        assert!(preflight_pty_executable("./not-exec", Some(&dir)).is_err());
+        assert!(preflight_pty_executable("./run-me", Some(&dir)).is_ok());
+        assert!(preflight_pty_executable(exec_file.to_str().unwrap(), None).is_ok());
+        assert!(preflight_pty_executable("/definitely/missing/triage-bin", None).is_err());
+        assert!(preflight_pty_executable_in_path("not-exec", Some(dir.as_os_str())).is_err());
+        assert!(preflight_pty_executable_in_path("run-me", Some(dir.as_os_str())).is_ok());
+        assert!(preflight_pty_executable_in_path("missing-bin", Some(dir.as_os_str())).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
