@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/models/virtual_office_scene.dart';
 import 'package:triage_client/state/agent_activity_store.dart';
+import 'package:triage_client/widgets/office_3d_texture_view.dart';
 
 class VirtualOfficeView extends StatefulWidget {
   const VirtualOfficeView({
@@ -12,12 +13,16 @@ class VirtualOfficeView extends StatefulWidget {
     required this.sessionLabelsById,
     this.clock,
     this.enableAnimations,
+    this.enable3d,
+    this.controller3d,
   });
 
   final AgentActivityStore store;
   final Map<String, String> sessionLabelsById;
   final DateTime Function()? clock;
   final bool? enableAnimations;
+  final bool? enable3d;
+  final Office3DTextureController? controller3d;
 
   @override
   State<VirtualOfficeView> createState() => _VirtualOfficeViewState();
@@ -32,6 +37,15 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
       TransformationController();
   final Map<String, Offset> _lerpedWorkerPositions = <String, Offset>{};
   bool _showAmbientLife = true;
+  bool _native3dUnavailable = false;
+  int _cameraResetToken = 0;
+
+  bool _canAttempt3d() {
+    if (widget.enable3d == false || _native3dUnavailable) {
+      return false;
+    }
+    return widget.enable3d ?? isPlatformOffice3dSupported();
+  }
 
   bool _shouldAnimate(BuildContext context) {
     return widget.enableAnimations ?? !MediaQuery.disableAnimationsOf(context);
@@ -124,6 +138,9 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
   }
 
   void _resetZoom() {
+    setState(() {
+      _cameraResetToken++;
+    });
     _transformController.value = Matrix4.identity();
   }
 
@@ -144,66 +161,87 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
         final waitingDesk = scene.desks
             .where((d) => d.mood == OfficeWorkerMood.waitingApproval)
             .firstOrNull;
+        final canUse3d = _canAttempt3d();
+        final show3d =
+            canUse3d && state.officeRenderMode == OfficeRenderMode.mode3d;
 
         return Container(
           color: const Color(0xff0f1517),
           child: Stack(
             children: [
               Positioned.fill(
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    return InteractiveViewer(
-                      transformationController: _transformController,
-                      minScale: 0.8,
-                      maxScale: 2.8,
-                      boundaryMargin: const EdgeInsets.all(64),
-                      child: SizedBox(
-                        width: constraints.maxWidth,
-                        height: constraints.maxHeight,
-                        child: Center(
-                          child: FittedBox(
-                            fit: BoxFit.contain,
+                child: show3d
+                    ? Office3DTextureView(
+                        scene: scene,
+                        showAmbientLife: _showAmbientLife,
+                        resetToken: _cameraResetToken,
+                        controller: widget.controller3d,
+                        onSelectSession: (id) => widget.store.dispatch(
+                          AgentOfficeSessionSelected(id),
+                        ),
+                        onJumpToSession: (id) => widget.store.dispatch(
+                          AgentActivityJumpToSessionRequested(id),
+                        ),
+                        onUnavailable: () {
+                          if (mounted) {
+                            setState(() => _native3dUnavailable = true);
+                          }
+                        },
+                      )
+                    : LayoutBuilder(
+                        builder: (context, constraints) {
+                          return InteractiveViewer(
+                            transformationController: _transformController,
+                            minScale: 0.8,
+                            maxScale: 2.8,
+                            boundaryMargin: const EdgeInsets.all(64),
                             child: SizedBox(
-                              width: _logicalSize.width,
-                              height: _logicalSize.height,
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTapUp: (details) => _handleCanvasTap(
-                                  scene,
-                                  details.localPosition,
-                                ),
-                                onDoubleTap: () =>
-                                    _handleCanvasDoubleTap(scene),
-                                child: AnimatedBuilder(
-                                  animation: _controller,
-                                  builder: (context, _) {
-                                    final phase = animate
-                                        ? _controller.value
-                                        : 0.25;
-                                    final workerPositions =
-                                        _resolveWorkerPositions(
-                                          scene,
-                                          animate: animate,
-                                        );
-                                    return CustomPaint(
-                                      size: _logicalSize,
-                                      painter: _VirtualOfficePainter(
-                                        scene: scene,
-                                        phase: phase,
-                                        workerPositions: workerPositions,
-                                        showAmbientLife: _showAmbientLife,
+                              width: constraints.maxWidth,
+                              height: constraints.maxHeight,
+                              child: Center(
+                                child: FittedBox(
+                                  fit: BoxFit.contain,
+                                  child: SizedBox(
+                                    width: _logicalSize.width,
+                                    height: _logicalSize.height,
+                                    child: GestureDetector(
+                                      behavior: HitTestBehavior.opaque,
+                                      onTapUp: (details) => _handleCanvasTap(
+                                        scene,
+                                        details.localPosition,
                                       ),
-                                    );
-                                  },
+                                      onDoubleTap: () =>
+                                          _handleCanvasDoubleTap(scene),
+                                      child: AnimatedBuilder(
+                                        animation: _controller,
+                                        builder: (context, _) {
+                                          final phase = animate
+                                              ? _controller.value
+                                              : 0.25;
+                                          final workerPositions =
+                                              _resolveWorkerPositions(
+                                                scene,
+                                                animate: animate,
+                                              );
+                                          return CustomPaint(
+                                            size: _logicalSize,
+                                            painter: _VirtualOfficePainter(
+                                              scene: scene,
+                                              phase: phase,
+                                              workerPositions: workerPositions,
+                                              showAmbientLife: _showAmbientLife,
+                                            ),
+                                          );
+                                        },
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                        ),
+                          );
+                        },
                       ),
-                    );
-                  },
-                ),
               ),
               Positioned(
                 top: 10,
@@ -211,6 +249,21 @@ class _VirtualOfficeViewState extends State<VirtualOfficeView>
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    if (canUse3d) ...[
+                      _OfficeOverlayChip(
+                        icon: show3d ? Icons.view_in_ar : Icons.layers_outlined,
+                        label: show3d ? '3D' : '2D',
+                        active: show3d,
+                        onTap: () => widget.store.dispatch(
+                          AgentOfficeRenderModeSelected(
+                            show3d
+                                ? OfficeRenderMode.mode2d
+                                : OfficeRenderMode.mode3d,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
                     _OfficeOverlayChip(
                       icon: Icons.pets_outlined,
                       label: _showAmbientLife ? 'Ambient On' : 'Ambient Off',

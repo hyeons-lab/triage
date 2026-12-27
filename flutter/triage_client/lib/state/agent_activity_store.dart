@@ -22,6 +22,14 @@ enum AgentActivityViewMode {
   final String label;
 }
 
+enum OfficeRenderMode {
+  mode3d('3D'),
+  mode2d('2D');
+
+  const OfficeRenderMode(this.label);
+  final String label;
+}
+
 @immutable
 class AgentActivityState {
   const AgentActivityState({
@@ -31,6 +39,7 @@ class AgentActivityState {
     this.sessionFilter,
     this.viewMode = AgentActivityViewMode.feed,
     this.selectedOfficeSessionId,
+    this.officeRenderMode = OfficeRenderMode.mode3d,
   });
 
   static const int maxBufferedEvents = 500;
@@ -41,6 +50,7 @@ class AgentActivityState {
   final String? sessionFilter;
   final AgentActivityViewMode viewMode;
   final String? selectedOfficeSessionId;
+  final OfficeRenderMode officeRenderMode;
 
   int get activeAgentCount =>
       telemetryBySession.values.where((t) => t.workState != 'idle').length;
@@ -101,6 +111,7 @@ class AgentActivityState {
     AgentActivityViewMode? viewMode,
     String? selectedOfficeSessionId,
     bool clearSelectedOfficeSession = false,
+    OfficeRenderMode? officeRenderMode,
   }) {
     return AgentActivityState(
       events: events ?? this.events,
@@ -113,6 +124,7 @@ class AgentActivityState {
       selectedOfficeSessionId: clearSelectedOfficeSession
           ? null
           : (selectedOfficeSessionId ?? this.selectedOfficeSessionId),
+      officeRenderMode: officeRenderMode ?? this.officeRenderMode,
     );
   }
 }
@@ -178,6 +190,12 @@ final class AgentOfficeSessionSelected extends AgentActivityIntent {
   const AgentOfficeSessionSelected(this.sessionId);
 
   final String? sessionId;
+}
+
+final class AgentOfficeRenderModeSelected extends AgentActivityIntent {
+  const AgentOfficeRenderModeSelected(this.mode);
+
+  final OfficeRenderMode mode;
 }
 
 sealed class AgentActivityEffect {
@@ -257,6 +275,9 @@ AgentActivityState reduceAgentActivity(
     AgentOfficeSessionSelected(:final sessionId) => state.copyWith(
       selectedOfficeSessionId: sessionId,
       clearSelectedOfficeSession: sessionId == null,
+    ),
+    AgentOfficeRenderModeSelected(:final mode) => state.copyWith(
+      officeRenderMode: mode,
     ),
     AgentActivityCleared() => const AgentActivityState(),
     AgentActivityJumpToSessionRequested() => state,
