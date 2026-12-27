@@ -432,6 +432,8 @@ pub struct TerminalModeTracker {
     sync_update_started_at: Option<Instant>,
     repaint_burst_started_at: Option<Instant>,
     last_burst_byte_at: Option<Instant>,
+    last_burst_quiet: Option<Duration>,
+    last_burst_max_hold: Option<Duration>,
     resize_hold_until: Option<Instant>,
     scan_state: EscapeScanState,
     utf8_state: Utf8ScanState,
@@ -484,6 +486,8 @@ impl TerminalModeTracker {
             sync_update_started_at: None,
             repaint_burst_started_at: None,
             last_burst_byte_at: None,
+            last_burst_quiet: None,
+            last_burst_max_hold: None,
             resize_hold_until: None,
             scan_state: EscapeScanState::Ground,
             utf8_state: Utf8ScanState::Ground,
@@ -660,9 +664,18 @@ impl TerminalModeTracker {
         if self.sync_update_started_at.is_some() {
             return;
         }
-        if self.repaint_burst_started_at.is_some_and(|started| {
-            now.saturating_duration_since(started) >= Duration::from_millis(150)
-        }) {
+        let max_hold = self
+            .last_burst_max_hold
+            .unwrap_or(Duration::from_millis(150));
+        let quiet_gap = self.last_burst_quiet;
+        let expired_hold = self
+            .repaint_burst_started_at
+            .is_some_and(|started| now.saturating_duration_since(started) >= max_hold);
+        let expired_quiet = quiet_gap.is_some_and(|quiet| {
+            self.last_burst_byte_at
+                .is_some_and(|last| now.saturating_duration_since(last) >= quiet)
+        });
+        if expired_hold || expired_quiet {
             self.repaint_burst_started_at = None;
         }
         self.repaint_burst_started_at.get_or_insert(now);
@@ -673,12 +686,14 @@ impl TerminalModeTracker {
     /// synchronized update (`?2026h..l`), PTY resize (`SIGWINCH`), or multi-chunk
     /// cursor-home/erase repaint commits in one atomic frame.
     pub fn should_hold_sync_poll(
-        &self,
+        &mut self,
         now: Instant,
         sync_max_hold: Duration,
         burst_quiet: Duration,
         burst_max_hold: Duration,
     ) -> bool {
+        self.last_burst_quiet = Some(burst_quiet);
+        self.last_burst_max_hold = Some(burst_max_hold);
         if self.is_in_synchronized_update(now, sync_max_hold) {
             return true;
         }
@@ -690,7 +705,11 @@ impl TerminalModeTracker {
         {
             let within_cap = now.saturating_duration_since(started) < burst_max_hold;
             let still_arriving = now.saturating_duration_since(last_byte) < burst_quiet;
-            return within_cap && still_arriving;
+            if within_cap && still_arriving {
+                return true;
+            }
+            self.repaint_burst_started_at = None;
+            self.last_burst_byte_at = None;
         }
         false
     }
@@ -782,17 +801,29 @@ impl TerminalModeTracker {
         cols: usize,
         stop_on_scrollback_clear: bool,
     ) -> (&'a [u8], usize, bool) {
+        self.scan_slice_inner(bytes, cols, stop_on_scrollback_clear, true)
+    }
+
+    fn scan_slice_inner<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+        cols: usize,
+        stop_on_scrollback_clear: bool,
+        record_timing: bool,
+    ) -> (&'a [u8], usize, bool) {
         let cols = cols.max(1);
         if bytes.is_empty() {
             return (bytes, 0, false);
         }
-        let now = Instant::now();
-        if let Some(until) = self.resize_hold_until.take()
-            && now < until
-        {
-            self.note_repaint_burst(now);
-        } else if self.repaint_burst_started_at.is_some() {
-            self.last_burst_byte_at = Some(now);
+        if record_timing {
+            let now = Instant::now();
+            if let Some(until) = self.resize_hold_until.take()
+                && now < until
+            {
+                self.note_repaint_burst(now);
+            } else if self.repaint_burst_started_at.is_some() {
+                self.last_burst_byte_at = Some(now);
+            }
         }
         if self.scan_state == EscapeScanState::Ground
             && self.utf8_state == Utf8ScanState::Ground
@@ -1131,7 +1162,7 @@ impl TerminalModeTracker {
                                     self.restore_cursor_origin();
                                 }
                             }
-                            self.inspect_csi_buf(final_byte);
+                            self.inspect_csi_buf_inner(final_byte, record_timing);
 
                             if (final_byte == b'I' || final_byte == b'Z')
                                 && self.csi_private_prefix.is_none()
@@ -1216,7 +1247,7 @@ impl TerminalModeTracker {
                 None
             };
             let single = [b];
-            let _ = self.scan_slice(&single, 80, false);
+            let _ = self.scan_slice_inner(&single, 80, false, false);
             if (was_esc && b == b'c') || was_decstr {
                 break;
             }
@@ -1294,7 +1325,7 @@ impl TerminalModeTracker {
                 None
             };
             let single = [b];
-            let _ = self.scan_slice(&single, 80, false);
+            let _ = self.scan_slice_inner(&single, 80, false, false);
 
             if (was_esc && b == b'c') || was_decstr {
                 if first_alt.is_none() {
@@ -1545,7 +1576,7 @@ impl TerminalModeTracker {
         }
     }
 
-    fn inspect_csi_buf(&mut self, final_byte: u8) {
+    fn inspect_csi_buf_inner(&mut self, final_byte: u8, record_timing: bool) {
         if self.csi_private_prefix.is_some() && !matches!(final_byte, b'u' | b'h' | b'l') {
             return;
         }
@@ -1564,16 +1595,19 @@ impl TerminalModeTracker {
                     } else if code == Some(3) && !self.in_alt_screen {
                         self.erase_scrollback_gen = self.erase_scrollback_gen.wrapping_add(1);
                     }
-                    if matches!(code, Some(0 | 2)) {
+                    if record_timing && matches!(code, Some(0 | 2)) {
                         self.note_repaint_burst(Instant::now());
                     }
                 }
             }
             b'H' | b'f' | b'A' if self.csi_private_prefix.is_none() => {
-                self.note_repaint_burst(Instant::now());
+                if record_timing {
+                    self.note_repaint_burst(Instant::now());
+                }
             }
             b'K' if self.csi_private_prefix.is_none() => {
-                if !buf.contains(&b';')
+                if record_timing
+                    && !buf.contains(&b';')
                     && !buf.contains(&b':')
                     && parse_u32_strict_ascii(&buf) == Some(2)
                 {
@@ -1665,7 +1699,7 @@ impl TerminalModeTracker {
             b'h' | b'l' if buf.first() == Some(&b'?') => {
                 let enabled = final_byte == b'h';
                 for_each_wezterm_dec_private_mode(&buf[1..], |code| {
-                    self.apply_dec_private_mode(u32::from(code), enabled);
+                    self.apply_dec_private_mode_inner(u32::from(code), enabled, record_timing);
                 });
             }
             _ => {}
@@ -1673,7 +1707,7 @@ impl TerminalModeTracker {
         self.csi_buf = buf;
     }
 
-    fn apply_dec_private_mode(&mut self, code: u32, enabled: bool) {
+    fn apply_dec_private_mode_inner(&mut self, code: u32, enabled: bool, record_timing: bool) {
         match code {
             1 => self.app_cursor_keys = enabled,
             6 => self.origin_mode = enabled,
@@ -1736,7 +1770,7 @@ impl TerminalModeTracker {
             }
             2026 => {
                 if enabled {
-                    if self.sync_update_started_at.is_none() {
+                    if record_timing && self.sync_update_started_at.is_none() {
                         self.sync_update_started_at = Some(Instant::now());
                     }
                 } else {
@@ -1957,7 +1991,7 @@ impl Tcg1BatchBuilder {
                     }
                     after_zwj = false;
                     prev_was_unpaired_ri = false;
-                    i = j + 1;
+                    i = if body[j] == 0x1b { j } else { j + 1 };
                     continue;
                 }
                 break;
@@ -2298,7 +2332,7 @@ pub fn decode_tcg1_batch(compression: u8, payload: &[u8]) -> Result<Vec<DecodedC
     let comb_words = combining_count
         .checked_mul(3)
         .ok_or("combining_count overflow")?;
-    if cell_cursor + comb_words != total_words {
+    if cell_cursor.checked_add(comb_words) != Some(total_words) {
         return Err("TCG1 word count mismatch".to_owned());
     }
     for c_idx in 0..combining_count {
@@ -3807,5 +3841,49 @@ mod tests {
             quiet,
             max_burst
         ));
+
+        // A second repaint burst separated by >= quiet (< 150ms) resets the burst timer.
+        let t_first = post_resize + Duration::from_millis(20);
+        tracker.note_repaint_burst(t_first);
+        assert!(tracker.should_hold_sync_poll(
+            t_first + Duration::from_millis(4),
+            sync_hold,
+            quiet,
+            max_burst
+        ));
+        let t_second = t_first + Duration::from_millis(20);
+        tracker.note_repaint_burst(t_second);
+        assert!(tracker.should_hold_sync_poll(
+            t_second + Duration::from_millis(4),
+            sync_hold,
+            quiet,
+            max_burst
+        ));
+        assert_eq!(tracker.repaint_burst_started_at, Some(t_second));
+    }
+
+    #[test]
+    fn sgr_journal_recovers_escape_after_truncated_csi_and_guards_comb_sum() {
+        let mut enc = Tcg1BatchBuilder::default();
+        enc.push_sgr_journal_record(0, b"\x1b[31\x1b[32mhi\r\n", 10);
+        let batch = enc.finish_encoded();
+        let decoded = decode_tcg1_batch(batch.compression, &batch.payload).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].stored_cols, 2);
+        assert_eq!(
+            decoded[0].cell_words[3] & CONTENT_CODEPOINT_MASK,
+            'h' as u32
+        );
+        assert_eq!(
+            decoded[0].cell_words[CELL_WORDS + 3] & CONTENT_CODEPOINT_MASK,
+            'i' as u32
+        );
+
+        // Overflowing `combining_count` or `cell_cursor + comb_words` must return Err.
+        let mut bad = Vec::new();
+        push_u32_le(&mut bad, TCG1_MAGIC);
+        push_u32_le(&mut bad, 0);
+        push_u32_le(&mut bad, (u32::MAX / 3) + 1);
+        assert!(decode_tcg1_batch(CELL_COMPRESSION_NONE, &bad).is_err());
     }
 }

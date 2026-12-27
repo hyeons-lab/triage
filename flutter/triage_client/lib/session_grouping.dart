@@ -360,7 +360,8 @@ List<SessionGroup> flatSessionGroups(
     if (session.lastInteractionMs > newestInput) {
       newestInput = session.lastInteractionMs;
     }
-    if (session.lastOutputMs > newestOutput) newestOutput = session.lastOutputMs;
+    if (session.lastOutputMs > newestOutput)
+      newestOutput = session.lastOutputMs;
   }
   return [
     SessionGroup(

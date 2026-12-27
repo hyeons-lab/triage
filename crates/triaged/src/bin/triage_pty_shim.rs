@@ -130,6 +130,7 @@ mod windows_main {
         auth: Mutex<AuthState>,
         gen_tx: watch::Sender<u64>,
         active_control_id: AtomicU64,
+        active_output_id: AtomicU64,
         delivered_offset: AtomicU64,
         delivered_exit: AtomicBool,
         killing: AtomicBool,
@@ -298,6 +299,7 @@ mod windows_main {
             }),
             gen_tx,
             active_control_id: AtomicU64::new(0),
+            active_output_id: AtomicU64::new(0),
             delivered_offset: AtomicU64::new(0),
             delivered_exit: AtomicBool::new(false),
             killing: AtomicBool::new(false),
@@ -382,8 +384,11 @@ mod windows_main {
         let mut next_server = initial_server;
         loop {
             tokio::select! {
-                _ = state.shutdown_notify.notified(), if should_exit_now(&state) => {
-                    break;
+                _ = state.shutdown_notify.notified() => {
+                    if should_exit_now(&state) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        break;
+                    }
                 }
                 res = next_server.connect() => {
                     match res {
@@ -538,6 +543,7 @@ mod windows_main {
             };
 
         let mut control_id = None;
+        let mut output_id = None;
         let ack = {
             let mut auth = state.auth.lock().unwrap_or_else(|p| p.into_inner());
             if !auth_token_eq(&auth.auth_token, &header.auth_token) {
@@ -583,6 +589,12 @@ mod windows_main {
                                 ),
                             }
                         } else {
+                            output_id = Some(
+                                state
+                                    .active_output_id
+                                    .fetch_add(1, Ordering::AcqRel)
+                                    .wrapping_add(1),
+                            );
                             let ring = state.ring.lock().unwrap_or_else(|p| p.into_inner());
                             AttachAck::Ok {
                                 active_generation: auth.active_generation,
@@ -609,7 +621,9 @@ mod windows_main {
                 handle_control(state, pipe, header.generation, my_control_id).await;
             }
             AttachRole::Output { resume } => {
-                handle_output(state, pipe, header.generation, resume).await;
+                let my_output_id = output_id.expect("output_id set on accepted Output attach");
+                state.output_notify.notify_waiters();
+                handle_output(state, pipe, header.generation, my_output_id, resume).await;
             }
         }
     }
@@ -733,8 +747,9 @@ mod windows_main {
                     }
                 }
                 ControlRequest::Kill => {
-                    state.begin_kill();
                     let _ = write_json_frame(&mut pipe, &ControlResponse::Ok).await;
+                    let _ = tokio::io::AsyncWriteExt::flush(&mut pipe).await;
+                    state.begin_kill();
                     state.shutdown_notify.notify_waiters();
                     break;
                 }
@@ -770,6 +785,7 @@ mod windows_main {
         state: Arc<ShimState>,
         mut pipe: NamedPipeServer,
         my_gen: u64,
+        my_output_id: u64,
         resume: ResumeMode,
     ) {
         let mut cursor = {
@@ -794,9 +810,19 @@ mod windows_main {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
 
+        fn is_output_superseded(
+            gen_rx: &watch::Receiver<u64>,
+            my_gen: u64,
+            state: &ShimState,
+            my_output_id: u64,
+        ) -> bool {
+            *gen_rx.borrow() != my_gen
+                || state.active_output_id.load(Ordering::Acquire) != my_output_id
+        }
+
         let mut gen_rx = state.gen_tx.subscribe();
         loop {
-            if *gen_rx.borrow() != my_gen {
+            if is_output_superseded(&gen_rx, my_gen, &state, my_output_id) {
                 let frame = encode_output_frame(&OutputFrame::Superseded);
                 let _ = write_frame(&mut pipe, &frame).await;
                 break;
@@ -859,7 +885,7 @@ mod windows_main {
             tokio::select! {
                 _ = state.output_notify.notified() => {}
                 res = gen_rx.changed() => {
-                    if res.is_err() || *gen_rx.borrow() != my_gen {
+                    if res.is_err() || is_output_superseded(&gen_rx, my_gen, &state, my_output_id) {
                         let frame = encode_output_frame(&OutputFrame::Superseded);
                         let _ = write_frame(&mut pipe, &frame).await;
                         break;
@@ -869,9 +895,9 @@ mod windows_main {
             }
         }
 
-        // Only clear output_attached if we are still the active generation.
-        if *gen_rx.borrow() == my_gen {
-            let mut ring = state.ring.lock().unwrap_or_else(|p| p.into_inner());
+        // Only clear output_attached if we are still the active generation and output connection.
+        let mut ring = state.ring.lock().unwrap_or_else(|p| p.into_inner());
+        if !is_output_superseded(&gen_rx, my_gen, &state, my_output_id) {
             ring.output_attached = false;
             ring.detached_since = Some(Instant::now());
             *state

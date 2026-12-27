@@ -87,6 +87,9 @@ pub unsafe extern "C" fn triage_office_update_state(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn triage_office_orbit(handle: *mut OfficeHandle, dx: f32, dy: f32) {
+    if !dx.is_finite() || !dy.is_finite() {
+        return;
+    }
     if let Some(h) = unsafe { handle.as_ref() } {
         h.runtime.orbit(dx, dy);
     }
@@ -94,6 +97,9 @@ pub unsafe extern "C" fn triage_office_orbit(handle: *mut OfficeHandle, dx: f32,
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn triage_office_zoom(handle: *mut OfficeHandle, delta: f32) {
+    if !delta.is_finite() {
+        return;
+    }
     if let Some(h) = unsafe { handle.as_ref() } {
         h.runtime.zoom(delta);
     }
@@ -194,6 +200,14 @@ pub unsafe extern "C" fn triage_office_latest_frame_size(
     true
 }
 
+fn validated_frame_byte_len(out_stride: usize, out_h: u32) -> Option<usize> {
+    let total = out_stride.checked_mul(out_h as usize)?;
+    if total > isize::MAX as usize {
+        return None;
+    }
+    Some(total)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn triage_office_copy_latest_frame(
     handle: *mut OfficeHandle,
@@ -208,7 +222,7 @@ pub unsafe extern "C" fn triage_office_copy_latest_frame(
     if out_bgra.is_null() || out_w == 0 || out_h == 0 || out_stride == 0 {
         return 0;
     }
-    let Some(total) = out_stride.checked_mul(out_h as usize) else {
+    let Some(total) = validated_frame_byte_len(out_stride, out_h) else {
         return 0;
     };
     let dst = unsafe { slice::from_raw_parts_mut(out_bgra, total) };
@@ -229,15 +243,102 @@ pub unsafe extern "C" fn triage_office_copy_latest_labels(
     unsafe { copy_utf8_out(&json, out_buf, out_cap) }
 }
 
+/// Copies `text` as UTF-8 into `out_buf` when `out_cap >= text.len()`.
+///
+/// Returns `0` when `text` is empty, otherwise returns the full required byte
+/// length (`text.len()`). If `out_buf` is null or `out_cap < text.len()`, no
+/// bytes are written so callers never receive silently truncated UTF-8/JSON.
 unsafe fn copy_utf8_out(text: &str, out_buf: *mut u8, out_cap: usize) -> usize {
-    if out_buf.is_null() || out_cap == 0 || text.is_empty() {
+    if text.is_empty() {
         return 0;
     }
-    let count = text.floor_char_boundary(out_cap);
-    if count == 0 {
-        return 0;
+    if !out_buf.is_null() && out_cap >= text.len() {
+        let dst = unsafe { slice::from_raw_parts_mut(out_buf, text.len()) };
+        dst.copy_from_slice(text.as_bytes());
     }
-    let dst = unsafe { slice::from_raw_parts_mut(out_buf, count) };
-    dst.copy_from_slice(&text.as_bytes()[..count]);
-    count
+    text.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_utf8_out_enforces_required_length_and_utf8_safety() {
+        assert_eq!(unsafe { copy_utf8_out("", std::ptr::null_mut(), 0) }, 0);
+
+        let sample = "{\"id\":\"a😀\"}";
+        let mut small = [0u8; 4];
+        let req = unsafe { copy_utf8_out(sample, small.as_mut_ptr(), small.len()) };
+        assert_eq!(req, sample.len());
+        assert_eq!(small, [0u8; 4]);
+
+        let req_null = unsafe { copy_utf8_out(sample, std::ptr::null_mut(), 100) };
+        assert_eq!(req_null, sample.len());
+
+        let mut exact = vec![0u8; sample.len()];
+        let copied = unsafe { copy_utf8_out(sample, exact.as_mut_ptr(), exact.len()) };
+        assert_eq!(copied, sample.len());
+        assert_eq!(exact, sample.as_bytes());
+    }
+
+    #[test]
+    fn ffi_entry_points_reject_null_handles_and_stride_overflow() {
+        assert!(!unsafe { triage_office_update_state(std::ptr::null_mut(), std::ptr::null(), 0) });
+        assert_eq!(
+            unsafe {
+                triage_office_copy_latest_frame(std::ptr::null_mut(), std::ptr::null_mut(), 0, 0, 0)
+            },
+            0
+        );
+        assert_eq!(validated_frame_byte_len(usize::MAX, 2), None);
+        assert_eq!(validated_frame_byte_len((isize::MAX as usize) + 1, 1), None);
+        assert_eq!(validated_frame_byte_len(16, 4), Some(64));
+
+        let mut scratch = [0u8; 16];
+        // Null handle returns 0 safely before dereferencing.
+        assert_eq!(
+            unsafe {
+                triage_office_copy_latest_frame(
+                    std::ptr::null_mut(),
+                    scratch.as_mut_ptr(),
+                    usize::MAX,
+                    4,
+                    4,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                triage_office_hit_test(
+                    std::ptr::null_mut(),
+                    0.0,
+                    0.0,
+                    100.0,
+                    100.0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                triage_office_copy_latest_labels(
+                    std::ptr::null_mut(),
+                    scratch.as_mut_ptr(),
+                    scratch.len(),
+                )
+            },
+            0
+        );
+        assert!(!unsafe {
+            triage_office_latest_frame_size(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        });
+    }
 }

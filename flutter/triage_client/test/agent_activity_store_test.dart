@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:triage_client/models/agent_activity.dart';
+import 'package:triage_client/models/virtual_office_scene.dart';
 import 'package:triage_client/state/agent_activity_store.dart';
 
 void main() {
@@ -181,6 +182,64 @@ void main() {
           's42',
         ),
       );
+    },
+  );
+
+  test(
+    'activeAgentCount excludes completed sessions and counts active work states',
+    () {
+      var state = reduceAgentActivity(
+        const AgentActivityState(),
+        AgentActivitySeeded(
+          events: const [],
+          telemetry: [
+            sampleTelemetry('s-think', workState: 'thinking'),
+            sampleTelemetry('s-tool', workState: 'running_tool'),
+            sampleTelemetry('s-wait', workState: 'waiting_approval'),
+            sampleTelemetry('s-done', workState: 'completed'),
+          ],
+        ),
+      );
+
+      expect(state.activeAgentCount, 3);
+    },
+  );
+
+  test(
+    'AgentActivitySessionTerminated prunes stale session events so office desk stays gone',
+    () {
+      var state = reduceAgentActivity(
+        const AgentActivityState(),
+        AgentActivitySeeded(
+          events: [
+            sampleEvent(1, sessionId: 's-bye', timestampMs: 1000),
+            sampleEvent(2, sessionId: 's-keep', timestampMs: 1500),
+          ],
+          telemetry: [
+            sampleTelemetry('s-bye', workState: 'running_tool'),
+            sampleTelemetry('s-keep', workState: 'thinking'),
+          ],
+        ),
+      );
+
+      state = reduceAgentActivity(
+        state,
+        const AgentActivitySessionTerminated('s-bye'),
+      );
+
+      expect(state.telemetryBySession.containsKey('s-bye'), isFalse);
+      expect(state.events.any((e) => e.sessionId == 's-bye'), isFalse);
+      expect(state.events.map((e) => e.sessionId), ['s-keep']);
+
+      final scene = buildVirtualOfficeScene(
+        state: state,
+        sessionLabelsById: const {
+          's-bye': 'triage / bye',
+          's-keep': 'triage / keep',
+        },
+        now: DateTime(2026, 12, 16, 14, 0),
+      );
+      expect(scene.allDesks.map((d) => d.sessionId), ['s-keep']);
     },
   );
 }

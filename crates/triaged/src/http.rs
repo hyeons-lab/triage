@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ::http::HeaderValue;
 use bytes::Bytes;
@@ -649,9 +649,32 @@ fn authorize_pairing_headers(
     }
 }
 
+const MAX_CONCURRENT_HTTP_RPC: usize = 32;
+
+fn global_rpc_semaphore() -> Arc<tokio::sync::Semaphore> {
+    static HTTP_RPC_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    Arc::clone(
+        HTTP_RPC_SEMAPHORE
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_RPC))),
+    )
+}
+
 async fn handle_rpc_http<B>(
     req: Request<B>,
     manager: Arc<crate::session::SessionManager>,
+) -> Response<Full<Bytes>>
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    handle_rpc_http_with_semaphore(req, manager, global_rpc_semaphore()).await
+}
+
+async fn handle_rpc_http_with_semaphore<B>(
+    req: Request<B>,
+    manager: Arc<crate::session::SessionManager>,
+    semaphore: Arc<tokio::sync::Semaphore>,
 ) -> Response<Full<Bytes>>
 where
     B: hyper::body::Body + Send + 'static,
@@ -701,6 +724,30 @@ where
         return *err_res;
     }
 
+    let is_json_content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json_content_type {
+        return json_error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "Content-Type must be application/json",
+            require_pairing,
+        );
+    }
+
+    let Ok(permit) = semaphore.try_acquire_owned() else {
+        return json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "rpc_overloaded",
+            "too many concurrent RPC requests",
+            require_pairing,
+        );
+    };
+
     let body = match Limited::new(req.into_body(), MAX_RPC_BODY_BYTES)
         .collect()
         .await
@@ -716,8 +763,11 @@ where
         }
     };
 
-    match tokio::task::spawn_blocking(move || crate::ipc::handle_remote_rpc_json(&manager, &body))
-        .await
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::ipc::handle_remote_rpc_json(&manager, &body)
+    })
+    .await
     {
         Ok(Ok(bytes)) => {
             let body_len = bytes.len();
@@ -1431,6 +1481,32 @@ mod history_http_tests {
             .unwrap();
         assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
 
+        // Missing or non-JSON Content-Type is rejected with 415 before buffering/auth body parse.
+        let text_plain_req = Request::builder()
+            .method("POST")
+            .uri("/rpc")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-triage-client-id", client_id.as_str())
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Full::new(Bytes::from_static(br#"{"ListSessions":null}"#)))
+            .unwrap();
+        let text_plain_res = serve_http(text_plain_req, cache.clone(), manager.clone())
+            .await
+            .unwrap();
+        assert_eq!(text_plain_res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let missing_ct_req = Request::builder()
+            .method("POST")
+            .uri("/rpc")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-triage-client-id", client_id.as_str())
+            .body(Full::new(Bytes::from_static(br#"{"ListSessions":null}"#)))
+            .unwrap();
+        let missing_ct_res = serve_http(missing_ct_req, cache.clone(), manager.clone())
+            .await
+            .unwrap();
+        assert_eq!(missing_ct_res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
         // Authorized POST /rpc executes ListSessions via WireRpcClient.
         let rpc_client = crate::ipc::WireRpcClient::new(TestServeTransport {
             manager: Arc::clone(&manager),
@@ -1456,6 +1532,61 @@ mod history_http_tests {
         );
 
         let _ = rpc_client.shutdown_session(session_id);
+        let _ = std::fs::remove_dir_all(&log_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rpc_http_enforces_semaphore_limit_across_spawn_blocking_and_disconnects() {
+        let log_dir = std::env::temp_dir().join(format!(
+            "triage-http-sem-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manager = Arc::new(SessionManager::new(SessionManagerConfig::new(
+            log_dir.clone(),
+        )));
+        let client_id = ClientId::new("rpc-sem-client").unwrap();
+        let challenge = manager.request_pairing_challenge(&client_id).unwrap();
+        let pin = manager
+            .approve_pairing_device_code(&challenge.device_code)
+            .unwrap();
+        let token = manager.pair(&pin.pin, &client_id).expect("pair client");
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&sem)
+            .try_acquire_owned()
+            .expect("acquire permit");
+
+        // Saturated semaphore returns 503 Service Unavailable before buffering body.
+        let req_503 = Request::builder()
+            .method("POST")
+            .uri("/rpc")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-triage-client-id", client_id.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ListSessions":null}"#)))
+            .unwrap();
+        let res_503 =
+            handle_rpc_http_with_semaphore(req_503, manager.clone(), Arc::clone(&sem)).await;
+        assert_eq!(res_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Once permit is dropped, request succeeds and releases its permit afterward.
+        drop(held);
+        let req_ok = Request::builder()
+            .method("POST")
+            .uri("/rpc")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-triage-client-id", client_id.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ListSessions":null}"#)))
+            .unwrap();
+        let res_ok = handle_rpc_http_with_semaphore(req_ok, manager, Arc::clone(&sem)).await;
+        assert_eq!(res_ok.status(), StatusCode::OK);
+        assert_eq!(sem.available_permits(), 1);
+
         let _ = std::fs::remove_dir_all(&log_dir);
     }
 

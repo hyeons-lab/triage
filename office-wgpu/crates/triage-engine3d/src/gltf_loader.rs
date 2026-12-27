@@ -163,6 +163,7 @@ pub fn load_glb_bytes(engine: &mut EngineWorld, bytes: &[u8]) -> Result<GltfScen
     let mut node_to_entity: HashMap<usize, hecs::Entity> = HashMap::new();
 
     if let Some(scene) = gltf.default_scene().or_else(|| gltf.scenes().next()) {
+        let mut visited = std::collections::HashSet::new();
         for node in scene.nodes() {
             spawn_gltf_node(
                 engine,
@@ -171,6 +172,8 @@ pub fn load_glb_bytes(engine: &mut EngineWorld, bytes: &[u8]) -> Result<GltfScen
                 &mesh_primitives,
                 &mut all_entities,
                 &mut node_to_entity,
+                &mut visited,
+                0,
             );
         }
     }
@@ -246,6 +249,9 @@ pub fn load_glb_bytes(engine: &mut EngineWorld, bytes: &[u8]) -> Result<GltfScen
     })
 }
 
+const MAX_GLTF_NODE_DEPTH: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_gltf_node(
     engine: &mut EngineWorld,
     node: &gltf::Node<'_>,
@@ -253,7 +259,12 @@ fn spawn_gltf_node(
     mesh_primitives: &[Vec<(MeshHandle, MaterialHandle)>],
     all_entities: &mut Vec<hecs::Entity>,
     node_to_entity: &mut HashMap<usize, hecs::Entity>,
+    visited: &mut std::collections::HashSet<usize>,
+    depth: usize,
 ) {
+    if depth >= MAX_GLTF_NODE_DEPTH || !visited.insert(node.index()) {
+        return;
+    }
     let (tr, rot, sc) = node.transform().decomposed();
     let local = LocalTransform::from_trs(
         Vec3::from_array(tr),
@@ -307,6 +318,8 @@ fn spawn_gltf_node(
             mesh_primitives,
             all_entities,
             node_to_entity,
+            visited,
+            depth + 1,
         );
     }
 }
@@ -336,9 +349,11 @@ fn compute_flat_normals(vertices: &mut [Vertex], indices: &[u32]) {
     }
 }
 
-fn decode_png_rgba8(bytes: &[u8]) -> Option<TextureData> {
+pub(crate) fn decode_png_rgba8(bytes: &[u8]) -> Option<TextureData> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::EXPAND);
+    decoder.set_transformations(
+        png::Transformations::ALPHA | png::Transformations::EXPAND | png::Transformations::STRIP_16,
+    );
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;

@@ -49,18 +49,41 @@ void main() {
     ]);
   });
 
-  test('uses daemon pendingApproval and reason even when rows lack tokens', () {
+  test('ignores daemon pendingApproval when rows lack a visible prompt', () {
     final prompt = parseApprovalPrompt(
       pendingApproval: true,
       pendingApprovalReason: 'Tool requires human approval: rm -rf ./tmp',
       visibleRows: const ['waiting...'],
     );
+    expect(prompt, isNull);
+  });
+
+  test('parses box-bordered numbered menu choices', () {
+    final prompt = parseApprovalPrompt(
+      pendingApproval: true,
+      pendingApprovalReason: 'Tool needs confirmation',
+      visibleRows: const [
+        '│ Grant requested permission?',
+        '│ > 1. Yes, grant permission',
+        '│   2. No, deny permission',
+      ],
+    );
     expect(prompt, isNotNull);
-    expect(prompt!.reason, 'Tool requires human approval: rm -rf ./tmp');
-    expect(prompt.choices.map((c) => (c.label, c.bytes)).toList(), [
-      ('Yes (y)', 'y\r'),
-      ('Always (a)', 'a\r'),
-      ('No (n)', 'n\r'),
+    expect(prompt!.choices.map((c) => (c.label, c.bytes)).toList(), [
+      ('1. Yes, grant permission', '1'),
+      ('2. No, deny permission', '2'),
+      ('Esc', '\x1b'),
+    ]);
+  });
+
+  test('uses Confirm instead of y when phrase appears without [y/n]', () {
+    final prompt = parseApprovalPrompt(
+      pendingApproval: false,
+      visibleRows: const ['Do you want to proceed?'],
+    );
+    expect(prompt, isNotNull);
+    expect(prompt!.choices.map((c) => (c.label, c.bytes)).toList(), [
+      ('Confirm', '\r'),
       ('Esc', '\x1b'),
     ]);
   });
@@ -96,12 +119,41 @@ void main() {
     expect(prompt.choices.first.label, '1. Yes, grant permission');
   });
 
-  test('ignores unjudged-tool fallback approval reasons without visible prompt', () {
-    final prompt = parseApprovalPrompt(
-      pendingApproval: true,
-      pendingApprovalReason: 'tool exit_plan_mode is not judged',
-      visibleRows: const ['working on plan...'],
-    );
-    expect(prompt, isNull);
-  });
+  test(
+    'ignores unjudged-tool fallback approval reasons without visible prompt',
+    () {
+      final prompt = parseApprovalPrompt(
+        pendingApproval: true,
+        pendingApprovalReason: 'tool exit_plan_mode is not judged',
+        visibleRows: const ['working on plan...'],
+      );
+      expect(prompt, isNull);
+    },
+  );
+
+  test(
+    'truncates numbered choice labels safely across emoji surrogate pairs',
+    () {
+      const longEmoji =
+          '1. Allow tool with emoji suffix 😀😁😂😃😄😅😆😇😉😊😋😌😍😎😏😐😑';
+      final prompt = parseApprovalPrompt(
+        pendingApproval: false,
+        visibleRows: const [
+          'Grant requested permission?',
+          '> $longEmoji',
+          '2. No, deny permission',
+        ],
+      );
+      expect(prompt, isNotNull);
+      final label = prompt!.choices.first.label;
+      expect(label.endsWith('…'), isTrue);
+      expect(label.runes.length, 25);
+      for (var i = 0; i < label.codeUnits.length; i++) {
+        final cu = label.codeUnits[i];
+        if (cu >= 0xD800 && cu <= 0xDBFF) {
+          expect(i + 1, lessThan(label.codeUnits.length));
+        }
+      }
+    },
+  );
 }

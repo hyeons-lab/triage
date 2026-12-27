@@ -179,19 +179,21 @@ impl ActivityHub {
     pub fn list_events(&self, req: &ListAgentActivityRequest) -> Vec<AgentActivityEvent> {
         let limit = req.limit.unwrap_or(200).clamp(1, MAX_ACTIVITY_EVENTS);
         let after_id = req.after_id.unwrap_or(0);
-        let filtered: Vec<AgentActivityEvent> = self
+        let mut selected: Vec<AgentActivityEvent> = self
             .events
             .iter()
+            .rev()
             .filter(|ev| ev.id > after_id)
             .filter(|ev| {
                 req.session_id
                     .as_ref()
                     .is_none_or(|sid| &ev.session_id == sid)
             })
+            .take(limit)
             .cloned()
             .collect();
-        let skip = filtered.len().saturating_sub(limit);
-        filtered.into_iter().skip(skip).collect()
+        selected.reverse();
+        selected
     }
 
     pub fn list_telemetry(&self) -> Vec<SessionAgentTelemetry> {
@@ -246,10 +248,7 @@ impl ActivityHub {
             .or(req.path.as_deref())
             .map(|s| sanitize_activity_text(s, 140))
             .filter(|s| !s.is_empty());
-        let is_blocking_ask = verdict.decision == JudgeDecision::Ask
-            && !verdict.is_unjudged_tool()
-            && (!verdict.reason.starts_with("judging is disabled")
-                && !verdict.reason.starts_with("judging is off"));
+        let is_blocking_ask = verdict.is_blocking_ask();
 
         let (kind, summary, work_state, pending_reason, current_tool) = match verdict.decision {
             JudgeDecision::Ask if is_blocking_ask => (
@@ -377,11 +376,16 @@ impl ActivityHub {
             .filter(|s| !s.is_empty());
 
         let (kind, summary, detail) = match hook.as_str() {
-            "posttooluse" | "post_tool_use" => {
+            "posttooluse" | "post_tool_use" | "posttoolusefailure" | "post_tool_use_failure" => {
+                let verb = if hook.contains("failure") {
+                    "Failed"
+                } else {
+                    "Finished"
+                };
                 let name = tool.clone().unwrap_or_else(|| "tool".to_string());
                 let sum = match &arg {
-                    Some(a) => format!("Finished {name}: {a}"),
-                    None => format!("Finished {name}"),
+                    Some(a) => format!("{verb} {name}: {a}"),
+                    None => format!("{verb} {name}"),
                 };
                 if let Some(tailer) = self.tailers.get_mut(&session_id) {
                     tailer.last_tool_sig = Some((name, now_ms));
@@ -818,6 +822,10 @@ fn u64_at(val: &Value, key: &str) -> u64 {
     val.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
+fn any_nonzero_usage(a: u64, b: u64, c: u64, d: u64) -> bool {
+    a > 0 || b > 0 || c > 0 || d > 0
+}
+
 fn summarize_tool_args(args: Option<&Value>) -> Option<String> {
     let obj = args?.as_object()?;
     for key in [
@@ -890,7 +898,7 @@ fn parse_claude_line(val: &Value) -> Option<ParsedLine> {
         let ctx = input
             .saturating_add(cache_read)
             .saturating_add(cache_create);
-        let delta = if input + output + cache_read + cache_create > 0 {
+        let delta = if any_nonzero_usage(input, output, cache_read, cache_create) {
             Some((input, output, cache_read, cache_create))
         } else {
             None
@@ -1068,7 +1076,7 @@ fn parse_antigravity_line(val: &Value) -> Option<ParsedLine> {
             let input = u64_at(val, "input_tokens");
             let output = u64_at(val, "output_tokens");
             let cache_read = u64_at(val, "cache_read_tokens");
-            if input + output + cache_read > 0 {
+            if any_nonzero_usage(input, output, cache_read, 0) {
                 usage_delta = Some((input, output, cache_read, 0));
             }
             let ctx = input.saturating_add(cache_read);
@@ -1259,14 +1267,14 @@ fn parse_codex_line(val: &Value) -> Option<ParsedLine> {
                     let input = u64_at(total, "input_tokens");
                     let cached = u64_at(total, "cached_input_tokens");
                     let output = u64_at(total, "output_tokens");
-                    if input + output + cached > 0 {
+                    if any_nonzero_usage(input, output, cached, 0) {
                         usage_totals = Some((input, output, cached, 0));
                     }
                 } else if let Some(last) = info.get("last_token_usage") {
                     let input = u64_at(last, "input_tokens");
                     let cached = u64_at(last, "cached_input_tokens");
                     let output = u64_at(last, "output_tokens");
-                    if input + output + cached > 0 {
+                    if any_nonzero_usage(input, output, cached, 0) {
                         usage_delta = Some((input, output, cached, 0));
                     }
                 }
@@ -1334,7 +1342,7 @@ fn parse_generic_line(val: &Value) -> Option<ParsedLine> {
         let cache_read =
             u64_at(usage, "cache_read_input_tokens").max(u64_at(usage, "cache_read_tokens"));
         let cache_create = u64_at(usage, "cache_creation_input_tokens");
-        (input + output + cache_read + cache_create > 0).then_some((
+        any_nonzero_usage(input, output, cache_read, cache_create).then_some((
             input,
             output,
             cache_read,
@@ -1428,6 +1436,7 @@ mod tests {
             decision: JudgeDecision::Ask,
             source: JudgeSource::Fallback,
             reason: "requires operator confirmation".to_string(),
+            unjudged_tool: false,
         };
         let (ev, tel) =
             hub.record_judge_verdict(s.clone(), Some(AgentKind::Claude), &req, &ask, 1000);
@@ -1556,7 +1565,7 @@ mod tests {
             path: None,
             cwd: None,
         };
-        let verdict = JudgeVerdict::fallback("tool future_tool is not judged");
+        let verdict = JudgeVerdict::unjudged_tool("future_tool");
         let (ev, tel) = hub.record_judge_verdict(
             sid("s-unjudged"),
             Some(AgentKind::Antigravity),
@@ -1672,6 +1681,7 @@ mod tests {
             decision: JudgeDecision::Ask,
             source: JudgeSource::Fallback,
             reason: "confirm delete".to_string(),
+            unjudged_tool: false,
         };
         hub.record_judge_verdict(s_wait.clone(), Some(AgentKind::Claude), &req, &ask, 1_000);
 
@@ -1686,5 +1696,32 @@ mod tests {
             .find(|t| t.session_id == s_wait)
             .unwrap();
         assert_eq!(wait_entry.work_state, AgentWorkState::WaitingApproval);
+    }
+
+    #[test]
+    fn extreme_u64_token_usage_lines_do_not_overflow() {
+        let claude = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "usage": {
+                    "input_tokens": u64::MAX,
+                    "output_tokens": 1u64,
+                    "cache_read_input_tokens": u64::MAX,
+                    "cache_creation_input_tokens": 1u64
+                },
+                "content": []
+            }
+        });
+        let parsed = parse_claude_line(&claude).expect("parse claude extreme");
+        assert!(parsed.usage_delta.is_some());
+
+        let generic = serde_json::json!({
+            "usage": {
+                "input_tokens": u64::MAX,
+                "output_tokens": 1u64
+            }
+        });
+        let parsed_gen = parse_generic_line(&generic).expect("parse generic extreme");
+        assert!(parsed_gen.usage_delta.is_some());
     }
 }

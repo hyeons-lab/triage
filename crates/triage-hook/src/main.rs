@@ -1524,20 +1524,15 @@ fn send_ipc_hook_report(
     }
     #[cfg(windows)]
     {
-        let Ok(pipe_path) = triage_core::ipc::windows_pipe_endpoint(socket_path) else {
+        use std::io::BufRead;
+        let Ok(mut stream) = open_windows_pipe_with_retry(socket_path, timeout) else {
             return;
         };
-        let Ok(mut stream) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&pipe_path)
-        else {
-            return;
-        };
-        let _ = timeout;
         let _ = stream.write_all(wire.as_bytes());
         let _ = stream.write_all(b"\n");
         let _ = stream.flush();
+        let mut response_line = String::new();
+        let _ = std::io::BufReader::new(stream).read_line(&mut response_line);
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1820,34 +1815,42 @@ fn send_ipc_judge_wire_request(
     }
     #[cfg(windows)]
     {
-        const ERROR_PIPE_BUSY: i32 = 231;
-
-        let pipe_path =
-            triage_core::ipc::windows_pipe_endpoint(socket_path).map_err(|e| e.to_string())?;
-        let deadline = std::time::Instant::now() + timeout;
-        let stream = loop {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&pipe_path)
-            {
-                Ok(file) => break file,
-                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        return Err(err.to_string());
-                    }
-                    std::thread::sleep(Duration::from_millis(10).min(deadline - now));
-                }
-                Err(err) => return Err(err.to_string()),
-            }
-        };
+        let stream = open_windows_pipe_with_retry(socket_path, timeout)?;
         round_trip_judge_wire_stream(stream, wire)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (socket_path, wire, timeout);
         Err("IPC socket evaluation unavailable on this platform".to_string())
+    }
+}
+
+#[cfg(windows)]
+fn open_windows_pipe_with_retry(
+    socket_path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<std::fs::File, String> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    let pipe_path =
+        triage_core::ipc::windows_pipe_endpoint(socket_path).map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe_path)
+        {
+            Ok(file) => return Ok(file),
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(err.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10).min(deadline - now));
+            }
+            Err(err) => return Err(err.to_string()),
+        }
     }
 }
 
@@ -1995,6 +1998,7 @@ mod tests {
             decision: JudgeDecision::Allow,
             source: triage_core::judge::JudgeSource::AllowRule,
             reason: "matched allow rule: ls".to_string(),
+            unjudged_tool: false,
         };
         let allow_req = JudgeRequest {
             session_id: SessionId::new("123").unwrap(),
@@ -2025,6 +2029,7 @@ mod tests {
             decision: JudgeDecision::Ask,
             source: triage_core::judge::JudgeSource::Fallback,
             reason: "command requires confirmation".to_string(),
+            unjudged_tool: false,
         };
         let request = JudgeRequest {
             session_id: SessionId::new("123").unwrap(),
@@ -2053,6 +2058,7 @@ mod tests {
             decision: JudgeDecision::Allow,
             source: triage_core::judge::JudgeSource::AllowRule,
             reason: "matched allow rule: ls".to_string(),
+            unjudged_tool: false,
         };
         let allow_cmd_encoded = encode_response(
             AgentFormat::Antigravity,
@@ -2133,6 +2139,7 @@ mod tests {
             decision: JudgeDecision::Allow,
             source: triage_core::judge::JudgeSource::AllowRule,
             reason: "matched allow rule: ls".to_string(),
+            unjudged_tool: false,
         };
         let encoded_allow =
             encode_response(AgentFormat::ClaudeCode, &allow_verdict, None, None, None);
@@ -2145,6 +2152,7 @@ mod tests {
             decision: JudgeDecision::Ask,
             source: triage_core::judge::JudgeSource::Fallback,
             reason: "requires confirmation".to_string(),
+            unjudged_tool: false,
         };
         let encoded_ask = encode_response(AgentFormat::ClaudeCode, &ask_verdict, None, None, None);
         assert_eq!(encoded_ask, "");
@@ -2167,6 +2175,7 @@ mod tests {
             decision: JudgeDecision::Allow,
             source: triage_core::judge::JudgeSource::AllowRule,
             reason: String::new(),
+            unjudged_tool: false,
         };
         let encoded_no_reason = encode_response(
             AgentFormat::ClaudeCode,
@@ -2216,6 +2225,7 @@ mod tests {
             decision: JudgeDecision::Allow,
             source: triage_core::judge::JudgeSource::AllowRule,
             reason: "matched allow rule: ls".to_string(),
+            unjudged_tool: false,
         };
         let tool_args = serde_json::json!({"command": "ls -la"});
         let encoded_allow = encode_response(
@@ -2247,6 +2257,7 @@ mod tests {
             decision: JudgeDecision::Deny,
             source: triage_core::judge::JudgeSource::DenyRule,
             reason: "destructive command blocked".to_string(),
+            unjudged_tool: false,
         };
         let encoded_deny = encode_response(AgentFormat::Muse, &deny_verdict, None, None, None);
         let deny_val: serde_json::Value = serde_json::from_str(&encoded_deny).unwrap();
@@ -2260,6 +2271,7 @@ mod tests {
             decision: JudgeDecision::Ask,
             source: triage_core::judge::JudgeSource::Fallback,
             reason: "requires confirmation".to_string(),
+            unjudged_tool: false,
         };
         let encoded_ask = encode_response(AgentFormat::Muse, &ask_verdict, None, None, None);
         assert_eq!(encoded_ask, "");
@@ -2497,6 +2509,7 @@ mod tests {
             decision: JudgeDecision::Allow,
             source: triage_core::judge::JudgeSource::AllowRule,
             reason: "read-only tool call: Read".to_string(),
+            unjudged_tool: false,
         };
         let request = JudgeRequest {
             session_id: SessionId::new("123").unwrap(),
@@ -2519,6 +2532,7 @@ mod tests {
             decision: JudgeDecision::Allow,
             source: triage_core::judge::JudgeSource::AllowRule,
             reason: "read-only tool call: ManageSubagents".to_string(),
+            unjudged_tool: false,
         };
         let request_manage = JudgeRequest {
             session_id: SessionId::new("123").unwrap(),
@@ -2544,6 +2558,7 @@ mod tests {
             decision: JudgeDecision::Deny,
             source: triage_core::judge::JudgeSource::DenyRule,
             reason: String::new(),
+            unjudged_tool: false,
         };
         let encoded = encode_response(AgentFormat::Antigravity, &verdict, None, None, None);
         assert_eq!(encoded, r#"{"decision":"deny"}"#);
@@ -2979,6 +2994,7 @@ mod tests {
             decision: JudgeDecision::Deny,
             source: triage_core::judge::JudgeSource::DenyRule,
             reason: "destructive command blocked".to_string(),
+            unjudged_tool: false,
         };
         let encoded = encode_response(AgentFormat::Generic, &verdict, None, None, None);
         let val: serde_json::Value = serde_json::from_str(&encoded).unwrap();
@@ -3498,6 +3514,7 @@ mod tests {
             decision: JudgeDecision::Allow,
             source: triage_core::judge::JudgeSource::AllowRule,
             reason: "read-only tool call: tool:update_steps".to_string(),
+            unjudged_tool: false,
         };
         let encoded = encode_response(AgentFormat::Antigravity, &allow, Some(&req), None, None);
         let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
@@ -3519,7 +3536,7 @@ mod tests {
             path: None,
             cwd: None,
         };
-        let verdict = JudgeVerdict::fallback("tool future_custom_tool is not judged");
+        let verdict = JudgeVerdict::unjudged_tool("future_custom_tool");
 
         let agy = encode_response(AgentFormat::Antigravity, &verdict, Some(&req), None, None);
         let parsed: serde_json::Value = serde_json::from_str(&agy).unwrap();
@@ -3539,6 +3556,13 @@ mod tests {
         let generic = encode_response(AgentFormat::Generic, &verdict, Some(&req), None, None);
         let generic_val: serde_json::Value = serde_json::from_str(&generic).unwrap();
         assert_eq!(generic_val["decision"], "ask");
+
+        // Spoofing the human-readable reason via a plain fallback must stay Ask.
+        let spoofed = JudgeVerdict::fallback("tool future_custom_tool is not judged");
+        let agy_spoofed =
+            encode_response(AgentFormat::Antigravity, &spoofed, Some(&req), None, None);
+        let spoofed_val: serde_json::Value = serde_json::from_str(&agy_spoofed).unwrap();
+        assert_eq!(spoofed_val["decision"], "ask");
     }
 
     #[test]
@@ -3556,6 +3580,7 @@ mod tests {
                 decision: JudgeDecision::Ask,
                 source: triage_core::judge::JudgeSource::Model,
                 reason: "decided by d1 model (p_allow=0.32)".to_string(),
+                unjudged_tool: false,
             },
         ] {
             let encoded =

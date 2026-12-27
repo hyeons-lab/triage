@@ -215,6 +215,7 @@ pub fn interpret_d1_response(
         decision,
         source: JudgeSource::Model,
         reason: format!("decided by d1 model (p_allow={p_allow:.2})"),
+        unjudged_tool: false,
     })
 }
 
@@ -1546,15 +1547,22 @@ pub(crate) fn format_hook_command(path: &std::path::Path) -> String {
     }
 }
 
-pub(crate) fn resolve_hook_command() -> String {
+pub(crate) fn resolve_hook_command_for_home(home: Option<&std::path::Path>) -> String {
     let hook_name = format!("triage-hook{}", std::env::consts::EXE_SUFFIX);
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)
+    let home_dir = home.map(std::path::Path::to_path_buf).or_else(|| {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+    });
+    home_dir
         .map(|h| h.join(".cargo").join("bin").join(&hook_name))
         .filter(|p| p.exists())
         .map(|p| format_hook_command(&p))
         .unwrap_or_else(|| "triage-hook".to_string())
+}
+
+pub(crate) fn resolve_hook_command() -> String {
+    resolve_hook_command_for_home(None)
 }
 
 pub(crate) fn is_triage_hook_command_valid(cmd: &str) -> bool {
@@ -1627,24 +1635,100 @@ pub(crate) fn pre_tool_use_needs_command_update(
     !found_hook
 }
 
-/// Inserts, repairs, or removes the `triage-hook` `PreToolUse` entry in a
+pub(crate) const LIFECYCLE_HOOK_EVENTS: &[&str] = &[
+    "PostToolUse",
+    "UserPromptSubmit",
+    "SubagentStart",
+    "SubagentStop",
+    "Stop",
+    "Notification",
+];
+
+fn read_json_object_or_default(
+    path: &std::path::Path,
+) -> anyhow::Result<(serde_json::Value, bool)> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((serde_json::json!({}), false));
+        }
+        Err(err) => {
+            return Err(anyhow::Error::new(err))
+                .with_context(|| format!("reading JSON file {}", path.display()));
+        }
+    };
+    if content.trim().is_empty() {
+        return Ok((serde_json::json!({}), false));
+    }
+    let val: serde_json::Value = serde_json::from_str(&content)
+        .with_context(|| format!("parsing JSON file {}", path.display()))?;
+    if !val.is_object() {
+        anyhow::bail!("expected top-level JSON object in {}", path.display());
+    }
+    Ok((val, true))
+}
+
+pub(crate) fn ensure_lifecycle_hooks_in_map(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    hook_cmd: &str,
+) -> bool {
+    let mut changed = false;
+    for event_name in LIFECYCLE_HOOK_EVENTS {
+        let desired_cmd = format!("{hook_cmd} --event {event_name}");
+        let mut arr = map
+            .get(*event_name)
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        if !map.get(*event_name).is_some_and(|v| v.is_array()) {
+            changed = true;
+        }
+        let mut found = false;
+        for entry in &mut arr {
+            let Some(inner) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+                continue;
+            };
+            for cmd_obj in inner.iter_mut() {
+                let Some(obj) = cmd_obj.as_object_mut() else {
+                    continue;
+                };
+                if let Some(existing) = obj.get("command").and_then(|c| c.as_str())
+                    && existing.contains("triage-hook")
+                {
+                    found = true;
+                    if existing != desired_cmd {
+                        obj.insert("command".to_string(), serde_json::json!(desired_cmd));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !found {
+            arr.push(serde_json::json!({
+                "matcher": ".*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": desired_cmd,
+                        "timeout": 5
+                    }
+                ]
+            }));
+            changed = true;
+        }
+        map.insert((*event_name).to_string(), serde_json::Value::Array(arr));
+    }
+    changed
+}
+
+/// Inserts, repairs, or removes `PreToolUse` (and optionally lifecycle hooks) in a
 /// Claude Code or Muse `settings.json` file. Returns `true` if the file changed.
-pub(crate) fn upsert_settings_pretooluse_hook(
+pub(crate) fn upsert_settings_hooks(
     settings_path: &std::path::Path,
     hook_cmd: &str,
     enabled: bool,
+    include_lifecycle: bool,
 ) -> anyhow::Result<bool> {
-    let existed = settings_path.is_file();
-    let mut json = if existed {
-        let content = std::fs::read_to_string(settings_path).unwrap_or_default();
-        serde_json::from_str::<serde_json::Value>(&content)
-            .unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::json!({})
-    };
-    if !json.is_object() {
-        json = serde_json::json!({});
-    }
+    let (mut json, existed) = read_json_object_or_default(settings_path)?;
 
     let map = json.as_object_mut().expect("must be object");
     let mut hooks_obj = map
@@ -1719,12 +1803,26 @@ pub(crate) fn upsert_settings_pretooluse_hook(
         }
     }
 
+    if enabled && include_lifecycle && ensure_lifecycle_hooks_in_map(&mut hooks_obj, hook_cmd) {
+        changed = true;
+    }
+
     if changed {
         map.insert("hooks".to_string(), serde_json::Value::Object(hooks_obj));
         let pretty = serde_json::to_string_pretty(&json)?;
         atomic_write_file(settings_path, &pretty)?;
     }
     Ok(changed)
+}
+
+/// Inserts, repairs, or removes the `triage-hook` `PreToolUse` entry in a
+/// Claude Code or Muse `settings.json` file. Returns `true` if the file changed.
+pub(crate) fn upsert_settings_pretooluse_hook(
+    settings_path: &std::path::Path,
+    hook_cmd: &str,
+    enabled: bool,
+) -> anyhow::Result<bool> {
+    upsert_settings_hooks(settings_path, hook_cmd, enabled, false)
 }
 
 /// Inspects the status of the `.agents/hooks.json`, `.claude/settings.json`, or Muse `settings.json` file in the workspace or home directory.
@@ -1891,17 +1989,7 @@ fn configure_agents_hooks_file(
         std::fs::create_dir_all(parent)?;
     }
 
-    let mut json = if path.is_file() {
-        let content = std::fs::read_to_string(path)?;
-        serde_json::from_str::<serde_json::Value>(&content)
-            .unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::json!({})
-    };
-
-    if !json.is_object() {
-        json = serde_json::json!({});
-    }
+    let (mut json, _) = read_json_object_or_default(path)?;
 
     let map = json.as_object_mut().expect("must be object");
     let mut judge_obj = map
@@ -2239,7 +2327,7 @@ mod tests {
         assert_eq!(decide("git tag -a v1.0 -m 'release'"), None);
         assert_eq!(decide("gh api --field=title=bug /repos/x/y/issues"), None);
         assert_eq!(decide("gh api -X POST /repos/x/y/issues"), None);
-        assert_eq!(decide("gh auth token"), Some(JudgeDecision::Allow));
+        assert_eq!(decide("gh auth token"), None);
         assert_eq!(decide("VAR=1 rm -rf /"), Some(JudgeDecision::Ask));
     }
 
@@ -4080,5 +4168,35 @@ mod tests {
                 .map(|v| v.decision),
             Some(JudgeDecision::Deny)
         );
+    }
+
+    #[test]
+    fn corrupt_or_non_object_settings_and_hooks_json_fail_without_overwriting() {
+        let tmp =
+            std::env::temp_dir().join(format!("triage-corrupt-json-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let corrupt_settings = tmp.join("settings.json");
+        std::fs::write(&corrupt_settings, "{ // invalid jsonc").unwrap();
+        assert!(upsert_settings_hooks(&corrupt_settings, "triage-hook", true, true).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_settings).unwrap(),
+            "{ // invalid jsonc"
+        );
+
+        let array_settings = tmp.join("array-settings.json");
+        std::fs::write(&array_settings, "[1, 2, 3]").unwrap();
+        assert!(upsert_settings_hooks(&array_settings, "triage-hook", true, true).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&array_settings).unwrap(),
+            "[1, 2, 3]"
+        );
+
+        let corrupt_hooks = tmp.join("hooks.json");
+        std::fs::write(&corrupt_hooks, "not json").unwrap();
+        assert!(configure_agents_hooks_file(&corrupt_hooks, "triage-hook", true).is_err());
+        assert_eq!(std::fs::read_to_string(&corrupt_hooks).unwrap(), "not json");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

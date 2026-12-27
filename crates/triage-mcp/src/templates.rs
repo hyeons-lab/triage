@@ -76,12 +76,17 @@ pub fn validate_template_name(name: &str) -> Result<&str> {
         || trimmed.starts_with('.')
         || trimmed.contains('/')
         || trimmed.contains('\\')
+        || trimmed.contains(':')
         || trimmed.contains("..")
         || trimmed.contains('\0')
     {
         bail!("invalid template name {name:?}");
     }
-    Ok(trimmed)
+    let mut components = std::path::Path::new(trimmed).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(trimmed),
+        _ => bail!("invalid template name {name:?}"),
+    }
 }
 
 pub fn load_template(dir: &Path, name: &str) -> Result<RoleTemplate> {
@@ -99,13 +104,16 @@ pub fn load_template(dir: &Path, name: &str) -> Result<RoleTemplate> {
 }
 
 pub fn list_templates(dir: &Path) -> Result<Vec<RoleTemplateSummary>> {
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("reading templates directory {}", dir.display()));
+        }
+    };
     let mut templates = Vec::new();
-    for entry in std::fs::read_dir(dir)
-        .with_context(|| format!("reading templates directory {}", dir.display()))?
-    {
+    for entry in entries {
         let entry = entry.context("reading templates directory entry")?;
         let path = entry.path();
         if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
@@ -255,6 +263,9 @@ pub fn resolve_template_launch(
         .or_else(|| template.and_then(|t| t.outlive_parent))
         .unwrap_or(false);
 
+    let has_prompt_body = template
+        .map(|t| !t.prompt_body.trim().is_empty())
+        .unwrap_or(false);
     let rendered_prompt = render_prompt(template.map(|t| t.prompt_body.as_str()), task.as_deref());
     let mut final_args = Vec::new();
     let mut substituted_prompt = false;
@@ -263,17 +274,12 @@ pub fn resolve_template_launch(
         for raw_arg in &tmpl.args {
             let prompt_ref = rendered_prompt.as_deref().unwrap_or("");
             let task_ref = task.as_deref().unwrap_or("");
-            if raw_arg.contains("{{prompt}}")
-                || raw_arg.contains("{prompt}")
-                || raw_arg.contains("{{task}}")
-                || raw_arg.contains("{task}")
-            {
+            let (replaced, used_prompt, used_task) =
+                substitute_template_tokens(raw_arg, Some(prompt_ref), task_ref);
+            if used_prompt || (used_task && !has_prompt_body) {
                 substituted_prompt = true;
-                let replaced = raw_arg
-                    .replace("{{prompt}}", prompt_ref)
-                    .replace("{prompt}", prompt_ref)
-                    .replace("{{task}}", task_ref)
-                    .replace("{task}", task_ref);
+            }
+            if used_prompt || used_task {
                 if !replaced.is_empty() {
                     final_args.push(replaced);
                 }
@@ -300,24 +306,64 @@ pub fn resolve_template_launch(
     })
 }
 
+fn substitute_template_tokens(
+    raw: &str,
+    prompt_ref: Option<&str>,
+    task_ref: &str,
+) -> (String, bool, bool) {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let mut used_prompt = false;
+    let mut used_task = false;
+    while !rest.is_empty() {
+        let prompt_val = prompt_ref.unwrap_or("");
+        let next = [
+            prompt_ref.map(|_| ("{{prompt}}", prompt_val, true, false)),
+            prompt_ref.map(|_| ("{prompt}", prompt_val, true, false)),
+            Some(("{{task}}", task_ref, false, true)),
+            Some(("{task}", task_ref, false, true)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|(pat, val, is_p, is_t)| {
+            rest.find(pat).map(|idx| (idx, pat.len(), val, is_p, is_t))
+        })
+        .min_by_key(|(idx, pat_len, _, _, _)| (*idx, std::cmp::Reverse(*pat_len)));
+
+        match next {
+            Some((idx, pat_len, val, is_p, is_t)) => {
+                out.push_str(&rest[..idx]);
+                out.push_str(val);
+                used_prompt |= is_p;
+                used_task |= is_t;
+                rest = &rest[idx + pat_len..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    (out, used_prompt, used_task)
+}
+
 fn render_prompt(body: Option<&str>, task: Option<&str>) -> Option<String> {
     let body = body.map(str::trim).filter(|value| !value.is_empty());
     let task = task.map(str::trim).filter(|value| !value.is_empty());
     match (body, task) {
         (Some(body), Some(task)) => {
-            if body.contains("{{task}}") || body.contains("{task}") {
-                Some(body.replace("{{task}}", task).replace("{task}", task))
+            let (replaced, _, used_task) = substitute_template_tokens(body, None, task);
+            if used_task {
+                Some(replaced)
             } else {
                 Some(format!("{body}\n\nTask: {task}"))
             }
         }
-        (Some(body), None) => Some(
-            body.replace("{{task}}", "")
-                .replace("{task}", "")
-                .trim()
-                .to_string(),
-        )
-        .filter(|value| !value.is_empty()),
+        (Some(body), None) => {
+            let (replaced, _, _) = substitute_template_tokens(body, None, "");
+            let trimmed = replaced.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
         (None, Some(task)) => Some(task.to_string()),
         (None, None) => None,
     }
@@ -352,5 +398,55 @@ fn unquote(value: &str) -> String {
         trimmed[1..trimmed.len() - 1].to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_template_keeps_prompt_body_when_only_task_substituted_and_single_pass() {
+        let tmpl = RoleTemplate {
+            name: "reviewer".to_string(),
+            path: PathBuf::from("/tmp/reviewer.md"),
+            command: Some("codex".to_string()),
+            args: vec!["--label".to_string(), "{{task}}".to_string()],
+            task_flag: Some("--prompt".to_string()),
+            cwd: None,
+            outlive_parent: Some(true),
+            prompt_body: "Review careful code for {{task}}".to_string(),
+        };
+        let resolved = resolve_template_launch(
+            Some(&tmpl),
+            Some("codex".to_string()),
+            vec![],
+            Some("/tmp".to_string()),
+            None,
+            Some("fix {task} bug".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.args,
+            vec![
+                "--label",
+                "fix {task} bug",
+                "--prompt",
+                "Review careful code for fix {task} bug",
+            ]
+        );
+
+        assert!(validate_template_name("C:evil").is_err());
+        assert!(validate_template_name("D:\\evil").is_err());
+        assert_eq!(validate_template_name("reviewer").unwrap(), "reviewer");
+
+        assert_eq!(
+            render_prompt(Some("Use {prompt} for {{task}}"), Some("t1")).as_deref(),
+            Some("Use {prompt} for t1")
+        );
+        assert_eq!(
+            render_prompt(Some("Keep literal {prompt}"), None).as_deref(),
+            Some("Keep literal {prompt}")
+        );
     }
 }

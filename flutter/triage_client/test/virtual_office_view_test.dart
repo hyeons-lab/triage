@@ -632,4 +632,58 @@ void main() {
       expect(find.text('Context 12k / 200k (1 monitors)'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'desk inspector handles tiny context fill with multiple token categories',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final store = AgentActivityStore();
+      addTearDown(store.dispose);
+      store.dispatch(
+        const AgentActivitySeeded(
+          events: [],
+          telemetry: [
+            SessionAgentTelemetryVm(
+              sessionId: 's-tiny-ctx',
+              agentKind: 'claude',
+              model: 'claude-sonnet-4-6',
+              workState: 'running_tool',
+              currentTool: 'Edit',
+              inputTokens: 400,
+              cacheReadTokens: 300,
+              cacheCreationTokens: 200,
+              outputTokens: 100,
+              contextUsedTokens: 1000,
+              contextWindowTokens: 200000,
+              lastEventMs: 2000,
+            ),
+          ],
+        ),
+      );
+      store.dispatch(const AgentOfficeSessionSelected('s-tiny-ctx'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: VirtualOfficeView(
+              store: store,
+              sessionLabelsById: const {'s-tiny-ctx': 'triage / tiny'},
+              clock: () => DateTime(2026, 12, 16, 14, 0),
+              enableAnimations: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('claude-sonnet-4-6'), findsOneWidget);
+      expect(find.textContaining('200k'), findsOneWidget);
+    },
+  );
 }

@@ -210,13 +210,18 @@ jobs:
       - name: Install wasm-bindgen
         uses: ./.github/actions/setup-wasm-bindgen
 
-      - name: Lint generator script
+      - name: Lint office-wgpu scripts
         run: |
           bash -n scripts/generate-office-wgpu-web.sh
           shellcheck scripts/generate-office-wgpu-web.sh
+          bash -n scripts/build-office-wgpu.sh
+          shellcheck scripts/build-office-wgpu.sh
 
       - name: Check office-wgpu formatting
         run: cargo fmt --manifest-path office-wgpu/Cargo.toml --all -- --check
+
+      - name: Run clippy (host)
+        run: cargo clippy --manifest-path office-wgpu/Cargo.toml --workspace --all-targets --locked -- -D warnings
 
       - name: Run clippy (wasm32)
         run: cargo clippy --manifest-path office-wgpu/Cargo.toml --target wasm32-unknown-unknown --locked -- -D warnings

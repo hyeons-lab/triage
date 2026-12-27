@@ -29,6 +29,7 @@ struct ControlState {
     desired_height: u32,
     pending_input: Option<OfficeSceneInput>,
     pending_hover_id: Option<Option<String>>,
+    last_hover_id: Option<String>,
     pending_focus_id: Option<String>,
     orbit_dx: f32,
     orbit_dy: f32,
@@ -43,7 +44,6 @@ struct SharedState {
     latest_frame: Mutex<CompletedFrame>,
     snapshot_camera: Mutex<OrbitCamera>,
     snapshot_pickables: Mutex<Vec<PickSnapshot>>,
-    last_hover_id: Mutex<Option<String>>,
     available: AtomicBool,
 }
 
@@ -70,7 +70,6 @@ impl OfficeRuntime {
             latest_frame: Mutex::new(CompletedFrame::default()),
             snapshot_camera: Mutex::new(OrbitCamera::default()),
             snapshot_pickables: Mutex::new(Vec::new()),
-            last_hover_id: Mutex::new(None),
             available: AtomicBool::new(false),
         });
 
@@ -303,6 +302,9 @@ impl OfficeRuntime {
     }
 
     pub fn orbit(&self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
         let mut ctrl = self
             .shared
             .control
@@ -315,6 +317,9 @@ impl OfficeRuntime {
     }
 
     pub fn zoom(&self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
         let mut ctrl = self
             .shared
             .control
@@ -346,6 +351,13 @@ impl OfficeRuntime {
         viewport_w: f32,
         viewport_h: f32,
     ) -> Option<String> {
+        if !tap_x.is_finite()
+            || !tap_y.is_finite()
+            || !viewport_w.is_finite()
+            || !viewport_h.is_finite()
+        {
+            return None;
+        }
         let cam = self
             .shared
             .snapshot_camera
@@ -368,25 +380,13 @@ impl OfficeRuntime {
         viewport_h: f32,
     ) -> Option<String> {
         let hit = self.hit_test(hover_x, hover_y, viewport_w, viewport_h);
-        let changed = {
-            let mut last = self
-                .shared
-                .last_hover_id
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if *last != hit {
-                *last = hit.clone();
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            let mut ctrl = self
-                .shared
-                .control
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+        let mut ctrl = self
+            .shared
+            .control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if ctrl.last_hover_id != hit {
+            ctrl.last_hover_id = hit.clone();
             ctrl.pending_hover_id = Some(hit.clone());
             ctrl.dirty = true;
             self.shared.wake.notify_all();
@@ -395,20 +395,12 @@ impl OfficeRuntime {
     }
 
     pub fn clear_hover(&self) {
-        let changed = {
-            let mut last = self
-                .shared
-                .last_hover_id
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            last.take().is_some()
-        };
-        if changed {
-            let mut ctrl = self
-                .shared
-                .control
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+        let mut ctrl = self
+            .shared
+            .control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if ctrl.last_hover_id.take().is_some() {
             ctrl.pending_hover_id = Some(None);
             ctrl.dirty = true;
             self.shared.wake.notify_all();

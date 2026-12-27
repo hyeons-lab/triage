@@ -192,11 +192,20 @@ pub struct ProjectedLabel {
 }
 
 pub fn floor_to_world(nx: f32, ny: f32, y: f32) -> Vec3 {
-    let clamped_x = nx.clamp(0.0, 1.0);
-    let clamped_y = ny.clamp(0.0, 1.0);
+    let clamped_x = if nx.is_finite() {
+        nx.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let clamped_y = if ny.is_finite() {
+        ny.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let safe_y = if y.is_finite() { y } else { 0.0 };
     let wx = (clamped_x - 0.5) * 13.6;
     let wz = (clamped_y - 0.55) * 10.6;
-    Vec3::new(wx, y, wz)
+    Vec3::new(wx, safe_y, wz)
 }
 
 pub const MAX_RENDERED_DESKS: usize = 12;
@@ -373,6 +382,9 @@ impl OfficeWorld {
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
+        if !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
         let clamped_dt = dt.clamp(0.0, 0.1);
         self.elapsed += clamped_dt;
         let max_step = 3.2 * clamped_dt;
@@ -660,5 +672,15 @@ mod tests {
         assert!(ids.contains(&"s-35"));
         assert!(ids.contains(&"s-28"));
         assert!(ids.contains(&"s-24"));
+    }
+
+    #[test]
+    fn non_finite_inputs_do_not_poison_office_world_or_floor_to_world() {
+        assert!(floor_to_world(f32::NAN, f32::INFINITY, f32::NEG_INFINITY).is_finite());
+        let mut world = OfficeWorld::default();
+        let initial_elapsed = world.elapsed;
+        assert!(!world.step(f32::NAN));
+        assert!(!world.step(f32::INFINITY));
+        assert_eq!(world.elapsed, initial_elapsed);
     }
 }

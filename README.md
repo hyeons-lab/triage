@@ -51,8 +51,8 @@ client the daemon serves itself.
 `triaged` runs on **macOS, Linux, and Windows** — the local control plane uses a
 Unix domain socket on macOS/Linux and a named pipe on Windows, and the service
 command installs the matching per-user mechanism (LaunchAgent, systemd `--user`
-unit, or a logon Scheduled Task). Zero-downtime upgrade handover and SIGTERM rescue
-are Unix-only; Windows falls back to Session Restore. See
+unit, or a logon Scheduled Task). Zero-downtime upgrade handover and process rescue
+are supported on macOS, Linux, and Windows, with Session Restore as fallback. See
 [`crates/triaged/README.md`](crates/triaged/README.md) for details.
 
 ## Components & Clients
@@ -138,8 +138,9 @@ half of the product is still being built.
 **Working today:** the daemon and its session core; local IPC; the TUI (sidebar,
 navigation, attach, judge controls); the MCP server (session reads + session messaging); remote access with PIN
 pairing; the web client; Flutter desktop and Android builds; session persistence
-across restarts; zero-downtime handover and SIGTERM rescue on Unix; and the local-model
-[tool-call approval judge](docs/approval-judge.md), which lets an agent CLI
+across restarts; zero-downtime handover and process rescue across macOS, Linux,
+and Windows; and the local-model [tool-call approval judge](docs/approval-judge.md),
+which lets an agent CLI
 auto-approve its own routine commands while anything risky still prompts.
 
 **Not there yet:** the features Triage is ultimately *named* for — needs-response

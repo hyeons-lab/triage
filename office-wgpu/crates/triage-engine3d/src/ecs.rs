@@ -169,7 +169,8 @@ impl EngineWorld {
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
-        let animated = step_animations(&mut self.world, dt);
+        let safe_dt = if dt.is_finite() { dt } else { 0.0 };
+        let animated = step_animations(&mut self.world, safe_dt);
         propagate_transforms(&mut self.world);
         animated
     }

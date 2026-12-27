@@ -470,29 +470,13 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                                     snapshot.raw_output.clear();
                                     snapshot.raw_output_prefix.clear();
                                     if resync_exited {
-                                        if let Ok(PollTerminalSyncOutcome::Frame(frame)) = api
-                                            .poll_terminal_sync(
-                                                sync_state.session_id.clone(),
-                                                &mut sync_state.cursor,
-                                                false,
-                                            )
-                                        {
-                                            let seq = alloc_sync_event_seq(
-                                                &mut sync_state.next_synth_event_seq,
-                                                envelope.event_seq,
-                                            );
-                                            messages.push(ServerMessage::Event {
-                                                subscription_id: subscription_id.clone(),
-                                                envelope: SessionEventEnvelope {
-                                                    event_seq: seq,
-                                                    event: SessionEvent::TerminalSync {
-                                                        session_id: sync_state.session_id.clone(),
-                                                        frame,
-                                                    },
-                                                },
-                                            });
-                                        }
-                                        sync_state.dirty = false;
+                                        flush_exit_terminal_sync(
+                                            &*api,
+                                            sync_state,
+                                            subscription_id,
+                                            envelope.event_seq,
+                                            &mut messages,
+                                        );
                                     }
                                     let snap_seq = alloc_sync_event_seq(
                                         &mut sync_state.next_synth_event_seq,
@@ -556,29 +540,13 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                                 }
                                 SessionEvent::Exited { .. } => {
                                     if sync_state.dirty {
-                                        if let Ok(PollTerminalSyncOutcome::Frame(frame)) = api
-                                            .poll_terminal_sync(
-                                                sync_state.session_id.clone(),
-                                                &mut sync_state.cursor,
-                                                false,
-                                            )
-                                        {
-                                            let seq = alloc_sync_event_seq(
-                                                &mut sync_state.next_synth_event_seq,
-                                                envelope.event_seq,
-                                            );
-                                            messages.push(ServerMessage::Event {
-                                                subscription_id: subscription_id.clone(),
-                                                envelope: SessionEventEnvelope {
-                                                    event_seq: seq,
-                                                    event: SessionEvent::TerminalSync {
-                                                        session_id: sync_state.session_id.clone(),
-                                                        frame,
-                                                    },
-                                                },
-                                            });
-                                        }
-                                        sync_state.dirty = false;
+                                        flush_exit_terminal_sync(
+                                            &*api,
+                                            sync_state,
+                                            subscription_id,
+                                            envelope.event_seq,
+                                            &mut messages,
+                                        );
                                     }
                                     envelope.event_seq = alloc_sync_event_seq(
                                         &mut sync_state.next_synth_event_seq,
@@ -979,6 +947,11 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                     let pre_sync_next_frame_seq = working_cursor.next_frame_seq;
                     let req_client_id = request.client_id.clone();
                     let req_size = request.size.clone();
+                    let pre_was_exited = request.restore_if_exited
+                        && self
+                            .api
+                            .snapshot_session(session_id.clone())
+                            .is_ok_and(|snap| snap.exited);
                     if request.known_frame_seq == 0
                         || request.known_frame_seq != working_cursor.next_frame_seq
                     {
@@ -1031,7 +1004,19 @@ impl<A: SessionApi, U: WebSocketAuthenticator> WebSocketSessionConnection<A, U> 
                         });
                     }
 
-                    if rx_disconnected {
+                    let staged_saw_exit = staged_events.iter().any(|msg| {
+                        matches!(
+                            msg,
+                            ServerMessage::Event {
+                                envelope: SessionEventEnvelope {
+                                    event: SessionEvent::Exited { .. },
+                                    ..
+                                },
+                                ..
+                            }
+                        )
+                    });
+                    if rx_disconnected || pre_was_exited || staged_saw_exit {
                         staged_events.clear();
                         saw_output_or_snapshot = false;
                         next_synth_event_seq = 1;
@@ -1306,6 +1291,45 @@ fn alloc_sync_event_seq(next_seq: &mut u64, floor: u64) -> u64 {
     let seq = (*next_seq).max(floor);
     *next_seq = seq.saturating_add(1);
     seq
+}
+
+fn flush_exit_terminal_sync<A: SessionApi>(
+    api: &A,
+    sync_state: &mut TerminalSyncSubState,
+    subscription_id: &SubscriptionId,
+    event_seq: u64,
+    messages: &mut Vec<ServerMessage>,
+) {
+    let outcome = match api.poll_terminal_sync(
+        sync_state.session_id.clone(),
+        &mut sync_state.cursor,
+        false,
+    ) {
+        Ok(PollTerminalSyncOutcome::HoldForSynchronizedUpdate) => {
+            api.poll_terminal_sync(sync_state.session_id.clone(), &mut sync_state.cursor, true)
+        }
+        other => other,
+    };
+    match outcome {
+        Ok(PollTerminalSyncOutcome::Frame(frame)) => {
+            let seq = alloc_sync_event_seq(&mut sync_state.next_synth_event_seq, event_seq);
+            messages.push(ServerMessage::Event {
+                subscription_id: subscription_id.clone(),
+                envelope: SessionEventEnvelope {
+                    event_seq: seq,
+                    event: SessionEvent::TerminalSync {
+                        session_id: sync_state.session_id.clone(),
+                        frame,
+                    },
+                },
+            });
+            sync_state.dirty = false;
+        }
+        Ok(PollTerminalSyncOutcome::Idle) => {
+            sync_state.dirty = false;
+        }
+        Ok(PollTerminalSyncOutcome::HoldForSynchronizedUpdate) | Err(_) => {}
+    }
 }
 
 fn stage_sync_channel_envelope(
@@ -2367,7 +2391,9 @@ mod tests {
         }
 
         fn snapshot_session(&self, _session_id: SessionId) -> Result<SessionSnapshot> {
-            Ok(test_snapshot())
+            let mut snap = test_snapshot();
+            snap.exited = *self.exited_snapshot.lock().unwrap();
+            Ok(snap)
         }
 
         fn styled_rows(&self, request: StyledRowsRequest) -> Result<StyledRowsResponse> {
@@ -2438,6 +2464,9 @@ mod tests {
                     bail!("transient sync failure");
                 }
             }
+            if request.restore_if_exited {
+                *self.exited_snapshot.lock().unwrap() = false;
+            }
             let seqno = (*self.terminal_seqno.lock().unwrap()).max(1);
             cursor.primary.initialized = true;
             cursor.primary.synced_seqno = seqno;
@@ -2472,7 +2501,7 @@ mod tests {
                     bail!("transient poll error");
                 }
             }
-            if *self.hold_sync_update.lock().unwrap() {
+            if !force_full && *self.hold_sync_update.lock().unwrap() {
                 return Ok(PollTerminalSyncOutcome::HoldForSynchronizedUpdate);
             }
             let seqno = *self.terminal_seqno.lock().unwrap();
@@ -6473,5 +6502,182 @@ mod tests {
         });
         conn.set_global_receiver(rx2);
         assert!(conn.drain_events().is_empty());
+    }
+
+    #[test]
+    fn exited_session_forces_sync_frame_when_synchronized_update_hold_active() {
+        let api = FakeSessionApi::default();
+        let terminal_seqno = Arc::clone(&api.terminal_seqno);
+        let hold_sync = Arc::clone(&api.hold_sync_update);
+        let (tx, rx) = mpsc::channel();
+        api.next_subscription.lock().unwrap().replace(rx);
+        let mut connection = WebSocketSessionConnection::new(api);
+
+        let sync_resp = connection.handle_message(ClientMessage {
+            id: Some(json!("sync-init")),
+            request: ClientRequest::SyncTerminal {
+                request: SyncTerminalRequest {
+                    session_id: SessionId::new("session-1").unwrap(),
+                    client_id: ClientId::new("client-1").unwrap(),
+                    mode: AttachMode::Observer,
+                    size: None,
+                    resize_pty: false,
+                    restore_if_exited: false,
+                    subscribe: true,
+                    known_frame_seq: 0,
+                },
+            },
+        });
+        assert!(matches!(
+            sync_resp,
+            ServerMessage::Response {
+                result: ServerResult::SyncTerminal { .. },
+                ..
+            }
+        ));
+
+        *hold_sync.lock().unwrap() = true;
+        *terminal_seqno.lock().unwrap() = 2;
+        tx.send(test_output_event(1)).unwrap();
+        assert!(connection.drain_events().is_empty());
+
+        tx.send(SessionEventEnvelope {
+            event_seq: 2,
+            event: SessionEvent::Exited {
+                session_id: SessionId::new("session-1").unwrap(),
+                completed: triage_core::session::CompletedSession {
+                    output_seq: 2,
+                    bytes_logged: 16,
+                    visible_rows: Vec::new(),
+                },
+            },
+        })
+        .unwrap();
+
+        let drained = connection.drain_events();
+        assert!(
+            drained.iter().any(|msg| matches!(
+                msg,
+                ServerMessage::Event {
+                    envelope: SessionEventEnvelope {
+                        event: SessionEvent::TerminalSync { .. },
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "expected forced TerminalSync frame before Exited, got {drained:?}"
+        );
+    }
+
+    #[test]
+    fn restore_if_exited_revival_drops_stale_exit_even_before_old_channel_disconnects() {
+        let api = FakeSessionApi::default();
+        let exited_flag = Arc::clone(&api.exited_snapshot);
+        let terminal_seqno = Arc::clone(&api.terminal_seqno);
+        let next_sub = Arc::clone(&api.next_subscription);
+        let (tx_old, rx_old) = mpsc::channel();
+        next_sub.lock().unwrap().replace(rx_old);
+        let mut connection = WebSocketSessionConnection::new(api);
+
+        let sid = SessionId::new("session-1").unwrap();
+        let cid = ClientId::new("client-1").unwrap();
+        let init_resp = connection.handle_message(ClientMessage {
+            id: Some(json!("sync-1")),
+            request: ClientRequest::SyncTerminal {
+                request: SyncTerminalRequest {
+                    session_id: sid.clone(),
+                    client_id: cid.clone(),
+                    mode: AttachMode::Observer,
+                    size: None,
+                    resize_pty: false,
+                    restore_if_exited: false,
+                    subscribe: true,
+                    known_frame_seq: 0,
+                },
+            },
+        });
+        let sub_id = match init_resp {
+            ServerMessage::Response {
+                result: ServerResult::SyncTerminal { response },
+                ..
+            } => response.subscription_id.unwrap(),
+            other => panic!("unexpected response: {other:?}"),
+        };
+
+        // Mark session exited and queue a stale Exited event without dropping tx_old.
+        *exited_flag.lock().unwrap() = true;
+        tx_old
+            .send(SessionEventEnvelope {
+                event_seq: 2,
+                event: SessionEvent::Exited {
+                    session_id: sid.clone(),
+                    completed: triage_core::session::CompletedSession {
+                        output_seq: 2,
+                        bytes_logged: 16,
+                        visible_rows: Vec::new(),
+                    },
+                },
+            })
+            .unwrap();
+
+        let (tx_new, rx_new) = mpsc::channel();
+        next_sub.lock().unwrap().replace(rx_new);
+        let restore_resp = connection.handle_message(ClientMessage {
+            id: Some(json!("sync-2")),
+            request: ClientRequest::SyncTerminal {
+                request: SyncTerminalRequest {
+                    session_id: sid,
+                    client_id: cid,
+                    mode: AttachMode::Observer,
+                    size: None,
+                    resize_pty: false,
+                    restore_if_exited: true,
+                    subscribe: true,
+                    known_frame_seq: 1,
+                },
+            },
+        });
+        assert!(matches!(
+            restore_resp,
+            ServerMessage::Response {
+                result: ServerResult::SyncTerminal { ref response },
+                ..
+            } if response.subscription_id.as_deref() == Some(sub_id.as_str()) && !response.snapshot.exited
+        ));
+
+        let pending_after_restore = connection.drain_events();
+        assert!(
+            !pending_after_restore.iter().any(|msg| matches!(
+                msg,
+                ServerMessage::Event {
+                    envelope: SessionEventEnvelope {
+                        event: SessionEvent::Exited { .. },
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "stale Exited event must not leak after revival: {pending_after_restore:?}"
+        );
+
+        // Fresh receiver delivers live events on the retained subscription.
+        *terminal_seqno.lock().unwrap() = 2;
+        tx_new.send(test_output_event(5)).unwrap();
+        let live_drain = connection.drain_events();
+        assert!(
+            live_drain.iter().any(|msg| matches!(
+                msg,
+                ServerMessage::Event {
+                    subscription_id,
+                    envelope: SessionEventEnvelope {
+                        event: SessionEvent::TerminalSync { .. },
+                        ..
+                    },
+                } if subscription_id.as_str() == sub_id
+            )),
+            "expected live TerminalSync on revived receiver, got {live_drain:?}"
+        );
+        drop(tx_old);
     }
 }

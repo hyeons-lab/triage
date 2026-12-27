@@ -134,7 +134,6 @@ pub fn is_read_only_tool(raw: &str) -> bool {
         "agent",
         "swarm",
         "workflow",
-        "run_workflow",
         "subagent_handback",
         "monitor",
         "schedule_wakeup",
@@ -143,21 +142,18 @@ pub fn is_read_only_tool(raw: &str) -> bool {
         "read_notifications",
         "list_resources",
         "read_resource",
-        // Triage MCP read and coordination tools (matched after mcp__triage__ stripping).
+        // Triage MCP read-only tools (matched after mcp__triage__ stripping).
         "chat_identity",
         "chat_channels",
         "chat_read",
         "chat_wait",
         "chat_search",
-        "chat_send",
-        "chat_signal",
         "list_sessions",
         "snapshot_session",
         "styled_rows",
         "receive_session_messages",
         "wait_for_session_message",
         "wait_for_sessions",
-        "ack_session_messages",
         "list_templates",
         "list_hosts",
         "list_worker_profiles",
@@ -165,6 +161,13 @@ pub fn is_read_only_tool(raw: &str) -> bool {
         "get_worker_group",
     ];
     tool_list_matches(name, READ_ONLY_TOOLS)
+}
+
+/// True if `tool_name` is a safe inter-agent coordination tool in Triage MCP.
+pub fn is_coordination_tool(raw: &str) -> bool {
+    let name = normalize_tool_name(raw);
+    const COORDINATION_TOOLS: &[&str] = &["chat_send", "chat_signal", "ack_session_messages"];
+    tool_list_matches(name, COORDINATION_TOOLS)
 }
 
 /// True if `tool_name` is an editing or writing tool.
@@ -386,7 +389,6 @@ pub const BUILTIN_ALLOW_COMMANDS: &[&str] = &[
     "gh workflow list",
     "gh secret list",
     "gh auth status",
-    "gh auth token",
     "gh auth setup-git",
     "gh stack view",
     "gh --version",
@@ -684,23 +686,26 @@ impl JudgeRules {
     pub fn evaluate(&self, request: &JudgeRequest) -> Option<JudgeVerdict> {
         let tool_name = request.tool_name.trim();
 
-        // 1. Read-only inspection tools (when not carrying an active mutation command).
-        if is_read_only_tool(tool_name)
-            && (request.command_line.is_none()
-                || matches!(
-                    request.command_line.as_deref().map(str::trim),
-                    Some("list" | "status" | "")
-                ))
+        // 1. Read-only inspection and coordination tools (when not carrying an active mutation command).
+        let trimmed_cmd = request.command_line.as_deref().map(str::trim);
+        if (is_read_only_tool(tool_name) || is_coordination_tool(tool_name))
+            && (trimmed_cmd.is_none() || matches!(trimmed_cmd, Some("list" | "status" | "")))
         {
             if let Some(secret) = check_target_credential_path(request) {
                 return Some(JudgeVerdict::fallback(format!(
                     "requires manual approval for credential path: {secret}"
                 )));
             }
+            let reason = if is_coordination_tool(tool_name) {
+                format!("triage coordination tool: {tool_name}")
+            } else {
+                format!("read-only tool call: {tool_name}")
+            };
             return Some(JudgeVerdict {
                 decision: JudgeDecision::Allow,
                 source: JudgeSource::AllowRule,
-                reason: format!("read-only tool call: {tool_name}"),
+                reason,
+                unjudged_tool: false,
             });
         }
 
@@ -715,14 +720,13 @@ impl JudgeRules {
                 decision: JudgeDecision::Allow,
                 source: JudgeSource::AllowRule,
                 reason: format!("edit tool call: {tool_name}"),
+                unjudged_tool: false,
             });
         }
 
         // 3. Command execution tools.
         if !is_command_tool(tool_name) {
-            return Some(JudgeVerdict::fallback(format!(
-                "tool {tool_name} is not judged"
-            )));
+            return Some(JudgeVerdict::unjudged_tool(tool_name));
         }
 
         let command = request.command_line.as_deref().unwrap_or("").trim();
@@ -862,6 +866,7 @@ impl JudgeRules {
                         decision: JudgeDecision::Allow,
                         source: JudgeSource::AllowRule,
                         reason: summary,
+                        unjudged_tool: false,
                     });
                 }
             }
@@ -1113,7 +1118,6 @@ impl JudgeRules {
             }
             "auth" => match sub_action {
                 Some("status") => Some("gh auth status"),
-                Some("token") => Some("gh auth token"),
                 Some("setup-git") => Some("gh auth setup-git"),
                 _ => None,
             },
@@ -1930,80 +1934,348 @@ pub fn strip_null_redirections(command: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(result)
 }
 
-pub fn extract_command_substitutions(command: &str) -> Option<Vec<&str>> {
-    let mut substitutions = Vec::new();
+const MAX_SUBST_RECURSION_DEPTH: usize = 32;
+
+struct HeredocSpec {
+    delimiter: String,
+    quoted: bool,
+    strip_tabs: bool,
+}
+
+fn is_heredoc_boundary_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'<' | b'>' | b')' | b'}'
+    )
+}
+
+fn parse_heredoc_start(command: &str, i: usize) -> Option<(HeredocSpec, usize)> {
+    let bytes = command.as_bytes();
+    if i + 1 >= bytes.len()
+        || bytes[i] != b'<'
+        || bytes[i + 1] != b'<'
+        || bytes.get(i + 2) == Some(&b'<')
+        || (i > 0 && bytes[i - 1] == b'<')
+    {
+        return None;
+    }
+    let mut d_start = i + 2;
+    let strip_tabs = d_start < bytes.len() && bytes[d_start] == b'-';
+    if strip_tabs {
+        d_start += 1;
+    }
+    while d_start < bytes.len() && (bytes[d_start] == b' ' || bytes[d_start] == b'\t') {
+        d_start += 1;
+    }
+    if d_start >= bytes.len() {
+        return None;
+    }
+    let first = bytes[d_start];
+    let (spec, next_pos) = if first == b'\'' || first == b'"' {
+        let q_start = d_start + 1;
+        let mut d_end = q_start;
+        while d_end < bytes.len() && bytes[d_end] != first {
+            d_end += 1;
+        }
+        if d_end >= bytes.len() || d_end == q_start {
+            return None;
+        }
+        (
+            HeredocSpec {
+                delimiter: command[q_start..d_end].to_string(),
+                quoted: true,
+                strip_tabs,
+            },
+            d_end + 1,
+        )
+    } else {
+        let quoted = first == b'\\';
+        let word_start = if quoted { d_start + 1 } else { d_start };
+        let mut d_end = word_start;
+        while d_end < bytes.len()
+            && (bytes[d_end].is_ascii_alphanumeric()
+                || bytes[d_end] == b'_'
+                || bytes[d_end] == b'-')
+        {
+            d_end += 1;
+        }
+        if d_end == word_start {
+            return None;
+        }
+        (
+            HeredocSpec {
+                delimiter: command[word_start..d_end].to_string(),
+                quoted,
+                strip_tabs,
+            },
+            d_end,
+        )
+    };
+    if next_pos < bytes.len() && !is_heredoc_boundary_byte(bytes[next_pos]) {
+        return None;
+    }
+    Some((spec, next_pos))
+}
+
+fn advance_past_newline(bytes: &[u8], pos: usize) -> usize {
+    if bytes[pos] == b'\r' && pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
+        pos + 2
+    } else {
+        pos + 1
+    }
+}
+
+fn match_heredoc_delimiter_line(
+    command: &str,
+    newline_pos: usize,
+    spec: &HeredocSpec,
+) -> Option<usize> {
+    let bytes = command.as_bytes();
+    let next_line_start = advance_past_newline(bytes, newline_pos);
+    let line_rest = &command[next_line_start..];
+    let line_end = line_rest.find(['\n', '\r']).unwrap_or(line_rest.len());
+    let raw_line = &line_rest[..line_end];
+    let candidate = if spec.strip_tabs {
+        raw_line.trim_start_matches('\t')
+    } else {
+        raw_line
+    };
+    if candidate == spec.delimiter.as_str() {
+        Some(next_line_start + line_end)
+    } else {
+        None
+    }
+}
+
+fn find_command_substitution_end(command: &str, start: usize, recursion: usize) -> Option<usize> {
+    if recursion >= MAX_SUBST_RECURSION_DEPTH {
+        return None;
+    }
+    let bytes = command.as_bytes();
+    let mut j = start;
+    let mut depth = 1usize;
+    let mut inner_in_single = false;
+    let mut inner_in_double = false;
+    let mut inner_escaped = false;
+    let mut pending_heredoc: Option<HeredocSpec> = None;
+    let mut in_heredoc_body = false;
+
+    while j < bytes.len() {
+        let b = bytes[j];
+        if in_heredoc_body {
+            if let Some(ref spec) = pending_heredoc {
+                if b == b'\n' || b == b'\r' {
+                    inner_escaped = false;
+                    if let Some(end_pos) = match_heredoc_delimiter_line(command, j, spec) {
+                        pending_heredoc = None;
+                        in_heredoc_body = false;
+                        j = end_pos;
+                        continue;
+                    }
+                    j = advance_past_newline(bytes, j);
+                    continue;
+                }
+                if !spec.quoted {
+                    if inner_escaped {
+                        inner_escaped = false;
+                        j += 1;
+                        continue;
+                    }
+                    if b == b'\\' {
+                        inner_escaped = true;
+                        j += 1;
+                        continue;
+                    }
+                    if b == b'`' {
+                        return None;
+                    }
+                    if b == b'$' && j + 1 < bytes.len() && bytes[j + 1] == b'(' {
+                        let nested_close =
+                            find_command_substitution_end(command, j + 2, recursion + 1)?;
+                        j = nested_close + 1;
+                        continue;
+                    }
+                }
+            }
+            j += 1;
+            continue;
+        }
+
+        if inner_escaped {
+            inner_escaped = false;
+            j += 1;
+            continue;
+        }
+        if b == b'\\' && !inner_in_single {
+            inner_escaped = true;
+            j += 1;
+            continue;
+        }
+        if b == b'\'' && !inner_in_double {
+            inner_in_single = !inner_in_single;
+            j += 1;
+            continue;
+        }
+        if b == b'"' && !inner_in_single {
+            inner_in_double = !inner_in_double;
+            j += 1;
+            continue;
+        }
+        if !inner_in_single && b == b'$' && j + 1 < bytes.len() && bytes[j + 1] == b'(' {
+            let nested_close = find_command_substitution_end(command, j + 2, recursion + 1)?;
+            j = nested_close + 1;
+            continue;
+        }
+        if !inner_in_single && !inner_in_double {
+            if bytes.get(j..j + 3) == Some(b"<<<") {
+                j += 3;
+                continue;
+            }
+            if pending_heredoc.is_none()
+                && let Some((spec, next)) = parse_heredoc_start(command, j)
+            {
+                pending_heredoc = Some(spec);
+                j = next;
+                continue;
+            }
+            if let Some(ref spec) = pending_heredoc
+                && (b == b'\n' || b == b'\r')
+            {
+                if let Some(end_pos) = match_heredoc_delimiter_line(command, j, spec) {
+                    pending_heredoc = None;
+                    j = end_pos;
+                } else {
+                    in_heredoc_body = true;
+                    j = advance_past_newline(bytes, j);
+                }
+                continue;
+            }
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_command_substitution_spans(command: &str) -> Option<Vec<(usize, usize)>> {
+    let mut spans = Vec::new();
     let bytes = command.as_bytes();
     let mut i = 0;
     let mut in_single_quote = false;
+    let mut in_double_quote = false;
     let mut escaped = false;
+    let mut pending_heredoc: Option<HeredocSpec> = None;
+    let mut in_heredoc_body = false;
 
     while i < bytes.len() {
+        let b = bytes[i];
+        if in_heredoc_body {
+            if let Some(ref spec) = pending_heredoc {
+                if b == b'\n' || b == b'\r' {
+                    escaped = false;
+                    if let Some(end_pos) = match_heredoc_delimiter_line(command, i, spec) {
+                        pending_heredoc = None;
+                        in_heredoc_body = false;
+                        i = end_pos;
+                        continue;
+                    }
+                    i = advance_past_newline(bytes, i);
+                    continue;
+                }
+                if !spec.quoted {
+                    if escaped {
+                        escaped = false;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'\\' {
+                        escaped = true;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                        let close = find_command_substitution_end(command, i + 2, 0)?;
+                        spans.push((i, close));
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+
         if escaped {
             escaped = false;
             i += 1;
             continue;
         }
-        if bytes[i] == b'\\' && !in_single_quote {
+        if b == b'\\' && !in_single_quote {
             escaped = true;
             i += 1;
             continue;
         }
-        if bytes[i] == b'\'' {
+        if b == b'\'' && !in_double_quote {
             in_single_quote = !in_single_quote;
             i += 1;
             continue;
         }
-        if !in_single_quote && i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'(' {
-            let start = i + 2;
-            let mut depth = 1;
-            let mut j = start;
-            let mut inner_in_single = false;
-            let mut inner_in_double = false;
-            let mut inner_escaped = false;
-            while j < bytes.len() && depth > 0 {
-                if inner_escaped {
-                    inner_escaped = false;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'\\' && !inner_in_single {
-                    inner_escaped = true;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'\'' && !inner_in_double {
-                    inner_in_single = !inner_in_single;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'"' && !inner_in_single {
-                    inner_in_double = !inner_in_double;
-                    j += 1;
-                    continue;
-                }
-                if !inner_in_single && !inner_in_double {
-                    if bytes[j] == b'(' {
-                        depth += 1;
-                    } else if bytes[j] == b')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                j += 1;
-            }
-            if depth == 0 {
-                substitutions.push(command[start..j].trim());
-                i = j + 1;
+        if b == b'"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+            i += 1;
+            continue;
+        }
+        if !in_single_quote && !in_double_quote {
+            if bytes.get(i..i + 3) == Some(b"<<<") {
+                i += 3;
                 continue;
-            } else {
-                return None;
             }
+            if pending_heredoc.is_none()
+                && let Some((spec, next)) = parse_heredoc_start(command, i)
+            {
+                pending_heredoc = Some(spec);
+                i = next;
+                continue;
+            }
+            if let Some(ref spec) = pending_heredoc
+                && (b == b'\n' || b == b'\r')
+            {
+                if let Some(end_pos) = match_heredoc_delimiter_line(command, i, spec) {
+                    pending_heredoc = None;
+                    i = end_pos;
+                } else {
+                    in_heredoc_body = true;
+                    i = advance_past_newline(bytes, i);
+                }
+                continue;
+            }
+        }
+        if !in_single_quote && b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let close = find_command_substitution_end(command, i + 2, 0)?;
+            spans.push((i, close));
+            i = close + 1;
+            continue;
         }
         i += 1;
     }
-    Some(substitutions)
+    Some(spans)
+}
+
+pub fn extract_command_substitutions(command: &str) -> Option<Vec<&str>> {
+    let spans = find_command_substitution_spans(command)?;
+    Some(
+        spans
+            .into_iter()
+            .map(|(open, close)| command[open + 2..close].trim())
+            .collect(),
+    )
 }
 
 /// Placeholder `sanitize_command_substitutions` substitutes for each `$(...)`
@@ -2011,78 +2283,18 @@ pub fn extract_command_substitutions(command: &str) -> Option<Vec<&str>> {
 pub const SUBST_PLACEHOLDER: &str = "_subst_";
 
 pub fn sanitize_command_substitutions(command: &str) -> String {
+    let Some(spans) = find_command_substitution_spans(command) else {
+        return command.to_string();
+    };
+    if spans.is_empty() {
+        return command.to_string();
+    }
     let mut result = String::with_capacity(command.len());
-    let bytes = command.as_bytes();
-    let mut i = 0;
     let mut last_end = 0;
-    let mut in_single_quote = false;
-    let mut escaped = false;
-
-    while i < bytes.len() {
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'\\' && !in_single_quote {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            in_single_quote = !in_single_quote;
-            i += 1;
-            continue;
-        }
-        if !in_single_quote && i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'(' {
-            let start = i + 2;
-            let mut depth = 1;
-            let mut j = start;
-            let mut inner_in_single = false;
-            let mut inner_in_double = false;
-            let mut inner_escaped = false;
-            while j < bytes.len() && depth > 0 {
-                if inner_escaped {
-                    inner_escaped = false;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'\\' && !inner_in_single {
-                    inner_escaped = true;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'\'' && !inner_in_double {
-                    inner_in_single = !inner_in_single;
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'"' && !inner_in_single {
-                    inner_in_double = !inner_in_double;
-                    j += 1;
-                    continue;
-                }
-                if !inner_in_single && !inner_in_double {
-                    if bytes[j] == b'(' {
-                        depth += 1;
-                    } else if bytes[j] == b')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                j += 1;
-            }
-            if depth == 0 {
-                result.push_str(&command[last_end..i]);
-                result.push_str(SUBST_PLACEHOLDER);
-                i = j + 1;
-                last_end = i;
-                continue;
-            }
-        }
-        i += 1;
+    for (open, close) in spans {
+        result.push_str(&command[last_end..open]);
+        result.push_str(SUBST_PLACEHOLDER);
+        last_end = close + 1;
     }
     result.push_str(&command[last_end..]);
     result
@@ -2092,30 +2304,39 @@ pub fn has_complex_shell_metacharacters(command: &str) -> bool {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
-    let mut heredoc_delimiter: Option<String> = None;
+    let mut pending_heredoc: Option<HeredocSpec> = None;
     let mut in_heredoc_body = false;
     let bytes = command.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
         if in_heredoc_body {
-            if let Some(ref delim) = heredoc_delimiter
-                && (b == b'\n' || b == b'\r')
-            {
-                let next_line_start = if b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n'
-                {
-                    i + 2
-                } else {
-                    i + 1
-                };
-                let line_rest = &command[next_line_start..];
-                let line_end = line_rest.find(['\n', '\r']).unwrap_or(line_rest.len());
-                let line = line_rest[..line_end].trim();
-                if line == delim.as_str() {
-                    heredoc_delimiter = None;
-                    in_heredoc_body = false;
-                    i = next_line_start + line_end;
+            if let Some(ref spec) = pending_heredoc {
+                if b == b'\n' || b == b'\r' {
+                    escaped = false;
+                    if let Some(end_pos) = match_heredoc_delimiter_line(command, i, spec) {
+                        pending_heredoc = None;
+                        in_heredoc_body = false;
+                        i = end_pos;
+                        continue;
+                    }
+                    i = advance_past_newline(bytes, i);
                     continue;
+                }
+                if !spec.quoted {
+                    if escaped {
+                        escaped = false;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'\\' {
+                        escaped = true;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'`' || (b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(') {
+                        return true;
+                    }
                 }
             }
             i += 1;
@@ -2150,63 +2371,43 @@ pub fn has_complex_shell_metacharacters(command: &str) -> bool {
             if (b == b'<' || b == b'>') && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
                 return true;
             }
-            // Check for heredoc start `<<` outside of heredoc body
-            if heredoc_delimiter.is_none()
-                && b == b'<'
+            if bytes.get(i..i + 3) == Some(b"<<<") {
+                i += 3;
+                continue;
+            }
+            if b == b'<'
                 && i + 1 < bytes.len()
                 && bytes[i + 1] == b'<'
                 && (i + 2 >= bytes.len() || bytes[i + 2] != b'<')
             {
-                let mut d_start = i + 2;
-                if d_start < bytes.len() && bytes[d_start] == b'-' {
-                    d_start += 1;
+                if pending_heredoc.is_some() {
+                    return true;
                 }
-                while d_start < bytes.len() && (bytes[d_start] == b' ' || bytes[d_start] == b'\t') {
-                    d_start += 1;
+                if let Some((spec, next)) = parse_heredoc_start(command, i) {
+                    pending_heredoc = Some(spec);
+                    i = next;
+                    continue;
                 }
-                let mut d_end = d_start;
-                if d_start < bytes.len() {
-                    let first_char = bytes[d_start];
-                    if first_char == b'\'' || first_char == b'"' {
-                        d_start += 1;
-                        d_end = d_start;
-                        while d_end < bytes.len() && bytes[d_end] != first_char {
-                            d_end += 1;
-                        }
-                        if d_end < bytes.len() {
-                            let delim = &command[d_start..d_end];
-                            if !delim.is_empty() {
-                                heredoc_delimiter = Some(delim.to_string());
-                            }
-                            i = d_end + 1;
-                            continue;
-                        }
-                    } else {
-                        while d_end < bytes.len()
-                            && (bytes[d_end].is_ascii_alphanumeric() || bytes[d_end] == b'_')
-                        {
-                            d_end += 1;
-                        }
-                        if d_end > d_start {
-                            let delim = &command[d_start..d_end];
-                            heredoc_delimiter = Some(delim.to_string());
-                            i = d_end;
-                            continue;
-                        }
-                    }
-                }
+                return true;
             }
 
-            if heredoc_delimiter.is_some() && (b == b'\n' || b == b'\r') {
-                in_heredoc_body = true;
-                i += 1;
+            if let Some(ref spec) = pending_heredoc
+                && (b == b'\n' || b == b'\r')
+            {
+                if let Some(end_pos) = match_heredoc_delimiter_line(command, i, spec) {
+                    pending_heredoc = None;
+                    i = end_pos;
+                } else {
+                    in_heredoc_body = true;
+                    i = advance_past_newline(bytes, i);
+                }
                 continue;
             }
         }
 
         i += 1;
     }
-    in_single || in_double || escaped
+    in_single || in_double || escaped || in_heredoc_body || pending_heredoc.is_some()
 }
 
 pub fn is_shell_syntax_segment(tokens: &[&str]) -> bool {
@@ -2243,7 +2444,7 @@ pub fn pipeline_and_chain_segments(command: &str) -> Vec<&str> {
     let mut in_single_quote = false;
     let mut in_double_quote = false;
     let mut escaped = false;
-    let mut heredoc_delimiter: Option<String> = None;
+    let mut pending_heredoc: Option<HeredocSpec> = None;
     let mut in_heredoc_body = false;
 
     let bytes = command.as_bytes();
@@ -2251,24 +2452,17 @@ pub fn pipeline_and_chain_segments(command: &str) -> Vec<&str> {
     while i < bytes.len() {
         let b = bytes[i];
         if in_heredoc_body {
-            if let Some(ref delim) = heredoc_delimiter
+            if let Some(ref spec) = pending_heredoc
                 && (b == b'\n' || b == b'\r')
             {
-                let next_line_start = if b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n'
-                {
-                    i + 2
-                } else {
-                    i + 1
-                };
-                let line_rest = &command[next_line_start..];
-                let line_end = line_rest.find(['\n', '\r']).unwrap_or(line_rest.len());
-                let line = line_rest[..line_end].trim();
-                if line == delim.as_str() {
-                    heredoc_delimiter = None;
+                if let Some(end_pos) = match_heredoc_delimiter_line(command, i, spec) {
+                    pending_heredoc = None;
                     in_heredoc_body = false;
-                    i = next_line_start + line_end;
+                    i = end_pos;
                     continue;
                 }
+                i = advance_past_newline(bytes, i);
+                continue;
             }
             i += 1;
             continue;
@@ -2296,58 +2490,28 @@ pub fn pipeline_and_chain_segments(command: &str) -> Vec<&str> {
         }
 
         if !in_single_quote && !in_double_quote {
-            // Check for heredoc start `<<` outside of heredoc body
-            if !in_heredoc_body
-                && heredoc_delimiter.is_none()
-                && b == b'<'
-                && i + 1 < bytes.len()
-                && bytes[i + 1] == b'<'
-                && (i + 2 >= bytes.len() || bytes[i + 2] != b'<')
+            if bytes.get(i..i + 3) == Some(b"<<<") {
+                i += 3;
+                continue;
+            }
+            if pending_heredoc.is_none()
+                && let Some((spec, next)) = parse_heredoc_start(command, i)
             {
-                let mut d_start = i + 2;
-                if d_start < bytes.len() && bytes[d_start] == b'-' {
-                    d_start += 1;
-                }
-                while d_start < bytes.len() && (bytes[d_start] == b' ' || bytes[d_start] == b'\t') {
-                    d_start += 1;
-                }
-                let mut d_end = d_start;
-                if d_start < bytes.len() {
-                    let first_char = bytes[d_start];
-                    if first_char == b'\'' || first_char == b'"' {
-                        d_start += 1;
-                        d_end = d_start;
-                        while d_end < bytes.len() && bytes[d_end] != first_char {
-                            d_end += 1;
-                        }
-                        if d_end < bytes.len() {
-                            let delim = &command[d_start..d_end];
-                            if !delim.is_empty() {
-                                heredoc_delimiter = Some(delim.to_string());
-                            }
-                            i = d_end + 1;
-                            continue;
-                        }
-                    } else {
-                        while d_end < bytes.len()
-                            && (bytes[d_end].is_ascii_alphanumeric() || bytes[d_end] == b'_')
-                        {
-                            d_end += 1;
-                        }
-                        if d_end > d_start {
-                            let delim = &command[d_start..d_end];
-                            heredoc_delimiter = Some(delim.to_string());
-                            i = d_end;
-                            continue;
-                        }
-                    }
-                }
+                pending_heredoc = Some(spec);
+                i = next;
+                continue;
             }
 
-            // Check if upcoming line enters the heredoc body
-            if heredoc_delimiter.is_some() && (b == b'\n' || b == b'\r') {
-                in_heredoc_body = true;
-                i += 1;
+            if let Some(ref spec) = pending_heredoc
+                && (b == b'\n' || b == b'\r')
+            {
+                if let Some(end_pos) = match_heredoc_delimiter_line(command, i, spec) {
+                    pending_heredoc = None;
+                    i = end_pos;
+                } else {
+                    in_heredoc_body = true;
+                    i = advance_past_newline(bytes, i);
+                }
                 continue;
             }
 
@@ -3075,32 +3239,36 @@ pub fn has_disqualifying_argument(tokens: &[&str]) -> bool {
         {
             return true;
         }
-        matches!(
-            prog_lower.as_str(),
-            "get-content"
-                | "get-childitem"
-                | "get-item"
-                | "get-itemproperty"
-                | "test-path"
-                | "resolve-path"
-                | "get-acl"
-                | "dir"
-        ) && arguments.iter().any(|arg| {
-            let trimmed = arg.trim_matches(['"', '\'']);
-            let value = if trimmed.starts_with('-') {
-                trimmed
-                    .split_once(':')
-                    .map_or(trimmed, |(_, v)| v.trim_matches(['"', '\'']))
-            } else {
-                trimmed
-            };
-            let lower = value.to_ascii_lowercase();
-            lower.starts_with("env:")
-                || lower.starts_with("variable:")
-                || lower.starts_with("cert:")
-                || lower.starts_with("hkcu:")
-                || lower.starts_with("hklm:")
-        })
+        BUILTIN_POWERSHELL_ALLOW_COMMANDS
+            .iter()
+            .any(|cmd| cmd.eq_ignore_ascii_case(&prog_lower))
+            && arguments.iter().any(|arg| {
+                let trimmed = arg.trim_matches(['"', '\'']);
+                let value = if trimmed.starts_with('-') {
+                    trimmed
+                        .split_once(':')
+                        .map_or(trimmed, |(_, v)| v.trim_matches(['"', '\'']))
+                } else {
+                    trimmed
+                };
+                let lower = value.to_ascii_lowercase();
+                let has_sensitive_drive = [
+                    "env:",
+                    "variable:",
+                    "cert:",
+                    "hkcu:",
+                    "hklm:",
+                    "function:",
+                    "alias:",
+                    "wsman:",
+                ]
+                .iter()
+                .any(|prefix| lower.starts_with(prefix));
+                let has_provider_qualified = lower
+                    .split_once("::")
+                    .is_some_and(|(ns, _)| !ns.is_empty() && !ns.contains('/'));
+                has_sensitive_drive || has_provider_qualified
+            })
     };
 
     has_flag()
@@ -5025,11 +5193,12 @@ mod tests {
             evaluate_cmd("git push --force-if-includes origin main").map(|v| v.decision),
             Some(JudgeDecision::Allow)
         );
-        assert_eq!(
+        assert_ne!(
             evaluate_cmd("git -c credential.helper= push https://x-access-token:$(gh auth token)@github.com/Liquid4All/liquid-agent-mobile.git feat/mobile-demos-brain-routing --force-with-lease")
                 .map(|v| v.decision),
             Some(JudgeDecision::Allow)
         );
+        assert_eq!(evaluate_cmd("gh auth token"), None);
         assert_ne!(
             evaluate_cmd("git push origin main --force").map(|v| v.decision),
             Some(JudgeDecision::Allow)
@@ -5671,5 +5840,149 @@ mod tests {
                 "expected unjudged fallback verdict for {unknown}, got {verdict:?}"
             );
         }
+    }
+
+    #[test]
+    fn command_substitution_heredoc_handling() {
+        let gh_cmd = "gh pr edit 304 --body \"$(cat <<'EOF'\ncera's `wgpu` shader\nEOF\n)\"";
+        let subs = extract_command_substitutions(gh_cmd)
+            .expect("quoted heredoc with odd apostrophe must close cleanly");
+        assert_eq!(subs, vec!["cat <<'EOF'\ncera's `wgpu` shader\nEOF"]);
+        assert_ne!(
+            evaluate_cmd(gh_cmd).map(|v| v.reason),
+            Some("unmatched shell command substitution".to_string())
+        );
+
+        let allow_heredoc = "echo \"$(cat <<'EOF'\ndon't break (unclosed paren\nEOF\n)\"";
+        assert_eq!(
+            evaluate_cmd(allow_heredoc).map(|v| v.decision),
+            Some(JudgeDecision::Allow)
+        );
+        assert_eq!(
+            sanitize_command_substitutions(allow_heredoc),
+            "echo \"_subst_\""
+        );
+
+        let unquoted_malicious = "echo \"$(cat <<EOF\n$(rm -rf /)\nEOF\n)\"";
+        assert_ne!(
+            evaluate_cmd(unquoted_malicious).map(|v| v.decision),
+            Some(JudgeDecision::Allow)
+        );
+
+        let quoted_literal_subst = "cat <<'EOF'\n$(rm -rf /)\nEOF";
+        assert_eq!(
+            extract_command_substitutions(quoted_literal_subst),
+            Some(vec![])
+        );
+
+        assert_eq!(
+            extract_command_substitutions("echo \"don't\" && echo \"$(pwd)\""),
+            Some(vec!["pwd"])
+        );
+        assert_eq!(extract_command_substitutions("echo \"$(pwd"), None);
+        assert_eq!(
+            evaluate_cmd("echo \"$(pwd").map(|v| v.reason),
+            Some("unmatched shell command substitution".to_string())
+        );
+        assert_eq!(
+            extract_command_substitutions("echo \"$(echo \"$(echo \"don't\")\")\""),
+            Some(vec!["echo \"$(echo \"don't\")\""])
+        );
+        assert_eq!(
+            extract_command_substitutions("echo \"$(cat <<'EOF'\n$(rm -rf /)\nEOF\n)\""),
+            Some(vec!["cat <<'EOF'\n$(rm -rf /)\nEOF"])
+        );
+    }
+
+    #[test]
+    fn heredoc_metachar_and_tool_boundary_regression_guards() {
+        // Malformed delimiter or space-indented closing delimiter must fail closed.
+        assert!(has_complex_shell_metacharacters("cat <<'EOF'1\nEOF\n"));
+        assert!(has_complex_shell_metacharacters("cat <<EOF\n  EOF\n"));
+        assert!(has_complex_shell_metacharacters("cat <<EOF\nunterminated"));
+        assert!(has_complex_shell_metacharacters("cat <<EOF\n`id`\nEOF"));
+        assert!(!has_complex_shell_metacharacters("cat <<EOF\nEOF"));
+        assert!(!has_complex_shell_metacharacters("cat <<'EOF'\n`id`\nEOF"));
+
+        assert_eq!(evaluate_cmd("cat <<EOF\nhello\n  EOF\n"), None);
+        assert_eq!(evaluate_cmd("cat <<EOF\n`id`\nEOF"), None);
+        assert_eq!(
+            evaluate_cmd("echo \"$(cat <<EOF\n`id`\nEOF\n)\"").map(|v| v.reason),
+            Some("unmatched shell command substitution".to_string())
+        );
+
+        // Bash here-strings (`<<<`) must not slip into `<< 'EOF'` on the 2nd `<`.
+        assert!(has_complex_shell_metacharacters("cat <<< 'EOF'\n`id`\nEOF"));
+        assert_eq!(evaluate_cmd("cat <<< 'EOF'\n`id`\nEOF"), None);
+        assert_eq!(
+            evaluate_cmd("cat <<< 'EOF'\n$(id)\nEOF").map(|v| v.decision),
+            None
+        );
+        assert_eq!(
+            extract_command_substitutions("cat <<< 'EOF'\n$(id)\nEOF"),
+            Some(vec!["id"])
+        );
+
+        // Empty, backslash-quoted, <<- tab-indented, and hyphenated heredoc delimiters.
+        assert!(!has_complex_shell_metacharacters("cat <<EOF\nEOF"));
+        assert!(!has_complex_shell_metacharacters("cat <<'EOF'\nEOF"));
+        assert!(!has_complex_shell_metacharacters("cat <<\\EOF\n`id`\nEOF"));
+        assert!(!has_complex_shell_metacharacters(
+            "cat <<-EOF\n\thello\n\tEOF"
+        ));
+        assert!(!has_complex_shell_metacharacters(
+            "cat <<'END-MARKER'\n$(id)\nEND-MARKER"
+        ));
+        assert_eq!(
+            extract_command_substitutions("cat <<\\EOF\n$(rm -rf /)\nEOF"),
+            Some(vec![])
+        );
+        assert_eq!(
+            extract_command_substitutions("cat <<'END-MARKER'\n$(rm -rf /)\nEND-MARKER"),
+            Some(vec![])
+        );
+        assert_eq!(
+            extract_command_substitutions("cat <<-EOF\n\t$(pwd)\n\tEOF"),
+            Some(vec!["pwd"])
+        );
+        assert_eq!(
+            sanitize_command_substitutions(
+                "echo \"$(cat <<'END-MARKER'\ndon't fail\nEND-MARKER\n)\""
+            ),
+            "echo \"_subst_\""
+        );
+
+        // `run_workflow` must not be auto-allowed as read-only.
+        let rules = JudgeRules::new(&JudgeConfig::default());
+        let eval_tool = |name: &str| {
+            rules
+                .evaluate(&JudgeRequest {
+                    session_id: crate::session::SessionId::default(),
+                    tool_name: name.to_string(),
+                    command_line: None,
+                    path: None,
+                    cwd: None,
+                })
+                .expect("verdict")
+        };
+        assert!(!is_read_only_tool("run_workflow"));
+        let wf = eval_tool("run_workflow");
+        assert_eq!(wf.decision, JudgeDecision::Ask);
+        assert!(wf.is_unjudged_tool());
+
+        // Coordination tools are allowed with their own reason.
+        assert!(!is_read_only_tool("chat_send"));
+        assert!(is_coordination_tool("chat_send"));
+        let coord = eval_tool("chat_send");
+        assert_eq!(coord.decision, JudgeDecision::Allow);
+        assert!(coord.reason.contains("triage coordination tool"));
+
+        // PowerShell provider-qualified paths and extended drives are denied auto-allow.
+        assert_eq!(evaluate_cmd("Get-Item env:SECRET"), None);
+        assert_eq!(
+            evaluate_cmd("Get-ChildItem Microsoft.PowerShell.Core\\Environment::Path"),
+            None
+        );
+        assert_eq!(evaluate_cmd("Get-Item function:Prompt"), None);
     }
 }

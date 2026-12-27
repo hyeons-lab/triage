@@ -55,6 +55,13 @@ impl Aabb {
 
     /// Slab intersection test. Works with unnormalized `ray.dir`, returning distance `t` in units of `ray.dir`.
     pub fn intersect_ray(&self, ray: &Ray) -> Option<f32> {
+        if !ray.origin.is_finite()
+            || !ray.dir.is_finite()
+            || !self.min.is_finite()
+            || !self.max.is_finite()
+        {
+            return None;
+        }
         let mut tmin = 0.0_f32;
         let mut tmax = f32::INFINITY;
 

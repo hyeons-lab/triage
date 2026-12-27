@@ -15,11 +15,17 @@ runs:
   steps:
     - name: Install wasm-bindgen ${{ inputs.version }}
       shell: pwsh
+      env:
+        WASM_BINDGEN_VERSION: ${{ inputs.version }}
+        RUNNER_OS: ${{ runner.os }}
       run: |
         $ErrorActionPreference = 'Stop'
-        $version = '${{ inputs.version }}'
+        $version = $env:WASM_BINDGEN_VERSION
+        if ($version -notmatch '^[0-9A-Za-z._-]+$') {
+          throw "Invalid wasm-bindgen version: $version"
+        }
         $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-        $target = switch ('${{ runner.os }}') {
+        $target = switch ($env:RUNNER_OS) {
           'Linux' {
             if ($arch -eq 'Arm64') { 'aarch64-unknown-linux-musl' } else { 'x86_64-unknown-linux-musl' }
           }
@@ -27,7 +33,7 @@ runs:
             if ($arch -eq 'Arm64') { 'aarch64-apple-darwin' } else { 'x86_64-apple-darwin' }
           }
           'Windows' { 'x86_64-pc-windows-msvc' }
-          default { throw "Unsupported runner OS: ${{ runner.os }}" }
+          default { throw "Unsupported runner OS: $env:RUNNER_OS" }
         }
         $archiveName = "wasm-bindgen-$version-$target.tar.gz"
         $url = "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$archiveName"
@@ -37,8 +43,19 @@ runs:
         Write-Host "Downloading $url"
         Invoke-WebRequest -Uri $url -OutFile $tarball
         tar -xzf $tarball -C $dest --strip-components=1
+        if ($LASTEXITCODE -ne 0) {
+          throw "tar extraction failed with exit code $LASTEXITCODE"
+        }
         $binName = if ($IsWindows) { 'wasm-bindgen.exe' } else { 'wasm-bindgen' }
         $binPath = Join-Path $dest $binName
-        if ($IsLinux -or $IsMacOS) { chmod +x $binPath }
+        if ($IsLinux -or $IsMacOS) {
+          chmod +x $binPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "chmod +x failed with exit code $LASTEXITCODE"
+          }
+        }
         Add-Content -Path $env:GITHUB_PATH -Value $dest
         & $binPath --version
+        if ($LASTEXITCODE -ne 0) {
+          throw "wasm-bindgen --version failed with exit code $LASTEXITCODE"
+        }

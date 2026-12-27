@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:triage_client/terminal/terminal_cell_buffer.dart';
+import 'package:triage_client/widgets/approval_chips_bar.dart';
 import 'package:triage_client/widgets/terminal_pane.dart';
 
 void main() {
@@ -300,6 +301,203 @@ void main() {
       FocusManager.instance.primaryFocus?.unfocus();
       await tester.pump();
       expect(sent, ['bye']);
+    },
+  );
+
+  testWidgets(
+    'approval chip tap bypasses sticky Alt modifier',
+    variant: androidVariant,
+    (WidgetTester tester) async {
+      final previousForceNative = TerminalPane.debugForceNativeTerminalView;
+      TerminalPane.debugForceNativeTerminalView = true;
+      addTearDown(() {
+        TerminalPane.debugForceNativeTerminalView = previousForceNative;
+      });
+
+      final controller = TerminalController();
+      final terminal = TerminalCellBuffer(cols: 80, rows: 24);
+      final sent = <String>[];
+      void captureInput(String data) => sent.add(data);
+      controller.addInputListener(captureInput);
+      addTearDown(() {
+        controller.removeInputListener(captureInput);
+        controller.dispose();
+        terminal.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TerminalPane(
+              terminalId: 'approval-alt-test',
+              controller: controller,
+              terminal: terminal,
+              fallbackRows: const [],
+              pendingApproval: true,
+              onTerminalResizeBind: (_) {},
+              focusCursorRevision: 0,
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 150));
+
+      terminal.setViewportLineForTest(
+        0,
+        TerminalCellLine.fromSpec(
+          'Grant requested permission?'.split(''),
+          width: terminal.viewWidth,
+        ),
+      );
+      terminal.setViewportLineForTest(
+        1,
+        TerminalCellLine.fromSpec(
+          '> 1. Yes, grant permission'.split(''),
+          width: terminal.viewWidth,
+        ),
+      );
+      terminal.setViewportLineForTest(
+        2,
+        TerminalCellLine.fromSpec(
+          '  2. No, deny permission'.split(''),
+          width: terminal.viewWidth,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 150));
+
+      expect(find.byType(ApprovalChipsBar), findsOneWidget);
+      await tester.tap(find.text('alt'));
+      await tester.pump();
+      await tester.tap(find.text('1. Yes, grant permission'));
+      await tester.pump();
+
+      expect(sent, ['1']);
+    },
+  );
+
+  testWidgets(
+    'dismissed approval signature stays dismissed while pendingApproval stays true and resets when false->true',
+    variant: androidVariant,
+    (WidgetTester tester) async {
+      final previousForceNative = TerminalPane.debugForceNativeTerminalView;
+      TerminalPane.debugForceNativeTerminalView = true;
+      addTearDown(() {
+        TerminalPane.debugForceNativeTerminalView = previousForceNative;
+      });
+
+      final controller = TerminalController();
+      final terminal = TerminalCellBuffer(cols: 80, rows: 24);
+      final sent = <String>[];
+      void captureInput(String data) => sent.add(data);
+      controller.addInputListener(captureInput);
+      addTearDown(() {
+        controller.removeInputListener(captureInput);
+        controller.dispose();
+        terminal.dispose();
+      });
+
+      Widget buildPane(bool pendingApproval, {String? reason}) {
+        return MaterialApp(
+          home: Scaffold(
+            body: TerminalPane(
+              terminalId: 'approval-dismiss-test',
+              controller: controller,
+              terminal: terminal,
+              fallbackRows: const [],
+              pendingApproval: pendingApproval,
+              pendingApprovalReason: reason,
+              onTerminalResizeBind: (_) {},
+              focusCursorRevision: 0,
+            ),
+          ),
+        );
+      }
+
+      await tester.pumpWidget(
+        buildPane(true, reason: 'unmatched shell command substitution'),
+      );
+      await tester.pump(const Duration(milliseconds: 150));
+
+      terminal.setViewportLineForTest(
+        0,
+        TerminalCellLine.fromSpec(
+          'Do you want to proceed?'.split(''),
+          width: terminal.viewWidth,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(find.byType(ApprovalChipsBar), findsOneWidget);
+
+      await tester.tap(find.text('Confirm'));
+      await tester.pump();
+      expect(sent, ['\r']);
+      expect(find.byType(ApprovalChipsBar), findsNothing);
+
+      // Clearing pendingApprovalReason while visible prompt stays on screen must keep chips hidden.
+      await tester.pumpWidget(buildPane(true, reason: null));
+      await tester.pump();
+      expect(find.byType(ApprovalChipsBar), findsNothing);
+
+      // Transition false -> true clears the dismissed signature for the new prompt.
+      await tester.pumpWidget(buildPane(false));
+      await tester.pump();
+      await tester.pumpWidget(buildPane(true, reason: 'new prompt reason'));
+      await tester.pump();
+      expect(find.byType(ApprovalChipsBar), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'exiting disarms armed Alt modifier and keeps it cleared on restart',
+    variant: androidVariant,
+    (tester) async {
+      final previousForceNative = TerminalPane.debugForceNativeTerminalView;
+      TerminalPane.debugForceNativeTerminalView = true;
+      addTearDown(() {
+        TerminalPane.debugForceNativeTerminalView = previousForceNative;
+      });
+
+      final controller = TerminalController();
+      final terminal = TerminalCellBuffer(cols: 80, rows: 24);
+      final sent = <String>[];
+      void captureInput(String data) => sent.add(data);
+      controller.addInputListener(captureInput);
+      addTearDown(() {
+        controller.removeInputListener(captureInput);
+        controller.dispose();
+        terminal.dispose();
+      });
+
+      Widget buildPane(bool isExited) => MaterialApp(
+        home: Scaffold(
+          body: TerminalPane(
+            terminalId: 'sess-alt-exit',
+            terminal: terminal,
+            controller: controller,
+            fallbackRows: const [],
+            softKeyboardEnabled: true,
+            isExited: isExited,
+            onTerminalResizeBind: (_) {},
+            focusCursorRevision: 0,
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(buildPane(false));
+      await tester.pump();
+
+      await tester.tap(find.text('alt'));
+      await tester.pump();
+
+      await tester.pumpWidget(buildPane(true));
+      await tester.pump();
+
+      await tester.pumpWidget(buildPane(false));
+      await tester.pump();
+
+      await tester.tap(find.text('tab'));
+      await tester.pump();
+      expect(sent, ['\t']);
     },
   );
 }

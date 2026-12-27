@@ -30,6 +30,7 @@ struct BackendState {
 
 #[wasm_bindgen]
 pub struct WebOfficeRenderer {
+    canvas: HtmlCanvasElement,
     backend: Option<BackendState>,
     world: OfficeWorld,
     scene: OfficeSceneGraph,
@@ -55,12 +56,12 @@ impl WebOfficeRenderer {
 
         let webgpu_err =
             match init_backend(&canvas, wgpu::Backends::BROWSER_WEBGPU, safe_w, safe_h).await {
-                Ok(state) => return Ok(Self::from_backend(state, safe_w, safe_h)),
+                Ok(state) => return Ok(Self::from_backend(canvas, state, safe_w, safe_h)),
                 Err(err) => err,
             };
 
         let webgl_err = match init_backend(&canvas, wgpu::Backends::GL, safe_w, safe_h).await {
-            Ok(state) => return Ok(Self::from_backend(state, safe_w, safe_h)),
+            Ok(state) => return Ok(Self::from_backend(canvas, state, safe_w, safe_h)),
             Err(err) => err,
         };
 
@@ -86,6 +87,12 @@ impl WebOfficeRenderer {
             return;
         }
         let (safe_w, safe_h) = clamp_dimensions(width, height);
+        if self.canvas.width() != safe_w {
+            self.canvas.set_width(safe_w);
+        }
+        if self.canvas.height() != safe_h {
+            self.canvas.set_height(safe_h);
+        }
         if safe_w == self.width && safe_h == self.height {
             return;
         }
@@ -141,6 +148,9 @@ impl WebOfficeRenderer {
     }
 
     pub fn hit_test(&self, x: f32, y: f32, viewport_w: f32, viewport_h: f32) -> Option<String> {
+        if !x.is_finite() || !y.is_finite() || !viewport_w.is_finite() || !viewport_h.is_finite() {
+            return None;
+        }
         self.camera
             .hit_test_pickables(x, y, viewport_w, viewport_h, &self.pickables)
     }
@@ -243,11 +253,17 @@ impl WebOfficeRenderer {
 }
 
 impl WebOfficeRenderer {
-    fn from_backend(backend: BackendState, width: u32, height: u32) -> Self {
+    fn from_backend(
+        canvas: HtmlCanvasElement,
+        backend: BackendState,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let scene = OfficeSceneGraph::new();
         let pickables = scene.engine.snapshot_pickables();
         let backend_label = backend.backend_name;
         Self {
+            canvas,
             backend: Some(backend),
             world: OfficeWorld::default(),
             scene,

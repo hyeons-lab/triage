@@ -120,6 +120,9 @@ pub(super) fn update_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> 
                 std::fs::File::open(path)?
                     .take(MAX_WORKER_TEXT_BYTES as u64 + 1)
                     .read_to_end(&mut bytes)?;
+                if bytes.len() > MAX_WORKER_TEXT_BYTES {
+                    bail!("result exceeds maximum size of {MAX_WORKER_TEXT_BYTES} bytes");
+                }
                 result = Some(String::from_utf8(bytes).context("result must be UTF-8")?);
             }
             Some("--socket") if socket.is_none() => {

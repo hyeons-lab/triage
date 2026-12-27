@@ -110,6 +110,11 @@ class SessionAgentTelemetryVm {
   }
 }
 
+bool isAgentWorkStateActive(String workState) =>
+    workState == 'waiting_approval' ||
+    workState == 'running_tool' ||
+    workState == 'thinking';
+
 String formatCompactTokens(int tokens) {
   if (tokens < 1000) return '$tokens';
   if (tokens < 1000000) {

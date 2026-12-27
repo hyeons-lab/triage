@@ -5581,7 +5581,9 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         final message = _websocketEventQueue.removeFirst();
         try {
           await _processWebSocketEvent(message);
-        } catch (_) {}
+        } catch (e) {
+          tdbg('ws.event', 'error processing websocket event: $e');
+        }
         if (!runningUnderFlutterTest() &&
             _websocketEventQueue.isNotEmpty &&
             sliceWatch.elapsedMilliseconds >= 8) {
@@ -6083,8 +6085,14 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       // Drain any events buffered while this session was loading or resolving.
       final pending = _pendingEvents.remove(sessionId);
       if (pending != null && pending.isNotEmpty) {
+        final pendingGen = _connectGeneration;
         for (final msg in pending) {
           await _processWebSocketEvent(msg);
+          if (_disposed ||
+              pendingGen != _connectGeneration ||
+              !_sessions.contains(session)) {
+            return;
+          }
         }
       }
 
@@ -6102,38 +6110,83 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
         final payload = _asMap(event['TerminalSync']);
         final frameMap = _asMap(payload?['frame']) ?? payload;
         if (frameMap != null) {
-          final frame = TerminalSyncFrameData.fromMap(frameMap);
-          final shouldApply =
-              frame.frameSeq == 0 ||
-              frame.frameSeq > session.lastSyncedServerFrameSeq;
-          if (shouldApply) {
-            session.applyTerminalSyncFrame(frame);
-            if (frame.frameSeq > 0) {
-              session.lastSyncedServerFrameSeq = frame.frameSeq;
+          var shouldApply = false;
+          var applied = false;
+          var appliedSeq = 0;
+          var needsResync = false;
+          try {
+            final rawSeqNum = frameMap['frame_seq'] as num?;
+            if (rawSeqNum != null && rawSeqNum.isFinite) {
+              appliedSeq = rawSeqNum.toInt();
             }
-            if (frame.cols > 0 && frame.rows > 0 && !session.refitInFlight) {
-              session.lastFittedCols = frame.cols;
-              session.lastFittedRows = frame.rows;
-              session.hostSizeCols = frame.cols;
-              session.hostSizeRows = frame.rows;
-              if (session.ownFittedCols != frame.cols ||
-                  session.ownFittedRows != frame.rows) {
-                TerminalPane.invalidateCachedResizeOut(session.title);
+            final frame = TerminalSyncFrameData.fromMap(frameMap);
+            appliedSeq = frame.frameSeq;
+            shouldApply =
+                frame.frameSeq == 0 ||
+                frame.frameSeq > session.lastSyncedServerFrameSeq;
+            if (shouldApply) {
+              session.applyTerminalSyncFrame(frame);
+              if (frame.frameSeq > 0) {
+                session.lastSyncedServerFrameSeq = frame.frameSeq;
+              }
+              if (frame.cols > 0 && frame.rows > 0 && !session.refitInFlight) {
+                session.lastFittedCols = frame.cols;
+                session.lastFittedRows = frame.rows;
+                session.hostSizeCols = frame.cols;
+                session.hostSizeRows = frame.rows;
+                if (session.ownFittedCols != frame.cols ||
+                    session.ownFittedRows != frame.rows) {
+                  TerminalPane.invalidateCachedResizeOut(session.title);
+                }
               }
             }
+            applied = true;
+          } catch (e) {
+            tdbg(
+              'sync.frame',
+              'malformed TerminalSync frame for $sessionId (seq=$appliedSeq): $e',
+            );
+            needsResync = true;
           }
           final subId = eventSubId ?? session.syncSubscriptionId ?? '';
-          if (subId.isNotEmpty &&
-              frame.frameSeq > 0 &&
+          if (applied &&
+              subId.isNotEmpty &&
+              appliedSeq > 0 &&
               _clientInitialized &&
               _client.isConnected) {
             _client.ackTerminalSync(
               subscriptionId: subId,
-              frameSeq: frame.frameSeq,
+              frameSeq: appliedSeq,
             );
           }
-          if (shouldApply && runningUnderFlutterTest() && mounted) {
+          if (shouldApply && applied && runningUnderFlutterTest() && mounted) {
             setState(() {});
+          }
+          if (needsResync &&
+              !_disposed &&
+              _clientInitialized &&
+              _client.isConnected) {
+            final generation = _connectGeneration;
+            try {
+              await _refreshSessionSnapshot(
+                session,
+                includeHistory: true,
+                allowRestore: false,
+                owningGeneration: generation,
+              );
+              if (_disposed ||
+                  generation != _connectGeneration ||
+                  !_sessions.contains(session)) {
+                return;
+              }
+            } on TriageAuthException {
+              _routeStaleAuthFailure(generation);
+            } catch (resyncErr) {
+              tdbg(
+                'sync.resync',
+                'terminal sync resync after malformed frame failed for $sessionId: $resyncErr',
+              );
+            }
           }
         }
       } else if (event.containsKey('Exited')) {
@@ -6200,6 +6253,11 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
             allowRestore: false,
             owningGeneration: generation,
           );
+          if (_disposed ||
+              generation != _connectGeneration ||
+              !_sessions.contains(session)) {
+            return;
+          }
         } on TriageAuthException {
           _routeStaleAuthFailure(generation);
         } catch (e) {

@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:triage_client/models/agent_activity.dart';
+import 'package:triage_client/models/virtual_office_scene.dart';
 import 'package:triage_client/state/agent_activity_store.dart';
 import 'package:triage_client/widgets/office_3d_texture_view.dart';
 import 'package:triage_client/widgets/virtual_office_view.dart';
@@ -1046,6 +1047,162 @@ void main() {
             .selected,
         isTrue,
       );
+    },
+  );
+
+  test(
+    'Office3DTextureController swallows MissingPluginException and PlatformException on disposeTexture and hitTest',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('triage/office_3d_missing_plugin_test');
+      var throwMissing = true;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            if (call.method == 'create') {
+              return <String, dynamic>{'available': true, 'textureId': 3};
+            }
+            if (throwMissing) {
+              throw MissingPluginException('missing ${call.method}');
+            }
+            throw PlatformException(code: 'ERR', message: 'transient');
+          });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null),
+      );
+
+      final controller = Office3DTextureController(channel: channel);
+      expect(await controller.create(width: 120, height: 120), 3);
+      expect(
+        await controller.hitTest(x: 1, y: 2, viewportW: 100, viewportH: 100),
+        isNull,
+      );
+      await controller.disposeTexture();
+
+      throwMissing = false;
+      expect(await controller.create(width: 120, height: 120), 3);
+      expect(
+        await controller.hitTest(x: 1, y: 2, viewportW: 100, viewportH: 100),
+        isNull,
+      );
+      await controller.disposeTexture();
+    },
+  );
+
+  testWidgets(
+    'didUpdateWidget pushes scene before focusTarget and 2-finger pinch does not orbit',
+    (tester) async {
+      final calls = <String>[];
+      const channel = MethodChannel('triage/office_3d_order_and_pinch_test');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        calls.add(call.method);
+        if (call.method == 'create') {
+          return <String, dynamic>{'available': true, 'textureId': 9};
+        }
+        return null;
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+
+      final controller = Office3DTextureController(channel: channel);
+      final baseState = const AgentActivityState(
+        telemetryBySession: {
+          's1': SessionAgentTelemetryVm(
+            sessionId: 's1',
+            agentKind: 'claude',
+            workState: 'thinking',
+            lastEventMs: 1000,
+          ),
+        },
+      );
+      final scene1 = buildVirtualOfficeScene(
+        state: baseState,
+        sessionLabelsById: const {'s1': 'triage / one'},
+        now: DateTime(2026, 12, 16, 14, 0),
+      );
+      final scene2 = buildVirtualOfficeScene(
+        state: AgentActivityState(
+          selectedOfficeSessionId: 's2',
+          telemetryBySession: {
+            ...baseState.telemetryBySession,
+            's2': const SessionAgentTelemetryVm(
+              sessionId: 's2',
+              agentKind: 'codex',
+              workState: 'running_tool',
+              currentTool: 'Edit',
+              lastEventMs: 2000,
+            ),
+          },
+        ),
+        sessionLabelsById: const {'s1': 'triage / one', 's2': 'triage / two'},
+        now: DateTime(2026, 12, 16, 14, 0),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Office3DTextureView(
+              scene: scene1,
+              showAmbientLife: false,
+              resetToken: 0,
+              focusTargetId: 's1',
+              focusToken: 1,
+              onSelectSession: (_) {},
+              onJumpToSession: (_) {},
+              onUnavailable: () {},
+              controller: controller,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      calls.clear();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Office3DTextureView(
+              scene: scene2,
+              showAmbientLife: false,
+              resetToken: 0,
+              focusTargetId: 's2',
+              focusToken: 2,
+              onSelectSession: (_) {},
+              onJumpToSession: (_) {},
+              onUnavailable: () {},
+              controller: controller,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final updateIdx = calls.indexOf('updateState');
+      final focusIdx = calls.indexOf('focusTarget');
+      expect(updateIdx, isNonNegative);
+      expect(focusIdx, isNonNegative);
+      expect(updateIdx, lessThan(focusIdx));
+
+      calls.clear();
+      final center = tester.getCenter(find.byType(Office3DTextureView));
+      final p1 = await tester.startGesture(center + const Offset(-40, 0));
+      final p2 = await tester.startGesture(center + const Offset(40, 0));
+      await tester.pump();
+      await p1.moveBy(const Offset(-25, 0));
+      await p2.moveBy(const Offset(25, 0));
+      await tester.pump();
+      await p1.up();
+      await p2.up();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(calls, contains('zoom'));
+      expect(calls, isNot(contains('orbit')));
     },
   );
 }

@@ -111,27 +111,36 @@ HOOK_DESTINATIONS=(
   "$HOME/.agents/hooks.json"
 )
 
-for hook_path in "${HOOK_DESTINATIONS[@]}"; do
-  mkdir -p "$(dirname "$hook_path")"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c "
+upsert_hooks_json() {
+  local target_path="$1"
+  local section_key="$2"
+  local set_enabled="$3"
+  local label="$4"
+  python3 -c "
 import json, os, sys
-path, cmd = sys.argv[1], sys.argv[2]
-events = sys.argv[3:]
+path, section_key, set_enabled, label, cmd = sys.argv[1:6]
+events = sys.argv[6:]
 data = {}
 if os.path.exists(path):
     try:
         with open(path, 'r', encoding='utf-8') as f:
             data = json.load(f)
-    except Exception:
-        data = {}
+    except Exception as exc:
+        print(f'warning: preserving existing {path}; failed to read/parse JSON: {exc}', file=sys.stderr)
+        sys.exit(0)
 if not isinstance(data, dict):
-    data = {}
-judge = data.setdefault('triage-approval-judge', {})
-if not isinstance(judge, dict):
-    judge = {}
-    data['triage-approval-judge'] = judge
-judge.setdefault('enabled', True)
+    print(f'warning: preserving existing {path}; top-level JSON value is not an object', file=sys.stderr)
+    sys.exit(0)
+if section_key in data:
+    section = data[section_key]
+    if not isinstance(section, dict):
+        print(f'warning: preserving existing {path}; \"{section_key}\" is not a JSON object', file=sys.stderr)
+        sys.exit(0)
+else:
+    section = {}
+    data[section_key] = section
+if set_enabled == '1':
+    section.setdefault('enabled', True)
 
 def ensure_event(mapping, event_name, desired_cmd, timeout_secs):
     entries = mapping.get(event_name)
@@ -149,17 +158,23 @@ def ensure_event(mapping, event_name, desired_cmd, timeout_secs):
         'hooks': [{'type': 'command', 'command': desired_cmd, 'timeout': timeout_secs}]
     })
 
-ensure_event(judge, 'PreToolUse', cmd, 15)
+ensure_event(section, 'PreToolUse', cmd, 15)
 for ev in events:
-    ensure_event(judge, ev, f'{cmd} --event {ev}', 5)
+    ensure_event(section, ev, f'{cmd} --event {ev}', 5)
 
 tmp = path + '.tmp'
 with open(tmp, 'w', encoding='utf-8') as f:
     json.dump(data, f, indent=2)
     f.write('\n')
 os.replace(tmp, path)
-print('==> Configured lifecycle hooks in ' + path)
-" "$hook_path" "$HOOK_BIN" "${LIFECYCLE_EVENTS[@]}"
+print(f'==> Configured {label} in ' + path)
+" "$target_path" "$section_key" "$set_enabled" "$label" "$HOOK_BIN" "${LIFECYCLE_EVENTS[@]}"
+}
+
+for hook_path in "${HOOK_DESTINATIONS[@]}"; do
+  mkdir -p "$(dirname "$hook_path")"
+  if command -v python3 >/dev/null 2>&1; then
+    upsert_hooks_json "$hook_path" "triage-approval-judge" "1" "lifecycle hooks"
   elif [[ ! -f "$hook_path" ]]; then
     cat <<EOF > "$hook_path"
 {
@@ -220,52 +235,7 @@ if [[ -d "$MUSE_CONFIG_DIR" ]] || command -v muse >/dev/null 2>&1; then
   mkdir -p "$MUSE_CONFIG_DIR"
   MUSE_SETTINGS="$MUSE_CONFIG_DIR/settings.json"
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c "
-import json, os, sys
-path = sys.argv[1]
-cmd = sys.argv[2]
-events = sys.argv[3:]
-data = {}
-if os.path.exists(path):
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-    except Exception:
-        data = {}
-if not isinstance(data, dict):
-    data = {}
-hooks = data.setdefault('hooks', {})
-if not isinstance(hooks, dict):
-    hooks = {}
-    data['hooks'] = hooks
-
-def ensure_event(mapping, event_name, desired_cmd, timeout_secs):
-    entries = mapping.get(event_name)
-    if not isinstance(entries, list):
-        entries = []
-    mapping[event_name] = entries
-    for entry in entries:
-        if isinstance(entry, dict) and isinstance(entry.get('hooks'), list):
-            for h in entry['hooks']:
-                if isinstance(h, dict) and 'triage-hook' in str(h.get('command', '')):
-                    h['command'] = desired_cmd
-                    return
-    entries.append({
-        'matcher': '.*',
-        'hooks': [{'type': 'command', 'command': desired_cmd, 'timeout': timeout_secs}]
-    })
-
-ensure_event(hooks, 'PreToolUse', cmd, 15)
-for ev in events:
-    ensure_event(hooks, ev, f'{cmd} --event {ev}', 5)
-
-tmp = path + '.tmp'
-with open(tmp, 'w', encoding='utf-8') as f:
-    json.dump(data, f, indent=2)
-    f.write('\n')
-os.replace(tmp, path)
-print('==> Configured Muse hooks in ' + path)
-" "$MUSE_SETTINGS" "$HOOK_BIN" "${LIFECYCLE_EVENTS[@]}"
+    upsert_hooks_json "$MUSE_SETTINGS" "hooks" "0" "Muse hooks"
   elif [[ ! -f "$MUSE_SETTINGS" ]]; then
     cat <<EOF > "$MUSE_SETTINGS"
 {
@@ -273,13 +243,43 @@ print('==> Configured Muse hooks in ' + path)
     "PreToolUse": [
       {
         "matcher": ".*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "$HOOK_BIN",
-            "timeout": 15
-          }
-        ]
+        "hooks": [{"type": "command", "command": "$HOOK_BIN", "timeout": 15}]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event PostToolUse", "timeout": 5}]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event UserPromptSubmit", "timeout": 5}]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event SubagentStart", "timeout": 5}]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event SubagentStop", "timeout": 5}]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event Stop", "timeout": 5}]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": ".*",
+        "hooks": [{"type": "command", "command": "$HOOK_BIN --event Notification", "timeout": 5}]
       }
     ]
   }
