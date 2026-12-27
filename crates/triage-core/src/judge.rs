@@ -172,6 +172,16 @@ impl JudgeVerdict {
             reason: format!("blocked by deny rule: {rule}"),
         }
     }
+
+    /// True when this fallback verdict came from a tool outside the judge's
+    /// domain (`"tool <name> is not judged"`) rather than an active safety block
+    /// or model decision.
+    pub fn is_unjudged_tool(&self) -> bool {
+        self.decision == JudgeDecision::Ask
+            && self.source == JudgeSource::Fallback
+            && self.reason.starts_with("tool ")
+            && self.reason.ends_with(" is not judged")
+    }
 }
 
 /// Status of the agent PreToolUse hook configuration on disk.
@@ -258,5 +268,31 @@ mod tests {
             assert_eq!(format!("\"{source}\""), json);
         }
         assert_eq!(JudgeSource::AllowRule.to_string(), "allow_rule");
+    }
+
+    #[test]
+    fn is_unjudged_tool_matches_only_unjudged_fallback_verdicts() {
+        assert!(JudgeVerdict::fallback("tool future_tool is not judged").is_unjudged_tool());
+        assert!(
+            !JudgeVerdict::fallback("requires manual approval: recursive forced delete")
+                .is_unjudged_tool()
+        );
+        assert!(
+            !JudgeVerdict {
+                decision: JudgeDecision::Ask,
+                source: JudgeSource::Model,
+                reason: "tool something is not judged".to_string(),
+            }
+            .is_unjudged_tool()
+        );
+        assert!(
+            !JudgeVerdict {
+                decision: JudgeDecision::Allow,
+                source: JudgeSource::AllowRule,
+                reason: "read-only tool call: swarm".to_string(),
+            }
+            .is_unjudged_tool()
+        );
+        assert!(!JudgeVerdict::deny_rule("rm -rf /").is_unjudged_tool());
     }
 }

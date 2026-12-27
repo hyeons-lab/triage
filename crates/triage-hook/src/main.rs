@@ -1289,12 +1289,26 @@ fn encode_response(
             permission_overrides: &[],
         })
         .unwrap_or_default(),
-        triage_core::judge::JudgeDecision::Ask => serde_json::to_string(&HookJsonResponse {
-            decision: "ask",
-            reason: reason_opt,
-            permission_overrides: &[],
-        })
-        .unwrap_or_default(),
+        triage_core::judge::JudgeDecision::Ask => {
+            if format == AgentFormat::Antigravity && verdict.is_unjudged_tool() {
+                // Unjudged tools fall outside the command/file safety judge; return allow
+                // with no permissionOverrides so Antigravity applies its native policy instead
+                // of forcing an interactive prompt.
+                serde_json::to_string(&HookJsonResponse {
+                    decision: "allow",
+                    reason: None,
+                    permission_overrides: &[],
+                })
+                .unwrap_or_default()
+            } else {
+                serde_json::to_string(&HookJsonResponse {
+                    decision: "ask",
+                    reason: reason_opt,
+                    permission_overrides: &[],
+                })
+                .unwrap_or_default()
+            }
+        }
     }
 }
 
@@ -3374,5 +3388,62 @@ mod tests {
         let strs: Vec<&str> = overrides.iter().filter_map(|v| v.as_str()).collect();
         assert!(strs.contains(&"tool:update_steps"));
         assert!(strs.contains(&"update_steps"));
+    }
+
+    #[test]
+    fn antigravity_unjudged_tool_defers_without_permission_overrides() {
+        let req = JudgeRequest {
+            session_id: SessionId::default(),
+            tool_name: "future_custom_tool".to_string(),
+            command_line: None,
+            path: None,
+            cwd: None,
+        };
+        let verdict = JudgeVerdict::fallback("tool future_custom_tool is not judged");
+
+        let agy = encode_response(AgentFormat::Antigravity, &verdict, Some(&req), None, None);
+        let parsed: serde_json::Value = serde_json::from_str(&agy).unwrap();
+        assert_eq!(parsed["decision"], "allow");
+        assert!(parsed.get("permissionOverrides").is_none());
+        assert!(parsed.get("reason").is_none());
+
+        assert_eq!(
+            encode_response(AgentFormat::ClaudeCode, &verdict, Some(&req), None, None),
+            ""
+        );
+        assert_eq!(
+            encode_response(AgentFormat::Muse, &verdict, Some(&req), None, None),
+            ""
+        );
+
+        let generic = encode_response(AgentFormat::Generic, &verdict, Some(&req), None, None);
+        let generic_val: serde_json::Value = serde_json::from_str(&generic).unwrap();
+        assert_eq!(generic_val["decision"], "ask");
+    }
+
+    #[test]
+    fn antigravity_safety_and_model_ask_still_prompt() {
+        let req = JudgeRequest {
+            session_id: SessionId::default(),
+            tool_name: "run_command".to_string(),
+            command_line: Some("rm -rf /tmp/nonexistent".to_string()),
+            path: None,
+            cwd: None,
+        };
+        for verdict in [
+            JudgeVerdict::fallback("requires manual approval: recursive forced delete"),
+            JudgeVerdict {
+                decision: JudgeDecision::Ask,
+                source: triage_core::judge::JudgeSource::Model,
+                reason: "decided by d1 model (p_allow=0.32)".to_string(),
+            },
+        ] {
+            let encoded =
+                encode_response(AgentFormat::Antigravity, &verdict, Some(&req), None, None);
+            let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(parsed["decision"], "ask");
+            assert_eq!(parsed["reason"], verdict.reason);
+            assert!(parsed.get("permissionOverrides").is_none());
+        }
     }
 }
