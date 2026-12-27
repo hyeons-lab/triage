@@ -31,6 +31,11 @@ const SHIM_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const SHIM_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const ERROR_PIPE_BUSY: i32 = 231;
 
+#[cfg(test)]
+const DEFAULT_TEST_ORPHAN_TIMEOUT_MS: Option<u64> = Some(5_000);
+#[cfg(not(test))]
+const DEFAULT_TEST_ORPHAN_TIMEOUT_MS: Option<u64> = None;
+
 /// ANSI reset injected after a ring-buffer gap so subsequent output does not
 /// inherit stale SGR attributes from dropped bytes.
 const GAP_RESET_BYTES: &[u8] = b"\x1b[0m";
@@ -507,7 +512,8 @@ pub(crate) fn spawn_shim_pty(
 
     let test_orphan_timeout_ms = std::env::var("TRIAGE_SHIM_TEST_ORPHAN_TIMEOUT_MS")
         .ok()
-        .and_then(|v| v.parse::<u64>().ok());
+        .and_then(|v| v.parse::<u64>().ok())
+        .or(DEFAULT_TEST_ORPHAN_TIMEOUT_MS);
 
     let mut child_proc = Command::new(&shim_exe)
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)

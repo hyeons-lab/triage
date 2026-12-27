@@ -129,6 +129,7 @@ mod windows_main {
         output_notify: Notify,
         auth: Mutex<AuthState>,
         gen_tx: watch::Sender<u64>,
+        active_control_id: AtomicU64,
         delivered_offset: AtomicU64,
         delivered_exit: AtomicBool,
         killing: AtomicBool,
@@ -296,6 +297,7 @@ mod windows_main {
                 size: bootstrap.size.clone(),
             }),
             gen_tx,
+            active_control_id: AtomicU64::new(0),
             delivered_offset: AtomicU64::new(0),
             delivered_exit: AtomicBool::new(false),
             killing: AtomicBool::new(false),
@@ -535,6 +537,7 @@ mod windows_main {
                 _ => return,
             };
 
+        let mut control_id = None;
         let ack = {
             let mut auth = state.auth.lock().unwrap_or_else(|p| p.into_inner());
             if !auth_token_eq(&auth.auth_token, &header.auth_token) {
@@ -556,6 +559,12 @@ mod windows_main {
                                 auth.active_generation = header.generation;
                                 state.gen_tx.send_replace(header.generation);
                             }
+                            control_id = Some(
+                                state
+                                    .active_control_id
+                                    .fetch_add(1, Ordering::AcqRel)
+                                    .wrapping_add(1),
+                            );
                             let ring = state.ring.lock().unwrap_or_else(|p| p.into_inner());
                             AttachAck::Ok {
                                 active_generation: auth.active_generation,
@@ -595,14 +604,22 @@ mod windows_main {
         }
 
         match header.role {
-            AttachRole::Control => handle_control(state, pipe, header.generation).await,
+            AttachRole::Control => {
+                let my_control_id = control_id.expect("control_id set on accepted Control attach");
+                handle_control(state, pipe, header.generation, my_control_id).await;
+            }
             AttachRole::Output { resume } => {
                 handle_output(state, pipe, header.generation, resume).await;
             }
         }
     }
 
-    async fn handle_control(state: Arc<ShimState>, mut pipe: NamedPipeServer, my_gen: u64) {
+    async fn handle_control(
+        state: Arc<ShimState>,
+        mut pipe: NamedPipeServer,
+        my_gen: u64,
+        my_control_id: u64,
+    ) {
         let mut gen_rx = state.gen_tx.subscribe();
         loop {
             let payload = tokio::select! {
@@ -726,6 +743,26 @@ mod windows_main {
             if write_json_frame(&mut pipe, &resp).await.is_err() {
                 break;
             }
+        }
+
+        // If the active Control pipe closes abruptly (daemon crash or test exit)
+        // without Detach/Kill/RevokeHandover, mark the shim detached so an idle
+        // shell still starts the orphan watchdog and lets handle_output unwind.
+        if *gen_rx.borrow() == my_gen
+            && state.active_control_id.load(Ordering::Acquire) == my_control_id
+        {
+            let now = Instant::now();
+            {
+                let mut ring = state.ring.lock().unwrap_or_else(|p| p.into_inner());
+                ring.output_attached = false;
+                ring.detached_since.get_or_insert(now);
+            }
+            state
+                .last_detached_at
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert(now);
+            state.output_notify.notify_waiters();
         }
     }
 

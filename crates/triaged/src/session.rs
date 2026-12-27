@@ -9733,7 +9733,10 @@ impl Drop for SessionActor {
             .is_err()
         {
             tracing::warn!("session actor stopped before drop shutdown signal");
+            return;
         }
+        #[cfg(windows)]
+        let _ = rx.recv_timeout(Duration::from_secs(2));
         drop(rx);
     }
 }
@@ -29319,5 +29322,50 @@ mod tests {
         let mut s = empty();
         inject_active_terminal_modes(&mut s, false, 0, 2);
         assert!(s.raw_output_prefix.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_session_manager_terminates_windows_pty_shim() {
+        if crate::windows_shim::locate_shim_binary().is_none() {
+            return;
+        }
+
+        let log_dir = unique_log_dir();
+        let manager = SessionManager::new(SessionManagerConfig::new(log_dir.clone()));
+        let session_id = manager
+            .start_session(StartSessionRequest::new(long_running_shell_command()))
+            .expect("start session");
+
+        let shim_pid = {
+            let sessions = manager.sessions().expect("sessions lock");
+            match sessions.get(&session_id) {
+                Some(ManagedSession::Live { actor, .. }) => {
+                    actor
+                        .windows_shim
+                        .as_ref()
+                        .expect("expected Windows shim handle")
+                        .snapshot_handover()
+                        .shim_pid
+                }
+                _ => panic!("expected live session for {session_id}"),
+            }
+        };
+        assert!(
+            crate::windows_security::process_birth_identity(shim_pid).is_some(),
+            "shim pid {shim_pid} should be alive before dropping manager"
+        );
+
+        drop(manager);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::windows_security::process_birth_identity(shim_pid).is_some() {
+            if Instant::now() >= deadline {
+                panic!("shim pid {shim_pid} stayed alive after dropping SessionManager");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let _ = fs::remove_dir_all(&log_dir);
     }
 }
