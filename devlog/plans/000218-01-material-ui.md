@@ -29,3 +29,17 @@ ticks) come along with the package. No new Expressive theme is opted in.
    `flutter/triage_client`.
 3. Fix anything the rewrite leaves ambiguous or that no longer type-checks.
 4. Run `flutter analyze` and `flutter test` on Flutter 3.50.4.
+
+## Thinking
+
+The first pass left the theme on Material 3 defaults. `material_ui` 1.14 is
+the latest library, and Material 3 Expressive is the latest style in it.
+There is no `ThemeData.variant`. The opt-in is `StyleVariant.material3Expressive`
+on each button theme that has a `variant`, plus `Typography.material2025`.
+
+## Plan
+
+1. Set those six component themes and the 2025 type scale on `TriageClientApp`,
+   keeping the dark seed, scaffold color, and Segoe UI.
+2. Add a widget test that reads the variants back from the app theme.
+3. Re-run `flutter test`.

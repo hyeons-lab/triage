@@ -22,14 +22,23 @@ fixes that shipped after the freeze are the ones the app builds against.
   the package defaults.
 - 2026-12-30T13:15-0800 Devlog number is 000218. 000216 is the Flutter pin
   this branch sits on. 000217 is the unpushed Android office branch.
+- 2026-12-30T14:12-0800 Decision: Opt the app theme into Material 3 Expressive.
+  `material_ui` 1.14 has no single `ThemeData` switch, so each component theme
+  that has a `variant` is set to `StyleVariant.material3Expressive`, and
+  `Typography.material2025` supplies the matching type scale. The dark seed
+  color, scaffold background, and Segoe UI family stay. Local `styleFrom`
+  calls still override the expressive defaults for the properties they set.
 
 ## Progress
 - [x] Add `material_ui` and rewrite imports
 - [x] `flutter analyze` and `flutter test` on Flutter 3.50.4
+- [x] Opt the app theme into Material 3 Expressive
 
 ## What Changed
 - 2026-12-30T13:19-0800 `flutter/triage_client/pubspec.yaml`, `flutter/triage_client/pubspec.lock`: Direct dependency `material_ui` ^1.14.0. The lockfile also records transitive `cupertino_ui` 1.1.8.
 - 2026-12-30T13:19-0800 `flutter/triage_client/lib/**`, `flutter/triage_client/test/**`, `flutter/triage_client/integration_test/replay_bench_test.dart`: `dart fix --apply --code=migrate_design_widgets` replaced 29 `package:flutter/material.dart` imports with `package:material_ui/material_ui.dart`. No call sites changed.
+- 2026-12-30T14:12-0800 `flutter/triage_client/lib/main.dart`, `flutter/triage_client/test/material_theme_test.dart`: App theme sets the six button themes that accept `StyleVariant` to `material3Expressive` and uses `Typography.material2025`. A widget test checks those variants and that emphasized body text keeps Segoe UI.
 
 ## Commits
-- HEAD: refactor(client): move Material widgets to material_ui
+- 7b32774: refactor(client): move Material widgets to material_ui
+- HEAD: feat(client): use Material 3 Expressive
