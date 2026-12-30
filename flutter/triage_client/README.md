@@ -38,7 +38,7 @@ and checksummed; see
 ### Build from source
 
 Requires the [Flutter SDK](https://docs.flutter.dev/get-started/install)
-(stable channel; the project builds with Flutter `3.44.0` / Dart `>=3.11`).
+(stable channel; the project builds with Flutter `3.50.4` / Dart `>=3.14`).
 
 ```bash
 cd flutter/triage_client

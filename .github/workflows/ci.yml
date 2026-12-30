@@ -128,7 +128,7 @@ jobs:
         # subosito/flutter-action@v2 (matches publish.yml)
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.44.0"
+          flutter-version: "3.50.4"
           channel: "stable"
           cache: true
 
@@ -260,7 +260,7 @@ jobs:
         # both the Flutter SDK and the pub package cache (~/.pub-cache).
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.44.0"
+          flutter-version: "3.50.4"
           channel: "stable"
           cache: true
 
