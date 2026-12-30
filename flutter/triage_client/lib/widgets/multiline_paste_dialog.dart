@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:triage_client/terminal/terminal_paste.dart';
 
 String _truncatePreviewLine(String line, [int maxLength = 200]) {
