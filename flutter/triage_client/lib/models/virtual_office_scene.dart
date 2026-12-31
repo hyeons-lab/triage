@@ -4,6 +4,7 @@ import 'dart:ui' show Offset;
 import 'package:flutter/foundation.dart';
 import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/state/agent_activity_store.dart';
+import 'package:triage_client/terminal/approval_prompt_parser.dart';
 
 const int kMaxOfficeFloorDesks = 9;
 
@@ -374,7 +375,7 @@ String? _deriveBubbleText(
   switch (mood) {
     case OfficeWorkerMood.waitingApproval:
       final reason = telemetry.pendingApprovalReason?.trim() ?? '';
-      if (reason.isNotEmpty) {
+      if (reason.isNotEmpty && !isInternalJudgeStatus(reason)) {
         final lower = reason.toLowerCase();
         final text =
             (lower.startsWith('approve') ||

@@ -38,6 +38,26 @@ void main() {
     },
   );
 
+  test('a failed local judge does not become the office approval bubble', () {
+    final scene = buildVirtualOfficeScene(
+      state: const AgentActivityState(
+        telemetryBySession: {
+          's-wait': SessionAgentTelemetryVm(
+            sessionId: 's-wait',
+            workState: 'waiting_approval',
+            currentTool: 'Bash',
+            pendingApprovalReason: 'local model failed to load',
+          ),
+        },
+      ),
+      sessionLabelsById: const {'s-wait': 'triage / wait'},
+      now: DateTime(2026, 12, 30, 12),
+    );
+    final desk = scene.desks.single;
+    expect(desk.mood, OfficeWorkerMood.waitingApproval);
+    expect(desk.bubbleText, 'Approve Bash?');
+  });
+
   test(
     'buildVirtualOfficeScene places waiting leads at lounge and supports hitTestSession',
     () {

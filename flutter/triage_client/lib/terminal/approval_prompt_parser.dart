@@ -139,6 +139,18 @@ bool _isUnjudgedToolReason(String reason) {
   return lower.startsWith('tool ') && lower.endsWith(' is not judged');
 }
 
+/// Judge machinery status, not the question the person is being asked.
+///
+/// These strings are recorded as `pending_approval_reason` when the on-device
+/// model cannot decide. They must not replace the prompt that is on screen.
+bool isInternalJudgeStatus(String reason) {
+  final lower = reason.trim().toLowerCase();
+  return lower.startsWith('local model ') ||
+      lower == 'judge queue is full' ||
+      lower.startsWith('judging is disabled') ||
+      lower.startsWith('judging is off');
+}
+
 /// Derives tap-to-answer approval choices from daemon snapshot flags and the
 /// bottom non-empty terminal rows, returning `null` when no confirmation is due.
 ApprovalPromptState? parseApprovalPrompt({
@@ -163,9 +175,13 @@ ApprovalPromptState? parseApprovalPrompt({
     return null;
   }
 
-  final reason = (trimmedReason != null && trimmedReason.isNotEmpty)
+  final headlineReason =
+      (trimmedReason != null &&
+          trimmedReason.isNotEmpty &&
+          !isInternalJudgeStatus(trimmedReason))
       ? trimmedReason
-      : (detectedLine ?? 'Approval requested');
+      : null;
+  final reason = headlineReason ?? detectedLine ?? 'Approval requested';
   final lowerContext =
       '${reason.toLowerCase()}\n${slice.join('\n').toLowerCase()}';
 

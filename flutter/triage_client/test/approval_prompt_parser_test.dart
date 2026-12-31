@@ -119,6 +119,21 @@ void main() {
     expect(prompt.choices.first.label, '1. Yes, grant permission');
   });
 
+  test('uses the on-screen question when the judge model failed to load', () {
+    final prompt = parseApprovalPrompt(
+      pendingApproval: true,
+      pendingApprovalReason: 'local model failed to load',
+      visibleRows: const [
+        'Do you want to proceed?',
+        '❯ 1. Yes',
+        '  2. No, cancel',
+      ],
+    );
+    expect(prompt, isNotNull);
+    expect(prompt!.reason, 'Do you want to proceed?');
+    expect(prompt.choices.map((c) => c.bytes).toList(), ['1', '2', '\x1b']);
+  });
+
   test(
     'ignores unjudged-tool fallback approval reasons without visible prompt',
     () {
