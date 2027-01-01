@@ -60,3 +60,28 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+// A release APK with no libtriage_office_wgpu.so still installs, and the office
+// silently falls back to 2D. Fail the release package instead of shipping that.
+val verifyOffice3dNativeLibs = tasks.register("verifyOffice3dNativeLibs") {
+    group = "verification"
+    description = "Require the Android 3D office JNI libraries before a release build."
+    doLast {
+        val abis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        val missing = abis.filter { abi ->
+            !file("src/main/jniLibs/$abi/libtriage_office_wgpu.so").isFile
+        }
+        if (missing.isNotEmpty()) {
+            throw org.gradle.api.GradleException(
+                "Missing libtriage_office_wgpu.so for ${missing.joinToString(", ")}. " +
+                    "Run scripts/build-office-wgpu.sh --android before a release Android build.",
+            )
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name == "assembleRelease" || name == "bundleRelease") {
+        dependsOn(verifyOffice3dNativeLibs)
+    }
+}

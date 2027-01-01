@@ -51,6 +51,12 @@ flutter run -d macos        # or: windows, linux, chrome, <ios/android device id
 flutter build macos         # or: windows, linux, web, apk, ipa
 ```
 
+A release Android build also needs the 3D office JNI libraries. From the repo
+root, `scripts/build-office-wgpu.sh --android` writes them into the gitignored
+`jniLibs/` directory. `flutter build apk --release` fails if those libraries
+are missing. Debug and profile builds still run without them and the office
+falls back to 2D.
+
 ## Connecting to a daemon
 
 On first launch, enter the address of your `triaged` daemon. The field accepts:

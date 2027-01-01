@@ -216,6 +216,7 @@ jobs:
           shellcheck scripts/generate-office-wgpu-web.sh
           bash -n scripts/build-office-wgpu.sh
           shellcheck scripts/build-office-wgpu.sh
+          python3 scripts/check-android-office-apk.py --self-test
 
       - name: Check office-wgpu formatting
         run: cargo fmt --manifest-path office-wgpu/Cargo.toml --all -- --check
@@ -235,9 +236,9 @@ jobs:
   android-apk:
     name: Android APK
     runs-on: ubuntu-latest
-    # Headroom for a cold first build (Gradle dist + deps + any SDK/NDK pull)
-    # before the Gradle cache is populated from the default branch.
-    timeout-minutes: 45
+    # Headroom for a cold office-wgpu cross-compile (three ABIs, thin LTO) plus
+    # the Gradle/Flutter APK build. The Rust cache makes the next run much shorter.
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: flutter/triage_client
@@ -264,6 +265,62 @@ jobs:
           channel: "stable"
           cache: true
 
+      # The NDK version has to match the one Flutter's Gradle plugin will use,
+      # or the JNI library and the app can be linked against different NDKs.
+      - name: Install the Flutter Android NDK
+        working-directory: .
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK" ]; then
+            echo "Android SDK not found at $SDK" >&2
+            exit 1
+          fi
+          flutter_root="$(cd "$(dirname "$(command -v flutter)")/.." && pwd)"
+          ndk_version="$(sed -n 's/.*ndkVersion: String = "\([^"]*\)".*/\1/p' \
+            "$flutter_root/packages/flutter_tools/gradle/src/main/kotlin/FlutterExtension.kt")"
+          if [ -z "$ndk_version" ]; then
+            echo "could not read ndkVersion from $flutter_root" >&2
+            exit 1
+          fi
+          if [ ! -d "$SDK/ndk/$ndk_version" ]; then
+            sdkmanager="$(find "$SDK/cmdline-tools" -type f -name sdkmanager | head -1)"
+            if [ -z "$sdkmanager" ]; then
+              echo "sdkmanager not found under $SDK/cmdline-tools" >&2
+              exit 1
+            fi
+            yes | "$sdkmanager" --licenses >/dev/null || true
+            "$sdkmanager" --install "ndk;$ndk_version"
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/$ndk_version" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        # dtolnay/rust-toolchain@v1. Same nightly as rust-toolchain.toml.
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: nightly-2026-07-10
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache office-wgpu build artifacts
+        # Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae
+        with:
+          workspaces: office-wgpu
+          cache-bin: false
+
+      - name: Install cargo-ndk
+        working-directory: .
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      # jniLibs/ is gitignored. Without this step the release APK builds, the
+      # office falls back to 2D, and nothing fails. assembleRelease now refuses
+      # to package when these three ABIs are absent.
+      - name: Build Android 3D office libraries
+        working-directory: .
+        run: scripts/build-office-wgpu.sh --android
+
       # Caches the Gradle user home (dependencies + wrapper dists + build cache)
       # for the Gradle that `flutter build apk` shells out to. By default it only
       # writes the cache from the default branch, so PRs restore but don't
@@ -281,6 +338,12 @@ jobs:
       # APK — download a single file from the run summary and sideload it.
       - name: Build APK
         run: flutter build apk --release
+
+      # Presence is necessary but not sufficient: the library has to export the
+      # Kotlin JNI entry points and be aligned for 16 KB pages.
+      - name: Check the APK contains the 3D office library
+        working-directory: .
+        run: python3 scripts/check-android-office-apk.py flutter/triage_client/build/app/outputs/flutter-apk/app-release.apk
 
       - name: Upload APK
         # actions/upload-artifact@v6 (matches publish.yml)
