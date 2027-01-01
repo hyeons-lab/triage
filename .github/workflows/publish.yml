@@ -61,7 +61,7 @@ jobs:
       - name: Setup Flutter SDK
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.44.0'
+          flutter-version: '3.50.4'
           channel: 'stable'
           cache: true
 
@@ -231,7 +231,7 @@ jobs:
       - name: Setup Flutter SDK
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.44.0'
+          flutter-version: '3.50.4'
           channel: 'stable'
           cache: true
 
@@ -475,7 +475,7 @@ jobs:
       - name: Setup Flutter SDK
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.44.0'
+          flutter-version: '3.50.4'
           channel: 'stable'
           cache: true
 
@@ -525,7 +525,7 @@ jobs:
       - name: Setup Flutter SDK
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.44.0'
+          flutter-version: '3.50.4'
           channel: 'stable'
           cache: true
 

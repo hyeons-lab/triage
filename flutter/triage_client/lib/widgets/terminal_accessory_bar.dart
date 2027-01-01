@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// On-screen row of keys a soft keyboard lacks (Esc, Ctrl, Tab, arrows, common
 /// shell symbols), shown above the terminal on touch clients — native mobile and

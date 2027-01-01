@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart'
     show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/gestures.dart'
     show PointerDeviceKind, kSecondaryMouseButton;
-import 'package:flutter/material.dart'
+import 'package:material_ui/material_ui.dart'
     show
         AlertDialog,
         CheckedPopupMenuItem,

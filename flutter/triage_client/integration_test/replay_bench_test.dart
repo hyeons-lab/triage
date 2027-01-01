@@ -4,7 +4,7 @@
 //     --target=integration_test/replay_bench_test.dart --profile -d <device>
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:triage_client/terminal/terminal_cell_buffer.dart';

@@ -17,7 +17,7 @@ import 'package:flutter/gestures.dart'
         kPrimaryButton,
         kSecondaryMouseButton,
         kTouchSlop;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter/services.dart'

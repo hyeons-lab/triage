@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:triage_client/models/agent_activity.dart';
 import 'package:triage_client/models/chat_models.dart';
 import 'package:triage_client/state/agent_activity_store.dart';

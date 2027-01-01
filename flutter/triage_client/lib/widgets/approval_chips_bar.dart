@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:triage_client/terminal/approval_prompt_parser.dart';
 
 /// Compact strip of tap-to-answer approval buttons rendered directly above

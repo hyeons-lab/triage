@@ -11,7 +11,7 @@ import 'package:flutter/foundation.dart'
         listEquals,
         mapEquals,
         visibleForTesting;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:triage_client/daemon_disk_stats.dart';
@@ -260,16 +260,30 @@ class TriageClientApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colorScheme = ColorScheme.fromSeed(
+      seedColor: const Color(0xff2b6f6f),
+      brightness: Brightness.dark,
+    );
+    // material_ui 1.14 has no app-wide variant. Expressive is the latest
+    // Material style, and each component theme that understands it has to
+    // opt in. Typography.material2025 is the matching type scale.
+    const expressive = StyleVariant.material3Expressive;
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       title: 'Triage',
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xff2b6f6f),
-          brightness: Brightness.dark,
-        ),
+        colorScheme: colorScheme,
+        typography: Typography.material2025(colorScheme: colorScheme),
         fontFamily: 'Segoe UI',
         scaffoldBackgroundColor: const Color(0xff101416),
+        textButtonTheme: const TextButtonThemeData(variant: expressive),
+        elevatedButtonTheme: const ElevatedButtonThemeData(variant: expressive),
+        outlinedButtonTheme: const OutlinedButtonThemeData(variant: expressive),
+        filledButtonTheme: const FilledButtonThemeData(variant: expressive),
+        iconButtonTheme: const IconButtonThemeData(variant: expressive),
+        floatingActionButtonTheme: const FloatingActionButtonThemeData(
+          variant: expressive,
+        ),
       ),
       home: TriageHome(client: client, initialServers: initialServers),
     );

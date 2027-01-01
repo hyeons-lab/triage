@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Toggleable multiline draft composer sitting above [TerminalAccessoryBar] on
 /// mobile so users can compose and swipe multi-word prompts before sending.
