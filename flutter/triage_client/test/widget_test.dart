@@ -2827,6 +2827,29 @@ void main() {
     expect(resizesFor('flutter-spike'), baseline + 1);
   });
 
+  testWidgets('reclaims a wider PTY while this device stays in front', (
+    WidgetTester tester,
+  ) async {
+    final client = FakeTriageWebSocketClient();
+    await tester.pumpWidget(TriageClientApp(client: client));
+    await tester.pumpAndSettle();
+
+    tester.widget<TerminalPane>(find.byType(TerminalPane)).onViewFit!(95, 34);
+    await tester.pumpAndSettle();
+    final before = List.of(client.resizeSessionCalls);
+
+    client.emitSnapshot(
+      'flutter-spike',
+      const ['from a wider client'],
+      size: (40, 160),
+    );
+    await tester.pumpAndSettle();
+
+    expect(client.resizeSessionCalls.skip(before.length), [
+      'flutter-spike:95:34',
+    ]);
+  });
+
   testWidgets(
     'reclaims the PTY size when another device took it while blurred',
     (WidgetTester tester) async {
@@ -2891,28 +2914,26 @@ void main() {
     tester.widget<TerminalPane>(find.byType(TerminalPane)).onViewFit!(95, 34);
     await tester.pumpAndSettle();
 
-    // Another device resizes the shared PTY. Its size lands in `lastFitted*`
-    // as well as `hostSize*`, so anything replaying from `lastFitted*` would
-    // now be reading the phone's width.
+    // Another device resizes the shared PTY while this one is still in front.
+    // The wider size must be taken back immediately, not left on screen until
+    // the session is selected again.
+    final beforeDrift = List.of(client.resizeSessionCalls);
     client.emitSnapshot('flutter-spike', ['from the phone'], size: (19, 47));
     await tester.pumpAndSettle();
+    expect(client.resizeSessionCalls.skip(beforeDrift.length), [
+      'flutter-spike:95:34',
+    ], reason: 'a wider host size is reclaimed while this device is in front');
 
-    // Re-selecting refreshes the snapshot, which is where a replay size is
-    // chosen. The rail labels this session by its branch, not its title, so
-    // the way back is the branch row (see the sibling test at 'reads by its
-    // branch').
     await tester.tap(find.text('triage / main'));
     await tester.pumpAndSettle();
     final beforeReselect = List.of(client.resizeSessionCalls);
     await tester.tap(find.text('experiment/flutter-spike').first);
     await tester.pumpAndSettle();
-
-    // Only the calls the re-selection itself made. Asserting on `.last` would
-    // be satisfied by the first-fit resize emitted at the top of this test,
-    // even if re-selecting stopped resizing altogether.
-    expect(client.resizeSessionCalls.skip(beforeReselect.length), [
-      'flutter-spike:95:34',
-    ], reason: 'the replay size must come from this device\'s own fit');
+    expect(
+      client.resizeSessionCalls.skip(beforeReselect.length),
+      isNot(contains('flutter-spike:47:19')),
+      reason: 're-select must not replay at the other device\'s width',
+    );
   });
 
   testWidgets('a backgrounded refresh records the host size, not its own', (
@@ -7553,11 +7574,17 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Another device resizes the PTY to 47x19; switching away and back
-        // triggers a delta sync that resizes the host back to 120x40 while
-        // preserving the live redraw row.
+        // Another device resizes the PTY to 47x19 while this one is in front.
+        // The host is put back to 120x40 immediately. The live redraw row has
+        // to survive that, and selecting the session again must not depend on
+        // a second resize to get there.
+        final beforeDrift = client.resizeSessionCalls.length;
         client.emitSnapshot('flutter-spike', ['narrow'], size: (19, 47));
         await tester.pumpAndSettle();
+        expect(
+          client.resizeSessionCalls.sublist(beforeDrift),
+          contains('flutter-spike:120:40'),
+        );
 
         await tester.tap(find.text('triage / main'));
         await tester.pumpAndSettle();
@@ -7588,7 +7615,7 @@ void main() {
         expect(client.syncTerminalCalls.last.knownFrameSeq, 5);
         expect(
           client.resizeSessionCalls.sublist(beforeReselect),
-          contains('flutter-spike:120:40'),
+          isNot(contains('flutter-spike:47:19')),
         );
         final reselectedPane = tester.widget<TerminalPane>(
           find.byType(TerminalPane),

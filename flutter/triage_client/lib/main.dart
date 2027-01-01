@@ -2139,6 +2139,17 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     }
   }
 
+  /// Re-assert this device's fit when [session] is the one on screen and the
+  /// host PTY has moved off it. A wider host size clips at the right edge of
+  /// this viewport until the header Refit button is pressed; this is that
+  /// reclaim, run as soon as the drift arrives, while we are in front.
+  void _reclaimForegroundSessionIfDrifted(SessionVm session) {
+    if (!_clientForeground || _disposed || _sessions.isEmpty) return;
+    if (_selectedIndex < 0 || _selectedIndex >= _sessions.length) return;
+    if (!identical(_sessions[_selectedIndex], session)) return;
+    _reclaimTerminalSizeIfDrifted();
+  }
+
   /// Re-assert this device's terminal size when another device has resized the
   /// shared PTY since we last fitted, or (web) when this device's live grid
   /// disagrees with the host size. No-op when both match, so regaining focus
@@ -6152,6 +6163,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
                     session.ownFittedRows != frame.rows) {
                   TerminalPane.invalidateCachedResizeOut(session.title);
                 }
+                _reclaimForegroundSessionIfDrifted(session);
               }
             }
             applied = true;
@@ -6237,6 +6249,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
           if (session.ownFittedCols != cols || session.ownFittedRows != rows) {
             TerminalPane.invalidateCachedResizeOut(session.title);
           }
+          _reclaimForegroundSessionIfDrifted(session);
         }
         if ((snapshot?['exited'] as bool? ?? false) && !session.isExited) {
           _subscriptionIds.removeWhere((_, id) => id == sessionId);
