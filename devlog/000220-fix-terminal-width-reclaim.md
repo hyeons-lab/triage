@@ -8,6 +8,8 @@ Stop a session staying wider than this device until the header Refit button
 is pressed.
 
 ## Decisions
+- 2027-01-01T22:47-0800 Decision: Foreground reclaim of a wider host runs on the next frame, and that frame is scheduled explicitly. A sync does not draw a frame by itself, so a post-frame measurement registered from the socket waited until the next tap, which is why only the Refit button cleared a torn layout on an idle Android screen. The callback uses the same forced redraw as the button, after layout, and still refuses to jiggle the host width when the screen could not be measured.
+- 2027-01-01T22:01-0800 Decision: Foreground reclaim of a wider host ends with the same one-row redraw as the header Refit button. A single width SIGWINCH leaves full-screen apps showing a torn grid on Android; shrinking one row and restoring it is what makes the shell repaint. The jiggle uses this device's fit, never the host size.
 - 2027-01-01T21:26-0800 Decision: Foreground reclaim compares columns only.
   Width is a total order, so two resumed peers cannot each answer the
   other's broadcast. A check on either axis loops when one grid is wider
@@ -31,6 +33,8 @@ is pressed.
   the user is actually looking at.
 
 ## What Changed
+- 2027-01-01T22:47-0800 `flutter/triage_client/lib/main.dart`: A wider host schedules a frame and, after layout, runs the header Refit path. The live grid counts as this device's width too, so a sync that stored the host width as the fit still reclaims.
+- 2027-01-01T22:01-0800 `flutter/triage_client/lib/main.dart`: After a wider host is replaced with this device's fit, reclaim sends the one-row redraw the Refit button uses, so Android full-screen apps repaint instead of keeping torn cells.
 - 2027-01-01T21:26-0800 `flutter/triage_client/lib/main.dart`: Foreground reclaim runs only when the host has more columns than this device fitted. An unmoved view that already equals the host size is resized to this device's fit without the row jiggle.
 - 2027-01-01T21:20-0800 `flutter/triage_client/test/widget_test.dart`: The mid-flight reflow test expects three history fetches, including the one foreground reclaim adds when the sync is wider than this screen. A wider-but-shorter host is reclaimed. A taller-but-narrower host is not.
 - 2027-01-01T09:06-0800 `flutter/triage_client/lib/main.dart`: Foreground selected session reclaims a drifted host size when a sync frame or snapshot reports it.
@@ -38,4 +42,5 @@ is pressed.
 
 ## Commits
 - 34837aa: fix(client): reclaim a PTY that is wider than this screen
-- HEAD: fix(client): reclaim only when the host is wider
+- 67f754e: fix(client): reclaim only when the host is wider
+- HEAD: fix(client): redraw a wider PTY after the screen lays out

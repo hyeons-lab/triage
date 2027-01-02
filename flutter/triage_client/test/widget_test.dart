@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' show max, min;
 import 'dart:typed_data' show Uint8List;
+
 import 'package:flutter/foundation.dart'
     show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/gestures.dart'
@@ -2845,7 +2846,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    // Measured after layout, then the Refit button's one-row redraw.
     expect(client.resizeSessionCalls.skip(before.length), [
+      'flutter-spike:95:33',
       'flutter-spike:95:34',
     ]);
 
@@ -2859,6 +2862,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(client.resizeSessionCalls.skip(beforeCross.length), [
+      'flutter-spike:95:33',
       'flutter-spike:95:34',
     ]);
 
@@ -2870,6 +2874,22 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(client.resizeSessionCalls.skip(beforeNarrow.length), isEmpty);
+
+    // A sync frame writes the wide grid into the view. Reclaim fits this
+    // device and then does the Refit button's one-row redraw.
+    final beforeSync = List.of(client.resizeSessionCalls);
+    client.emitTerminalSync(
+      'flutter-spike',
+      const ['wide frame'],
+      cols: 160,
+      rows: 40,
+      frameSeq: 50,
+    );
+    await tester.pumpAndSettle();
+    expect(client.resizeSessionCalls.skip(beforeSync.length), [
+      'flutter-spike:95:33',
+      'flutter-spike:95:34',
+    ]);
   });
 
   testWidgets(
@@ -8075,10 +8095,9 @@ void main() {
         );
         await tester.pump();
 
-        // Stale pre-reflow page completes and is rejected. The 100-column
-        // sync is wider than this device's fit, so foreground reclaim refits
-        // the grid and that second reflow schedules one more fetch
-        // (gateCall == 3).
+        // Stale pre-reflow page completes and is rejected. The wider sync
+        // starts a redraw resize, and that in-flight refit keeps the next
+        // width change from scheduling a second fetch (gateCall == 2).
         staleGate.complete(<String, dynamic>{
           'session_id': 'flutter-spike',
           'start_row': 0,
@@ -8094,7 +8113,7 @@ void main() {
         });
         await tester.pumpAndSettle();
         client.fetchRowsGate = null;
-        expect(gateCall, 3);
+        expect(gateCall, 2);
         expect(
           readTerminalBufferText(pane.terminal),
           contains('reflow-recovered-row-0'),

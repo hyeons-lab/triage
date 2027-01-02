@@ -768,9 +768,9 @@ class SessionVm {
     String query, [
     DateTime? now,
     bool queryIsNormalized = false,
-  ]) => toSearchInput(
-    now,
-  ).matchesQuery(query, queryIsNormalized: queryIsNormalized);
+  ]) =>
+      toSearchInput(now)
+          .matchesQuery(query, queryIsNormalized: queryIsNormalized);
 
   final String? sessionId;
   final IconData icon;
@@ -2139,29 +2139,45 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     }
   }
 
-  /// True when the host has more columns than this device fitted.
+  /// True when the host has more columns than this device's fit or live grid.
   ///
   /// Width is a total order, so two resumed peers cannot answer each other's
   /// broadcasts. Comparing either axis is not: a wider-shorter grid and a
   /// narrower-taller grid are each "larger" on one axis, and both reclaim.
-  /// A shorter host wraps inside this screen and is left alone.
-  bool _hostWiderThanOwnFit(SessionVm session) {
-    final ownCols = session.ownFittedCols;
+  /// A shorter host wraps inside this screen and is left alone. The live grid
+  /// is checked as well as [SessionVm.ownFittedCols], because a sync can
+  /// record the host width as this device's fit before the screen has laid out.
+  bool _hostWiderThanDevice(SessionVm session) {
     final hostCols = session.hostSizeCols;
-    if (ownCols == null || hostCols == null) return false;
-    return hostCols > ownCols;
+    if (hostCols == null) return false;
+    final ownCols = session.ownFittedCols;
+    if (ownCols != null && hostCols > ownCols) return true;
+    final grid =
+        TerminalPane.getLastFittedWorkspaceSize() ??
+        TerminalPane.getCachedTerminalSize(session.title);
+    return grid != null && hostCols > grid.$2;
   }
 
   /// Re-assert this device's fit when [session] is the one on screen and the
-  /// host PTY is larger than this viewport. A larger host clips at the edge
-  /// until the header Refit button is pressed; this is that reclaim, run as
-  /// soon as the drift arrives, while we are in front.
+  /// host PTY is wider than this viewport. The header Refit button is the
+  /// same measurement, done after layout, plus the one-row redraw that makes
+  /// a full-screen program paint over the torn frame instead of beside it.
   void _reclaimForegroundSessionIfDrifted(SessionVm session) {
     if (!_clientForeground || _disposed || _sessions.isEmpty) return;
     if (_selectedIndex < 0 || _selectedIndex >= _sessions.length) return;
     if (!identical(_sessions[_selectedIndex], session)) return;
-    if (!_hostWiderThanOwnFit(session)) return;
-    _refitActiveSession(forceJiggle: false);
+    if (session.hostSizeCols == null) return;
+    // An idle app does not draw another frame on its own, so a callback
+    // registered from a sync would wait until the next tap. Refit works
+    // because the tap draws a frame. Ask for one here.
+    WidgetsBinding.instance.scheduleFrame();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _disposed || !_clientForeground) return;
+      if (_selectedIndex < 0 || _selectedIndex >= _sessions.length) return;
+      if (!identical(_sessions[_selectedIndex], session)) return;
+      if (!_hostWiderThanDevice(session)) return;
+      _refitActiveSession(forceJiggle: true);
+    });
   }
 
   /// Re-assert this device's terminal size when another device has resized the
@@ -2225,7 +2241,10 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
   // `RenderTerminalGrid` dimensions first. Because a same-size resize sends no
   // SIGWINCH on the host PTY, the jiggle below (one row shorter, then back)
   // triggers a clean redraw and authoritative `TerminalSync` update.
-  void _refitActiveSession({bool forceJiggle = true}) {
+  void _refitActiveSession({
+    bool forceJiggle = true,
+    bool redrawLocal = false,
+  }) {
     // `_client` is `late` and only assigned by _connectWebSocket; in mock mode it
     // is never set, so guard on _clientInitialized before touching it.
     if (_disposed || !_clientInitialized || _sessions.isEmpty) return;
@@ -2260,8 +2279,10 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     final ownRows = session.ownFittedRows;
     final viewIsHost =
         session.hostSizeCols == cols && session.hostSizeRows == rows;
+    // Also when the button forces a jiggle: if refit could not measure the
+    // screen, the view is still the host grid, and jiggling that would redraw
+    // the other device's width.
     final refitLeftHostSize =
-        !forceJiggle &&
         !refitMoved &&
         viewIsHost &&
         ownCols != null &&
@@ -2274,7 +2295,13 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     if (cols < 2 || rows < 2) return;
     final sizeMatchesHost =
         session.hostSizeCols == cols && session.hostSizeRows == rows;
-    final needsJiggle = forceJiggle || (sizeMatchesHost && !refitLeftHostSize);
+    // `redrawLocal` is the Refit button's one-row jiggle, used after a wider
+    // host has been replaced with this device's fit. It must not run on the
+    // host size: that SIGWINCH would redraw the other device's grid.
+    final needsJiggle =
+        forceJiggle ||
+        (redrawLocal && (refitMoved || refitLeftHostSize)) ||
+        (sizeMatchesHost && !refitLeftHostSize);
     final reqSeq = ++session.resizeRequestSeq;
     session.refitInFlight = true;
     unawaited(() async {
@@ -3441,8 +3468,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     if (!_client.isConnected) {
       setState(() {
         _pairingChallengeLoading = false;
-        _pairingChallengeError =
-            'Connection closed before the pairing challenge could be requested.';
+        _pairingChallengeError = 'Connection closed before the pairing challenge could be requested.';
       });
       _scheduleReconnect();
       return;
@@ -6394,8 +6420,7 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
       _chatLoading = false;
       if (_needsPairing) {
         _pairingChallengeLoading = false;
-        _pairingChallengeError =
-            'Connection closed before the pairing challenge could be requested.';
+        _pairingChallengeError = 'Connection closed before the pairing challenge could be requested.';
       }
       _markAttachedSessionsDisconnected();
     });
@@ -10354,8 +10379,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                               color: Color(0xffcdd7d6),
                             ),
                             decoration: InputDecoration(
-                              hintText:
-                                  'Filter decisions by command, tool, or reason...',
+                              hintText: 'Filter decisions by command, tool, or reason...',
                               hintStyle: const TextStyle(
                                 fontSize: 11,
                                 color: Color(0xff5a686b),
@@ -10592,8 +10616,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           color: Color(0xffcdd7d6),
                         ),
                         decoration: InputDecoration(
-                          hintText:
-                              'Add allow prefix (e.g. "pnpm test", "make check")',
+                          hintText: 'Add allow prefix (e.g. "pnpm test", "make check")',
                           hintStyle: const TextStyle(
                             fontSize: 11,
                             color: Color(0xff5a686b),
@@ -10784,8 +10807,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                           color: Color(0xffcdd7d6),
                         ),
                         decoration: InputDecoration(
-                          hintText:
-                              'Add deny pattern (e.g. "terraform apply", "drop database")',
+                          hintText: 'Add deny pattern (e.g. "terraform apply", "drop database")',
                           hintStyle: const TextStyle(
                             fontSize: 11,
                             color: Color(0xff5a686b),
@@ -10922,24 +10944,21 @@ class _SettingsDialogState extends State<SettingsDialog> {
             icon: Icons.shield_outlined,
             iconColor: const Color(0xffff6b6b),
             title: 'Layer 1: Deterministic Deny',
-            description:
-                'Destructive commands (rm -rf, git push --force) and credential files (.ssh, .env) are blocked instantly.',
+            description: 'Destructive commands (rm -rf, git push --force) and credential files (.ssh, .env) are blocked instantly.',
           ),
           const SizedBox(height: 6),
           _buildLayerRow(
             icon: Icons.bolt,
             iconColor: const Color(0xff7fd1c7),
             title: 'Layer 2: Deterministic Allow',
-            description:
-                'Safe read-only commands (git status/diff/log, cargo test, flutter test) auto-approve in <10ms.',
+            description: 'Safe read-only commands (git status/diff/log, cargo test, flutter test) auto-approve in <10ms.',
           ),
           const SizedBox(height: 6),
           _buildLayerRow(
             icon: Icons.auto_awesome,
             iconColor: const Color(0xffffc857),
             title: 'Layer 3: Local Model',
-            description:
-                'Ambiguous commands are scored in a single forward pass by the resident Liquid d1 decision model (allow/ask).',
+            description: 'Ambiguous commands are scored in a single forward pass by the resident Liquid d1 decision model (allow/ask).',
           ),
           const SizedBox(height: 16),
 
@@ -10964,8 +10983,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
           ),
           const SizedBox(height: 6),
           const _CodeSnippetBox(
-            code:
-                'TRIAGE_SKIP_FLUTTER_BUILD=1 cargo install --path crates/triage-hook',
+            code: 'TRIAGE_SKIP_FLUTTER_BUILD=1 cargo install --path crates/triage-hook',
           ),
           const SizedBox(height: 12),
           const Text(
@@ -11223,9 +11241,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
                     side: BorderSide(
                       color: const Color(0xff7fd1c7).withValues(alpha: 0.45),
                     ),
-                    backgroundColor: const Color(
-                      0xff7fd1c7,
-                    ).withValues(alpha: 0.08),
+                    backgroundColor: const Color(0xff7fd1c7)
+                        .withValues(alpha: 0.08),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(5),
                     ),
@@ -11417,8 +11434,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
             icon: Icons.bolt,
             iconColor: const Color(0xff7fd1c7),
             title: 'Layer 1: Deterministic Allowlist',
-            description:
-                'Safe reads, diffs, formatting, tests, status & custom prefixes',
+            description: 'Safe reads, diffs, formatting, tests, status & custom prefixes',
             countText: '$l1Count calls approved',
             statusColor: const Color(0xff7fd1c7),
           ),
@@ -11437,8 +11453,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
             icon: Icons.shield_outlined,
             iconColor: const Color(0xffffc857),
             title: 'Layer 3: Security & Sensitivity Guardrails',
-            description:
-                'Credential paths, network pipes, destructive flags & remote pushes',
+            description: 'Credential paths, network pipes, destructive flags & remote pushes',
             countText: '$l3Count calls escalated to Ask',
             statusColor: const Color(0xffffc857),
           ),
@@ -11785,8 +11800,7 @@ class _ConnectionSettingsFormState extends State<ConnectionSettingsForm> {
     final uri = parseDaemonAddress(raw);
     if (uri == null) {
       setState(
-        () => _error =
-            'Enter a valid host, host:port, or ws://, wss://, http://, or https:// URL.',
+        () => _error = 'Enter a valid host, host:port, or ws://, wss://, http://, or https:// URL.',
       );
       return;
     }
