@@ -8,6 +8,18 @@ Stop a session staying wider than this device until the header Refit button
 is pressed.
 
 ## Decisions
+- 2027-01-01T21:26-0800 Decision: Foreground reclaim compares columns only.
+  Width is a total order, so two resumed peers cannot each answer the
+  other's broadcast. A check on either axis loops when one grid is wider
+  and shorter and the other is narrower and taller. A shorter host wraps
+  inside this screen and is left alone. If refit does not move a view that
+  already equals the host size, resize to this device's fit and skip the
+  one-row jiggle, so an unmounted pane does not SIGWINCH the other grid.
+- 2027-01-01T21:20-0800 Decision: The reflowed-fetch test counts three
+  `fetchTerminalRows` calls. A wider sync both invalidates the in-flight
+  page and reclaims this device's fit, and that second reflow schedules
+  one more fetch. The old expectation of two described the path before
+  foreground reclaim.
 - 2027-01-01T09:06-0800 Decision: When this client is in front and the selected
   session's host size drifts from the size this screen fitted, reclaim
   immediately. The Refit button and the resume path already did this. A
@@ -19,8 +31,11 @@ is pressed.
   the user is actually looking at.
 
 ## What Changed
+- 2027-01-01T21:26-0800 `flutter/triage_client/lib/main.dart`: Foreground reclaim runs only when the host has more columns than this device fitted. An unmoved view that already equals the host size is resized to this device's fit without the row jiggle.
+- 2027-01-01T21:20-0800 `flutter/triage_client/test/widget_test.dart`: The mid-flight reflow test expects three history fetches, including the one foreground reclaim adds when the sync is wider than this screen. A wider-but-shorter host is reclaimed. A taller-but-narrower host is not.
 - 2027-01-01T09:06-0800 `flutter/triage_client/lib/main.dart`: Foreground selected session reclaims a drifted host size when a sync frame or snapshot reports it.
 - 2027-01-01T09:06-0800 `flutter/triage_client/test/widget_test.dart`: A wider snapshot while in front resizes back to this device. The re-select tests no longer expect that reclaim to wait for a session switch.
 
 ## Commits
-- HEAD: fix(client): reclaim a PTY that is wider than this screen
+- 34837aa: fix(client): reclaim a PTY that is wider than this screen
+- HEAD: fix(client): reclaim only when the host is wider

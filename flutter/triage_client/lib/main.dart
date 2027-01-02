@@ -2139,15 +2139,29 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     }
   }
 
+  /// True when the host has more columns than this device fitted.
+  ///
+  /// Width is a total order, so two resumed peers cannot answer each other's
+  /// broadcasts. Comparing either axis is not: a wider-shorter grid and a
+  /// narrower-taller grid are each "larger" on one axis, and both reclaim.
+  /// A shorter host wraps inside this screen and is left alone.
+  bool _hostWiderThanOwnFit(SessionVm session) {
+    final ownCols = session.ownFittedCols;
+    final hostCols = session.hostSizeCols;
+    if (ownCols == null || hostCols == null) return false;
+    return hostCols > ownCols;
+  }
+
   /// Re-assert this device's fit when [session] is the one on screen and the
-  /// host PTY has moved off it. A wider host size clips at the right edge of
-  /// this viewport until the header Refit button is pressed; this is that
-  /// reclaim, run as soon as the drift arrives, while we are in front.
+  /// host PTY is larger than this viewport. A larger host clips at the edge
+  /// until the header Refit button is pressed; this is that reclaim, run as
+  /// soon as the drift arrives, while we are in front.
   void _reclaimForegroundSessionIfDrifted(SessionVm session) {
     if (!_clientForeground || _disposed || _sessions.isEmpty) return;
     if (_selectedIndex < 0 || _selectedIndex >= _sessions.length) return;
     if (!identical(_sessions[_selectedIndex], session)) return;
-    _reclaimTerminalSizeIfDrifted();
+    if (!_hostWiderThanOwnFit(session)) return;
+    _refitActiveSession(forceJiggle: false);
   }
 
   /// Re-assert this device's terminal size when another device has resized the
@@ -2231,15 +2245,36 @@ class _TriageHomeState extends State<TriageHome> with WidgetsBindingObserver {
     final generation = _connectGeneration;
     // Ask the unified pane to reconcile `session.terminal` to the live
     // `RenderTerminalGrid` size before syncing/jiggling the daemon PTY.
+    final beforeCols = session.terminal.viewWidth;
+    final beforeRows = session.terminal.viewHeight;
     session.terminalController.refit();
     if (session.refitInFlight) return;
 
-    final cols = session.terminal.viewWidth;
-    final rows = session.terminal.viewHeight;
+    var cols = session.terminal.viewWidth;
+    var rows = session.terminal.viewHeight;
+    final refitMoved = cols != beforeCols || rows != beforeRows;
+    // `refit()` does not move the view when no pane is listening. If a sync
+    // already wrote the host size into that view, a jiggle would SIGWINCH
+    // the other device's grid. Use the size this device fitted instead.
+    final ownCols = session.ownFittedCols;
+    final ownRows = session.ownFittedRows;
+    final viewIsHost =
+        session.hostSizeCols == cols && session.hostSizeRows == rows;
+    final refitLeftHostSize =
+        !forceJiggle &&
+        !refitMoved &&
+        viewIsHost &&
+        ownCols != null &&
+        ownRows != null &&
+        (ownCols != cols || ownRows != rows);
+    if (refitLeftHostSize) {
+      cols = ownCols;
+      rows = ownRows;
+    }
     if (cols < 2 || rows < 2) return;
     final sizeMatchesHost =
         session.hostSizeCols == cols && session.hostSizeRows == rows;
-    final needsJiggle = forceJiggle || sizeMatchesHost;
+    final needsJiggle = forceJiggle || (sizeMatchesHost && !refitLeftHostSize);
     final reqSeq = ++session.resizeRequestSeq;
     session.refitInFlight = true;
     unawaited(() async {

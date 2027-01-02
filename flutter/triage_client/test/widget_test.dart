@@ -2848,6 +2848,28 @@ void main() {
     expect(client.resizeSessionCalls.skip(before.length), [
       'flutter-spike:95:34',
     ]);
+
+    // More columns and fewer rows is still wider. More rows and fewer
+    // columns is not, and must not be pulled back.
+    final beforeCross = List.of(client.resizeSessionCalls);
+    client.emitSnapshot(
+      'flutter-spike',
+      const ['wider but shorter'],
+      size: (20, 160),
+    );
+    await tester.pumpAndSettle();
+    expect(client.resizeSessionCalls.skip(beforeCross.length), [
+      'flutter-spike:95:34',
+    ]);
+
+    final beforeNarrow = List.of(client.resizeSessionCalls);
+    client.emitSnapshot(
+      'flutter-spike',
+      const ['taller but narrower'],
+      size: (80, 40),
+    );
+    await tester.pumpAndSettle();
+    expect(client.resizeSessionCalls.skip(beforeNarrow.length), isEmpty);
   });
 
   testWidgets(
@@ -2914,26 +2936,28 @@ void main() {
     tester.widget<TerminalPane>(find.byType(TerminalPane)).onViewFit!(95, 34);
     await tester.pumpAndSettle();
 
-    // Another device resizes the shared PTY while this one is still in front.
-    // The wider size must be taken back immediately, not left on screen until
-    // the session is selected again.
+    // 47 columns is narrower than this device's 95. A smaller host wraps
+    // early and is left alone while we are in front, so a resumed peer that
+    // just fitted that width is not pulled back on every broadcast.
     final beforeDrift = List.of(client.resizeSessionCalls);
     client.emitSnapshot('flutter-spike', ['from the phone'], size: (19, 47));
     await tester.pumpAndSettle();
-    expect(client.resizeSessionCalls.skip(beforeDrift.length), [
-      'flutter-spike:95:34',
-    ], reason: 'a wider host size is reclaimed while this device is in front');
+    expect(
+      client.resizeSessionCalls.skip(beforeDrift.length),
+      isEmpty,
+      reason: 'a narrower host is not reclaimed while this device is in front',
+    );
 
+    // Re-selecting refreshes the snapshot. The replay size is this device's
+    // own fit, not the 47-column host.
     await tester.tap(find.text('triage / main'));
     await tester.pumpAndSettle();
     final beforeReselect = List.of(client.resizeSessionCalls);
     await tester.tap(find.text('experiment/flutter-spike').first);
     await tester.pumpAndSettle();
-    expect(
-      client.resizeSessionCalls.skip(beforeReselect.length),
-      isNot(contains('flutter-spike:47:19')),
-      reason: 're-select must not replay at the other device\'s width',
-    );
+    expect(client.resizeSessionCalls.skip(beforeReselect.length), [
+      'flutter-spike:95:34',
+    ], reason: 'the replay size must come from this device\'s own fit');
   });
 
   testWidgets('a backgrounded refresh records the host size, not its own', (
@@ -6918,57 +6942,54 @@ void main() {
       expect(session.terminal.cursorVisible, isFalse);
     });
 
-    test(
-      'markExited hides cursor and live TerminalSync frame restores cursor visibility on revive',
-      () {
-        final session = SessionVm(
-          title: 'exited-session',
-          status: 'attached',
-          statusColor: const Color(0xff7fd1c7),
-          icon: Icons.terminal,
-          rows: [],
-          isRemote: true,
-        );
-        addTearDown(session.dispose);
+    test('markExited hides cursor and live TerminalSync frame restores cursor visibility on revive', () {
+      final session = SessionVm(
+        title: 'exited-session',
+        status: 'attached',
+        statusColor: const Color(0xff7fd1c7),
+        icon: Icons.terminal,
+        rows: [],
+        isRemote: true,
+      );
+      addTearDown(session.dispose);
 
-        session.markExited();
-        expect(session.isExited, isTrue);
-        expect(session.terminal.cursorVisible, isFalse);
+      session.markExited();
+      expect(session.isExited, isTrue);
+      expect(session.terminal.cursorVisible, isFalse);
 
-        session.noteViewFit(80, 24);
-        expect(session.isExited, isTrue);
-        expect(session.terminal.cursorVisible, isFalse);
+      session.noteViewFit(80, 24);
+      expect(session.isExited, isTrue);
+      expect(session.terminal.cursorVisible, isFalse);
 
-        // Revived session receives a live TerminalSync frame with cursor visible.
-        session.isExited = false;
-        session.applyTerminalSyncFrame(
-          TerminalSyncFrameData(
-            frameSeq: 2,
-            rows: 24,
-            cols: 80,
-            totalScrollbackRows: 0,
-            trimmedTopRows: 0,
-            eraseScrollbackGen: 0,
-            cursorX: 2,
-            cursorY: 0,
-            cursorStyle: 0,
-            modeFlags: kModeCursorVisible | kModeAutoWrap | kModeFullViewport,
-            mouseMode: 0,
-            mouseReportMode: 0,
-            kittyKeyboardFlags: 0,
-            title: null,
-            viewportCompression: kCellCompressionNone,
-            viewportPayload: encodeTcg1PlainTextRows(const <String>[r'$ ']),
-            pushedScrollbackStartRow: 0,
-            pushedScrollbackRowCount: 0,
-            pushedScrollbackCompression: kCellCompressionNone,
-            pushedScrollbackPayload: Uint8List(0),
-          ),
-        );
-        expect(session.isExited, isFalse);
-        expect(session.terminal.cursorVisible, isTrue);
-      },
-    );
+      // Revived session receives a live TerminalSync frame with cursor visible.
+      session.isExited = false;
+      session.applyTerminalSyncFrame(
+        TerminalSyncFrameData(
+          frameSeq: 2,
+          rows: 24,
+          cols: 80,
+          totalScrollbackRows: 0,
+          trimmedTopRows: 0,
+          eraseScrollbackGen: 0,
+          cursorX: 2,
+          cursorY: 0,
+          cursorStyle: 0,
+          modeFlags: kModeCursorVisible | kModeAutoWrap | kModeFullViewport,
+          mouseMode: 0,
+          mouseReportMode: 0,
+          kittyKeyboardFlags: 0,
+          title: null,
+          viewportCompression: kCellCompressionNone,
+          viewportPayload: encodeTcg1PlainTextRows(const <String>[r'$ ']),
+          pushedScrollbackStartRow: 0,
+          pushedScrollbackRowCount: 0,
+          pushedScrollbackCompression: kCellCompressionNone,
+          pushedScrollbackPayload: Uint8List(0),
+        ),
+      );
+      expect(session.isExited, isFalse);
+      expect(session.terminal.cursorVisible, isTrue);
+    });
 
     testWidgets(
       'user input is dropped when remote session is exited and sent once revived',
@@ -7443,55 +7464,52 @@ void main() {
   });
 
   group('Scrollback layout and refit above viewable area', () {
-    test(
-      'SessionVm applies wide 120-column cell frames without client-side 80-column wrapping',
-      () {
-        final vm = SessionVm(
-          title: 'session-wide-scrollback',
-          status: 'attached',
-          statusColor: const Color(0xff7fd1c7),
-          icon: Icons.terminal,
-          rows: const [],
-          isRemote: true,
-        );
-        addTearDown(vm.dispose);
+    test('SessionVm applies wide 120-column cell frames without client-side 80-column wrapping', () {
+      final vm = SessionVm(
+        title: 'session-wide-scrollback',
+        status: 'attached',
+        statusColor: const Color(0xff7fd1c7),
+        icon: Icons.terminal,
+        rows: const [],
+        isRemote: true,
+      );
+      addTearDown(vm.dispose);
 
-        final wideHeader = 'W' * 100;
-        vm.noteViewFit(120, 10);
-        vm.applyTerminalSyncFrame(
-          TerminalSyncFrameData(
-            frameSeq: 1,
-            rows: 10,
-            cols: 120,
-            totalScrollbackRows: 1,
-            trimmedTopRows: 0,
-            eraseScrollbackGen: 0,
-            cursorX: 0,
-            cursorY: 0,
-            cursorStyle: 0,
-            modeFlags: kModeCursorVisible | kModeAutoWrap | kModeFullViewport,
-            mouseMode: 0,
-            mouseReportMode: 0,
-            kittyKeyboardFlags: 0,
-            title: null,
-            viewportCompression: kCellCompressionNone,
-            viewportPayload: encodeTcg1PlainTextRows(const <String>[
-              'row-0',
-            ], cols: 120),
-            pushedScrollbackStartRow: 0,
-            pushedScrollbackRowCount: 1,
-            pushedScrollbackCompression: kCellCompressionNone,
-            pushedScrollbackPayload: encodeTcg1PlainTextRows(<String>[
-              wideHeader,
-            ], cols: 120),
-          ),
-        );
+      final wideHeader = 'W' * 100;
+      vm.noteViewFit(120, 10);
+      vm.applyTerminalSyncFrame(
+        TerminalSyncFrameData(
+          frameSeq: 1,
+          rows: 10,
+          cols: 120,
+          totalScrollbackRows: 1,
+          trimmedTopRows: 0,
+          eraseScrollbackGen: 0,
+          cursorX: 0,
+          cursorY: 0,
+          cursorStyle: 0,
+          modeFlags: kModeCursorVisible | kModeAutoWrap | kModeFullViewport,
+          mouseMode: 0,
+          mouseReportMode: 0,
+          kittyKeyboardFlags: 0,
+          title: null,
+          viewportCompression: kCellCompressionNone,
+          viewportPayload: encodeTcg1PlainTextRows(const <String>[
+            'row-0',
+          ], cols: 120),
+          pushedScrollbackStartRow: 0,
+          pushedScrollbackRowCount: 1,
+          pushedScrollbackCompression: kCellCompressionNone,
+          pushedScrollbackPayload: encodeTcg1PlainTextRows(<String>[
+            wideHeader,
+          ], cols: 120),
+        ),
+      );
 
-        expect(vm.terminal.viewWidth, 120);
-        expect(vm.terminal.viewHeight, 10);
-        expect(vm.terminal.lineAtVirtualRow(0)?.toPlainText(), wideHeader);
-      },
-    );
+      expect(vm.terminal.viewWidth, 120);
+      expect(vm.terminal.viewHeight, 10);
+      expect(vm.terminal.lineAtVirtualRow(0)?.toPlainText(), wideHeader);
+    });
 
     testWidgets(
       'Refit button resizes daemon PTY and re-fetches reflowed scrollback rows at the wider width',
@@ -7574,17 +7592,13 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Another device resizes the PTY to 47x19 while this one is in front.
-        // The host is put back to 120x40 immediately. The live redraw row has
-        // to survive that, and selecting the session again must not depend on
-        // a second resize to get there.
+        // 47 columns is narrower than this device's 120, so it is not
+        // reclaimed while we stay in front. Switching away and back resizes
+        // the host back to 120x40. The live redraw row has to survive that.
         final beforeDrift = client.resizeSessionCalls.length;
         client.emitSnapshot('flutter-spike', ['narrow'], size: (19, 47));
         await tester.pumpAndSettle();
-        expect(
-          client.resizeSessionCalls.sublist(beforeDrift),
-          contains('flutter-spike:120:40'),
-        );
+        expect(client.resizeSessionCalls.length, beforeDrift);
 
         await tester.tap(find.text('triage / main'));
         await tester.pumpAndSettle();
@@ -7615,7 +7629,7 @@ void main() {
         expect(client.syncTerminalCalls.last.knownFrameSeq, 5);
         expect(
           client.resizeSessionCalls.sublist(beforeReselect),
-          isNot(contains('flutter-spike:47:19')),
+          contains('flutter-spike:120:40'),
         );
         final reselectedPane = tester.widget<TerminalPane>(
           find.byType(TerminalPane),
@@ -7671,9 +7685,9 @@ void main() {
         final refreshedPane = tester.widget<TerminalPane>(
           find.byType(TerminalPane),
         );
-        final nonEmptyLines = readTerminalBufferLines(
-          refreshedPane.terminal,
-        ).where((line) => line.isNotEmpty).toList();
+        final nonEmptyLines = readTerminalBufferLines(refreshedPane.terminal)
+            .where((line) => line.isNotEmpty)
+            .toList();
         expect(nonEmptyLines, [
           'initial prompt',
           'missed-delta',
@@ -8061,7 +8075,10 @@ void main() {
         );
         await tester.pump();
 
-        // Stale pre-reflow page completes -> rejected, and finally schedules follow-up fetch (gateCall == 2).
+        // Stale pre-reflow page completes and is rejected. The 100-column
+        // sync is wider than this device's fit, so foreground reclaim refits
+        // the grid and that second reflow schedules one more fetch
+        // (gateCall == 3).
         staleGate.complete(<String, dynamic>{
           'session_id': 'flutter-spike',
           'start_row': 0,
@@ -8077,7 +8094,7 @@ void main() {
         });
         await tester.pumpAndSettle();
         client.fetchRowsGate = null;
-        expect(gateCall, 2);
+        expect(gateCall, 3);
         expect(
           readTerminalBufferText(pane.terminal),
           contains('reflow-recovered-row-0'),
@@ -9385,9 +9402,8 @@ void main() {
         final controlPane = tester.widget<TerminalPane>(
           find.byType(TerminalPane),
         );
-        final controlBufferText = readTerminalBufferLines(
-          controlPane.terminal,
-        ).join('\n');
+        final controlBufferText = readTerminalBufferLines(controlPane.terminal)
+            .join('\n');
         expect(controlBufferText, contains('positive-pre-attach-output'));
 
         // Auth failure on scratch-2 must roll back both _subscriptionIds and
